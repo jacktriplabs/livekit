@@ -16,21 +16,17 @@ package rtc
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 
-	"github.com/pion/rtcp"
-	"github.com/pion/webrtc/v3"
-	"go.uber.org/atomic"
-
-	"github.com/livekit/livekit-server/pkg/sfu/buffer"
-	sutils "github.com/livekit/livekit-server/pkg/utils"
+	"github.com/livekit/protocol/codecs/mime"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
+	"github.com/pion/webrtc/v4"
 
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu"
-	"github.com/livekit/livekit-server/pkg/telemetry"
 )
 
 var (
@@ -38,15 +34,33 @@ var (
 	errNotFound          = errors.New("not found")
 )
 
+// isTrackNeeded is JackTrip's subscription filter. Studio audio is mixed outside of
+// LiveKit: livekit-bridge takes everyone's audio and publishes one mix per user,
+// in a track named after that user.
+func isTrackNeeded(subscriber, publisher livekit.ParticipantIdentity, trackName string, kind livekit.TrackType) bool {
+	switch {
+	case subscriber == "livekit-bridge":
+		return kind != livekit.TrackType_VIDEO
+	case strings.HasPrefix(string(subscriber), "egress-service") || subscriber == "video-capturer":
+		return kind != livekit.TrackType_AUDIO
+	case kind == livekit.TrackType_AUDIO:
+		return publisher == "livekit-bridge" && trackName == string(subscriber)
+	default:
+		return true
+	}
+}
+
 // MediaTrackSubscriptions manages subscriptions of a media track
 type MediaTrackSubscriptions struct {
 	params MediaTrackSubscriptionsParams
 
 	subscribedTracksMu sync.RWMutex
 	subscribedTracks   map[livekit.ParticipantID]types.SubscribedTrack
+	addingSubscribers  map[livekit.ParticipantID]struct{}
 
 	onDownTrackCreated           func(downTrack *sfu.DownTrack)
-	onSubscriberMaxQualityChange func(subscriberID livekit.ParticipantID, codec webrtc.RTPCodecCapability, layer int32)
+	onSubscriberMaxQualityChange func(subscriberID livekit.ParticipantID, mime mime.MimeType, layer int32)
+	onSubscriberAudioCodecChange func(subscriberID livekit.ParticipantID, mime mime.MimeType, enabled bool)
 }
 
 type MediaTrackSubscriptionsParams struct {
@@ -55,8 +69,6 @@ type MediaTrackSubscriptionsParams struct {
 
 	ReceiverConfig   ReceiverConfig
 	SubscriberConfig DirectionConfig
-
-	Telemetry telemetry.TelemetryService
 
 	Logger logger.Logger
 }
@@ -72,8 +84,12 @@ func (t *MediaTrackSubscriptions) OnDownTrackCreated(f func(downTrack *sfu.DownT
 	t.onDownTrackCreated = f
 }
 
-func (t *MediaTrackSubscriptions) OnSubscriberMaxQualityChange(f func(subscriberID livekit.ParticipantID, codec webrtc.RTPCodecCapability, layer int32)) {
+func (t *MediaTrackSubscriptions) OnSubscriberMaxQualityChange(f func(subscriberID livekit.ParticipantID, mime mime.MimeType, layer int32)) {
 	t.onSubscriberMaxQualityChange = f
+}
+
+func (t *MediaTrackSubscriptions) OnSubscriberAudioCodecChange(f func(subscriberID livekit.ParticipantID, mime mime.MimeType, enabled bool)) {
+	t.onSubscriberAudioCodecChange = f
 }
 
 func (t *MediaTrackSubscriptions) SetMuted(muted bool) {
@@ -96,123 +112,66 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 	trackID := t.params.MediaTrack.ID()
 	subscriberID := sub.ID()
 
+	if !isTrackNeeded(sub.Identity(), t.params.MediaTrack.PublisherIdentity(), t.params.MediaTrack.Name(), t.params.MediaTrack.Kind()) {
+		return nil, ErrTrackNotNeeded
+	}
+
 	// don't subscribe to the same track multiple times
 	t.subscribedTracksMu.Lock()
-	if _, ok := t.subscribedTracks[subscriberID]; ok {
+	_, adding := t.addingSubscribers[subscriberID]
+	if _, ok := t.subscribedTracks[subscriberID]; ok || adding {
 		t.subscribedTracksMu.Unlock()
 		return nil, errAlreadySubscribed
 	}
+	if t.addingSubscribers == nil {
+		t.addingSubscribers = make(map[livekit.ParticipantID]struct{})
+	}
+	t.addingSubscribers[subscriberID] = struct{}{}
 	t.subscribedTracksMu.Unlock()
+	defer func() {
+		t.subscribedTracksMu.Lock()
+		delete(t.addingSubscribers, subscriberID)
+		t.subscribedTracksMu.Unlock()
+	}()
 
-	t.params.Logger.Infow("Adding subscriber", "me", sub.Identity(), "pubID", t.params.MediaTrack.PublisherID(), "pubName", t.params.MediaTrack.PublisherIdentity(), "kind", t.params.MediaTrack.Kind())
-	if sub.Identity() == "livekit-bridge" {
-		if t.params.MediaTrack.Kind() == livekit.TrackType_VIDEO {
-			t.params.Logger.Infow("livekit-bridge does not need to subscribe to video tracks")
-			return nil, ErrTrackNotNeeded
-		}
-	} else if strings.HasPrefix(string(sub.Identity()), "egress-service") || sub.Identity() == "video-capturer" {
-		if t.params.MediaTrack.Kind() == livekit.TrackType_AUDIO {
-			t.params.Logger.Infow("egress-service does not need to subscribe to audio tracks")
-			return nil, ErrTrackNotNeeded
-		}
-	} else {
-		if t.params.MediaTrack.Kind() == livekit.TrackType_AUDIO {
-			if t.params.MediaTrack.PublisherIdentity() != "livekit-bridge" {
-				t.params.Logger.Infow("Not allowed to subscribe to non livekit-bridge track")
-				return nil, ErrTrackNotNeeded
-			}
-			if t.params.MediaTrack.Name() != string(sub.Identity()) {
-				t.params.Logger.Infow("Not allowed to subscribe to another user track")
-				return nil, ErrTrackNotNeeded
-			}
-		}
-	}
-
-	var rtcpFeedback []webrtc.RTCPFeedback
-	var maxTrack int
-	switch t.params.MediaTrack.Kind() {
-	case livekit.TrackType_AUDIO:
-		rtcpFeedback = t.params.SubscriberConfig.RTCPFeedback.Audio
-		maxTrack = t.params.ReceiverConfig.PacketBufferSizeAudio
-	case livekit.TrackType_VIDEO:
-		rtcpFeedback = t.params.SubscriberConfig.RTCPFeedback.Video
-		maxTrack = t.params.ReceiverConfig.PacketBufferSizeVideo
-	}
-	codecs := wr.Codecs()
-	for _, c := range codecs {
-		c.RTCPFeedback = rtcpFeedback
-	}
-
-	streamID := wr.StreamID()
-	if sub.SupportsSyncStreamID() && t.params.MediaTrack.Stream() != "" {
-		streamID = PackSyncStreamID(t.params.MediaTrack.PublisherID(), t.params.MediaTrack.Stream())
-	}
-
-	var trailer []byte
-	if t.params.MediaTrack.IsEncrypted() {
-		trailer = sub.GetTrailer()
-	}
-
-	downTrack, err := sfu.NewDownTrack(sfu.DowntrackParams{
-		Codecs:                         codecs,
-		Source:                         t.params.MediaTrack.Source(),
-		Receiver:                       wr,
-		BufferFactory:                  sub.GetBufferFactory(),
-		SubID:                          subscriberID,
-		StreamID:                       streamID,
-		MaxTrack:                       maxTrack,
-		PlayoutDelayLimit:              sub.GetPlayoutDelayConfig(),
-		Pacer:                          sub.GetPacer(),
-		Trailer:                        trailer,
-		Logger:                         LoggerWithTrack(sub.GetLogger().WithComponent(sutils.ComponentSub), trackID, t.params.IsRelayed),
-		RTCPWriter:                     sub.WriteSubscriberRTCP,
-		DisableSenderReportPassThrough: sub.GetDisableSenderReportPassThrough(),
+	subTrack, err := NewSubscribedTrack(SubscribedTrackParams{
+		ReceiverConfig:              t.params.ReceiverConfig,
+		SubscriberConfig:            t.params.SubscriberConfig,
+		Subscriber:                  sub,
+		MediaTrack:                  t.params.MediaTrack,
+		AdaptiveStream:              sub.GetAdaptiveStream(),
+		EnableStartAtDesiredQuality: sub.GetEnableStartAtDesiredQuality(),
+		TelemetryListener:           sub.GetTelemetryListener(),
+		WrappedReceiver:             wr,
+		IsRelayed:                   t.params.IsRelayed,
+		OnDownTrackCreated:          t.onDownTrackCreated,
+		OnDownTrackClosed: func(subscriberID livekit.ParticipantID) {
+			t.subscribedTracksMu.Lock()
+			delete(t.subscribedTracks, subscriberID)
+			t.subscribedTracksMu.Unlock()
+		},
+		OnSubscriberMaxQualityChange: t.onSubscriberMaxQualityChange,
+		OnSubscriberAudioCodecChange: t.onSubscriberAudioCodecChange,
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	if t.onDownTrackCreated != nil {
-		t.onDownTrackCreated(downTrack)
-	}
-
-	subTrack := NewSubscribedTrack(SubscribedTrackParams{
-		PublisherID:       t.params.MediaTrack.PublisherID(),
-		PublisherIdentity: t.params.MediaTrack.PublisherIdentity(),
-		PublisherVersion:  t.params.MediaTrack.PublisherVersion(),
-		Subscriber:        sub,
-		MediaTrack:        t.params.MediaTrack,
-		DownTrack:         downTrack,
-		AdaptiveStream:    sub.GetAdaptiveStream(),
-	})
-
-	subTrack.AddOnBind(func(err error) {
-		if err == nil {
-			t.params.MediaTrack.OnTrackSubscribed()
-		}
-	})
-
 	// Bind callback can happen from replaceTrack, so set it up early
-	var reusingTransceiver atomic.Bool
-	var dtState sfu.DownTrackState
-	downTrack.OnCodecNegotiated(func(codec webrtc.RTPCodecCapability) {
-		if !wr.DetermineReceiver(codec) {
-			if t.onSubscriberMaxQualityChange != nil {
-				go func() {
-					spatial := buffer.VideoQualityToSpatialLayer(livekit.VideoQuality_HIGH, t.params.MediaTrack.ToProto())
-					t.onSubscriberMaxQualityChange(downTrack.SubscriberID(), codec, spatial)
-				}()
-			}
+	downTrack := subTrack.DownTrack()
+	added := false
+	defer func() {
+		if !added {
+			downTrack.CloseWithFlush(false, true)
 		}
-	})
+	}()
 	downTrack.OnBinding(func(err error) {
 		if err != nil {
 			go subTrack.Bound(err)
 			return
 		}
-		if reusingTransceiver.Load() {
-			sub.GetLogger().Debugw("seeding downtrack state", "trackID", trackID)
-			downTrack.SeedState(dtState)
+		if dtState := subTrack.pendingSeed.Swap(nil); dtState != nil {
+			downTrack.SeedState(*dtState)
 		}
 		if err = wr.AddDownTrack(downTrack); err != nil && err != sfu.ErrReceiverClosed {
 			sub.GetLogger().Errorw(
@@ -228,32 +187,13 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 		subTrack.SetPublisherMuted(t.params.MediaTrack.IsMuted())
 	})
 
-	downTrack.OnStatsUpdate(func(_ *sfu.DownTrack, stat *livekit.AnalyticsStat) {
-		key := telemetry.StatsKeyForTrack(livekit.StreamType_DOWNSTREAM, subscriberID, trackID, t.params.MediaTrack.Source(), t.params.MediaTrack.Kind())
-		t.params.Telemetry.TrackStats(key, stat)
-	})
-
-	downTrack.OnMaxLayerChanged(func(dt *sfu.DownTrack, layer int32) {
-		if t.onSubscriberMaxQualityChange != nil {
-			t.onSubscriberMaxQualityChange(dt.SubscriberID(), dt.Codec(), layer)
-		}
-	})
-
-	downTrack.OnRttUpdate(func(_ *sfu.DownTrack, rtt uint32) {
-		go sub.UpdateMediaRTT(rtt)
-	})
-
-	downTrack.AddReceiverReportListener(func(dt *sfu.DownTrack, report *rtcp.ReceiverReport) {
-		sub.HandleReceiverReport(dt, report)
-	})
-
 	var transceiver *webrtc.RTPTransceiver
 	var sender *webrtc.RTPSender
 
 	// try cached RTP senders for a chance to replace track
 	var existingTransceiver *webrtc.RTPTransceiver
 	replacedTrack := false
-	existingTransceiver, dtState = sub.GetCachedDownTrack(trackID)
+	existingTransceiver, dtState := sub.GetCachedDownTrack(trackID)
 	if existingTransceiver != nil {
 		sub.GetLogger().Debugw(
 			"trying to use existing transceiver",
@@ -261,7 +201,7 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 			"publisherID", subTrack.PublisherID(),
 			"trackID", trackID,
 		)
-		reusingTransceiver.Store(true)
+		subTrack.pendingSeed.Store(&dtState)
 		rtpSender := existingTransceiver.Sender()
 		if rtpSender != nil {
 			// replaced track will bind immediately without negotiation, SetTransceiver first before bind
@@ -290,7 +230,7 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 			// will happen and that will notify remote of this stopped
 			// transceiver
 			existingTransceiver.Stop()
-			reusingTransceiver.Store(false)
+			subTrack.pendingSeed.Store(nil)
 		}
 	}
 
@@ -298,26 +238,27 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 	if transceiver == nil {
 		info := t.params.MediaTrack.ToProto()
 		addTrackParams := types.AddTrackParams{
-			Stereo: info.Stereo,
-			Red:    !info.DisableRed,
+			Stereo: slices.Contains(info.AudioFeatures, livekit.AudioTrackFeature_TF_STEREO),
+			Red:    IsRedEnabled(info),
 		}
-		if addTrackParams.Red && (len(codecs) == 1 && strings.EqualFold(codecs[0].MimeType, webrtc.MimeTypeOpus)) {
+		codecs := wr.Codecs()
+		if addTrackParams.Red && (len(codecs) == 1 && mime.IsMimeTypeStringOpus(codecs[0].MimeType)) {
 			addTrackParams.Red = false
 		}
 
 		sub.VerifySubscribeParticipantInfo(subTrack.PublisherID(), subTrack.PublisherVersion())
-		if sub.SupportsTransceiverReuse() {
+		if sub.SupportsTransceiverReuse(t.params.MediaTrack) {
 			//
 			// AddTrack will create a new transceiver or re-use an unused one
 			// if the attributes match. This prevents SDP from bloating
 			// because of dormant transceivers building up.
 			//
-			sender, transceiver, err = sub.AddTrackToSubscriber(downTrack, addTrackParams)
+			sender, transceiver, err = sub.AddTrackLocal(downTrack, addTrackParams)
 			if err != nil {
 				return nil, err
 			}
 		} else {
-			sender, transceiver, err = sub.AddTransceiverFromTrackToSubscriber(downTrack, addTrackParams)
+			sender, transceiver, err = sub.AddTransceiverFromTrackLocal(downTrack, addTrackParams)
 			if err != nil {
 				return nil, err
 			}
@@ -329,8 +270,11 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 	sub.UncacheDownTrack(transceiver)
 
 	// negotiation isn't required if we've replaced track
+	// ONE-SHOT-SIGNALLING-MODE: this should not be needed, but that mode information is not available here,
+	//   but it is not detrimental to set this, needs clean up when participants modes are separated out better.
 	subTrack.SetNeedsNegotiation(!replacedTrack)
 	subTrack.SetRTPSender(sender)
+
 	// it is possible that subscribed track is closed before subscription manager sets
 	// the `OnClose` callback. That handler in subscription manager removes the track
 	// from the peer connection.
@@ -338,9 +282,10 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 	// But, the subscription could be removed early if the published track is closed
 	// while adding subscription. In those cases, subscription manager would not have set
 	// the `OnClose` callback. So, set it here to handle cases of early close.
+	// Subscription manager will reset this if this subscription proceeds till that point.
 	subTrack.OnClose(func(isExpectedToResume bool) {
 		if !isExpectedToResume {
-			if err := sub.RemoveTrackFromSubscriber(sender); err != nil {
+			if err := sub.RemoveTrackLocal(sender); err != nil {
 				t.params.Logger.Warnw("could not remove track from peer connection", err)
 			}
 		}
@@ -348,12 +293,9 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 
 	downTrack.SetTransceiver(transceiver)
 
-	downTrack.OnCloseHandler(func(isExpectedToResume bool) {
-		t.downTrackClosed(sub, subTrack, isExpectedToResume)
-	})
-
 	t.subscribedTracksMu.Lock()
 	t.subscribedTracks[subscriberID] = subTrack
+	added = true
 	t.subscribedTracksMu.Unlock()
 
 	return subTrack, nil
@@ -379,10 +321,10 @@ func (t *MediaTrackSubscriptions) closeSubscribedTrack(subTrack types.Subscribed
 	}
 
 	if isExpectedToResume {
-		dt.CloseWithFlush(false)
+		dt.CloseWithFlush(false, false)
 	} else {
 		// flushing blocks, avoid blocking when publisher removes all its subscribers
-		go dt.CloseWithFlush(true)
+		go dt.CloseWithFlush(true, true)
 	}
 }
 
@@ -397,13 +339,13 @@ func (t *MediaTrackSubscriptions) GetAllSubscribers() []livekit.ParticipantID {
 	return subs
 }
 
-func (t *MediaTrackSubscriptions) GetAllSubscribersForMime(mime string) []livekit.ParticipantID {
+func (t *MediaTrackSubscriptions) GetAllSubscribersForMime(mime mime.MimeType) []livekit.ParticipantID {
 	t.subscribedTracksMu.RLock()
 	defer t.subscribedTracksMu.RUnlock()
 
 	subs := make([]livekit.ParticipantID, 0, len(t.subscribedTracks))
 	for id, subTrack := range t.subscribedTracks {
-		if !strings.EqualFold(subTrack.DownTrack().Codec().MimeType, mime) {
+		if subTrack.DownTrack().Mime() != mime {
 			continue
 		}
 
@@ -447,8 +389,8 @@ func (t *MediaTrackSubscriptions) getAllSubscribedTracksLocked() []types.Subscri
 	return subTracks
 }
 
-func (t *MediaTrackSubscriptions) DebugInfo() []map[string]interface{} {
-	subscribedTrackInfo := make([]map[string]interface{}, 0)
+func (t *MediaTrackSubscriptions) DebugInfo() []map[string]any {
+	subscribedTrackInfo := make([]map[string]any, 0)
 	for _, val := range t.getAllSubscribedTracks() {
 		if st, ok := val.(*SubscribedTrack); ok {
 			subscribedTrackInfo = append(subscribedTrackInfo, st.DownTrack().DebugInfo())
@@ -456,28 +398,4 @@ func (t *MediaTrackSubscriptions) DebugInfo() []map[string]interface{} {
 	}
 
 	return subscribedTrackInfo
-}
-
-func (t *MediaTrackSubscriptions) downTrackClosed(
-	sub types.LocalParticipant,
-	subTrack types.SubscribedTrack,
-	isExpectedToResume bool,
-) {
-	// Cache transceiver for potential re-use on resume.
-	// To ensure subscription manager does not re-subscribe before caching,
-	// delete the subscribed track only after caching.
-	if isExpectedToResume {
-		dt := subTrack.DownTrack()
-		tr := dt.GetTransceiver()
-		if tr != nil {
-			sub.CacheDownTrack(subTrack.ID(), tr, dt.GetState())
-		}
-	}
-
-	go func() {
-		t.subscribedTracksMu.Lock()
-		delete(t.subscribedTracks, sub.ID())
-		t.subscribedTracksMu.Unlock()
-		subTrack.Close(isExpectedToResume)
-	}()
 }

@@ -33,12 +33,16 @@ var (
 			NumCpus:         1,
 			CpuLoad:         0.1,
 			LoadAvgLast1Min: 0.0,
-			NumRooms: 1,
-			NumClients: 2,
-			NumTracksIn: 4,
-			NumTracksOut: 8,
-			BytesInPerSec: 1000,
-			BytesOutPerSec: 2000,
+			NumRooms:        1,
+			NumClients:      2,
+			NumTracksIn:     4,
+			NumTracksOut:    8,
+			Rates: []*livekit.NodeStatsRate{
+				{
+					BytesIn:  1000,
+					BytesOut: 2000,
+				},
+			},
 		},
 	}
 
@@ -49,12 +53,16 @@ var (
 			NumCpus:         1,
 			CpuLoad:         0.5,
 			LoadAvgLast1Min: 0.5,
-			NumRooms: 5,
-			NumClients: 10,
-			NumTracksIn: 20,
-			NumTracksOut: 200,
-			BytesInPerSec: 5000,
-			BytesOutPerSec: 10000,
+			NumRooms:        5,
+			NumClients:      10,
+			NumTracksIn:     20,
+			NumTracksOut:    200,
+			Rates: []*livekit.NodeStatsRate{
+				{
+					BytesIn:  5000,
+					BytesOut: 10000,
+				},
+			},
 		},
 	}
 
@@ -65,18 +73,22 @@ var (
 			NumCpus:         1,
 			CpuLoad:         0.99,
 			LoadAvgLast1Min: 2.0,
-			NumRooms: 10,
-			NumClients: 20,
-			NumTracksIn: 40,
-			NumTracksOut: 800,
-			BytesInPerSec: 10000,
-			BytesOutPerSec: 40000,
+			NumRooms:        10,
+			NumClients:      20,
+			NumTracksIn:     40,
+			NumTracksOut:    800,
+			Rates: []*livekit.NodeStatsRate{
+				{
+					BytesIn:  10000,
+					BytesOut: 40000,
+				},
+			},
 		},
 	}
 )
 
 func TestSystemLoadSelector_SelectNode(t *testing.T) {
-	sel := selector.SystemLoadSelector{SysloadLimit: 1.0, SortBy: "random"}
+	sel := selector.SystemLoadSelector{SysloadLimit: 1.0, SortBy: "random", Algorithm: "lowest"}
 
 	var nodes []*livekit.Node
 	_, err := sel.SelectNode(nodes)
@@ -90,7 +102,7 @@ func TestSystemLoadSelector_SelectNode(t *testing.T) {
 
 	// Select a node with low load when available
 	nodes = []*livekit.Node{nodeLoadLow, nodeLoadHigh}
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		node, err := sel.SelectNode(nodes)
 		if err != nil {
 			t.Error(err)

@@ -16,11 +16,12 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
+	"time"
 
-	"github.com/livekit/livekit-server/pkg/config"
-	"github.com/livekit/livekit-server/pkg/telemetry"
+	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/ingress"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
@@ -28,14 +29,20 @@ import (
 	"github.com/livekit/protocol/utils"
 	"github.com/livekit/protocol/utils/guid"
 	"github.com/livekit/psrpc"
+	"github.com/livekit/psrpc/pkg/middleware"
+
+	"github.com/livekit/livekit-server/pkg/config"
+	"github.com/livekit/livekit-server/pkg/telemetry"
 )
 
+//counterfeiter:generate . IngressLauncher
 type IngressLauncher interface {
 	LaunchPullIngress(ctx context.Context, info *livekit.IngressInfo) (*livekit.IngressInfo, error)
 }
 
 type IngressService struct {
 	conf        *config.IngressConfig
+	limitConf   config.LimitConfig
 	nodeID      livekit.NodeID
 	bus         psrpc.MessageBus
 	psrpcClient rpc.IngressClient
@@ -47,6 +54,7 @@ type IngressService struct {
 
 func NewIngressServiceWithIngressLauncher(
 	conf *config.IngressConfig,
+	limitConf config.LimitConfig,
 	nodeID livekit.NodeID,
 	bus psrpc.MessageBus,
 	psrpcClient rpc.IngressClient,
@@ -58,6 +66,7 @@ func NewIngressServiceWithIngressLauncher(
 
 	return &IngressService{
 		conf:        conf,
+		limitConf:   limitConf,
 		nodeID:      nodeID,
 		bus:         bus,
 		psrpcClient: psrpcClient,
@@ -70,6 +79,7 @@ func NewIngressServiceWithIngressLauncher(
 
 func NewIngressService(
 	conf *config.IngressConfig,
+	limitConf config.LimitConfig,
 	nodeID livekit.NodeID,
 	bus psrpc.MessageBus,
 	psrpcClient rpc.IngressClient,
@@ -77,7 +87,7 @@ func NewIngressService(
 	io IOClient,
 	ts telemetry.TelemetryService,
 ) *IngressService {
-	s := NewIngressServiceWithIngressLauncher(conf, nodeID, bus, psrpcClient, store, io, ts, nil)
+	s := NewIngressServiceWithIngressLauncher(conf, limitConf, nodeID, bus, psrpcClient, store, io, ts, nil)
 
 	s.launcher = s
 
@@ -85,7 +95,7 @@ func NewIngressService(
 }
 
 func (s *IngressService) CreateIngress(ctx context.Context, req *livekit.CreateIngressRequest) (*livekit.IngressInfo, error) {
-	fields := []interface{}{
+	fields := []any{
 		"inputType", req.InputType,
 		"name", req.Name,
 	}
@@ -121,6 +131,9 @@ func (s *IngressService) CreateIngressWithUrl(ctx context.Context, urlStr string
 	if err != nil {
 		return nil, twirpAuthError(err)
 	}
+	if err := s.checkLimits(req.RoomName, req.ParticipantIdentity, req.ParticipantName, req.ParticipantMetadata); err != nil {
+		return nil, err
+	}
 	if s.store == nil {
 		return nil, ErrIngressNotConnected
 	}
@@ -131,22 +144,32 @@ func (s *IngressService) CreateIngressWithUrl(ctx context.Context, urlStr string
 		}
 		urlObj, err := url.Parse(req.Url)
 		if err != nil {
-			return nil, psrpc.NewError(psrpc.InvalidArgument, err)
+			return nil, psrpc.NewErrorf(psrpc.InvalidArgument, "invalid source URL")
 		}
-		if urlObj.Scheme != "http" && urlObj.Scheme != "https" && urlObj.Scheme != "srt" {
+		switch urlObj.Scheme {
+		case "http", "https", "srt":
+		case "udp":
+			if !s.conf.EnableUDPURLPull {
+				return nil, ingress.ErrInvalidIngress("udp url pull is not enabled")
+			}
+		default:
 			return nil, ingress.ErrInvalidIngress(fmt.Sprintf("invalid url scheme %s", urlObj.Scheme))
 		}
 		// Marshall the URL again for sanitization
 		urlStr = urlObj.String()
 	}
 
-	var sk string
-	if req.InputType != livekit.IngressInput_URL_INPUT {
+	var ingressID, sk string
+	if req.InputType == livekit.IngressInput_URL_INPUT {
+		// Each URL pull create starts a session, so a repeated request ID must not reuse the ingress ID.
+		ingressID = guid.New(utils.IngressPrefix)
+	} else {
+		ingressID = DeterministicID(utils.IngressPrefix, RequestID(ctx))
 		sk = guid.New("")
 	}
 
 	info := &livekit.IngressInfo{
-		IngressId:           guid.New(utils.IngressPrefix),
+		IngressId:           ingressID,
 		Name:                req.Name,
 		StreamKey:           sk,
 		Url:                 urlStr,
@@ -159,6 +182,7 @@ func (s *IngressService) CreateIngressWithUrl(ctx context.Context, urlStr string
 		ParticipantName:     req.ParticipantName,
 		ParticipantMetadata: req.ParticipantMetadata,
 		State:               &livekit.IngressState{},
+		Enabled:             req.Enabled,
 	}
 
 	switch req.InputType {
@@ -189,23 +213,31 @@ func (s *IngressService) CreateIngressWithUrl(ctx context.Context, urlStr string
 		if err != nil {
 			return info, err
 		}
-	}
-
-	// TODO Remove this store Ingress call for URL pull as it is redundant since
-	// the ingress service sends a CreateIngress RPC
-	_, err = s.io.CreateIngress(ctx, info)
-	switch err {
-	case nil:
-		break
-	case ingress.ErrIngressOutOfDate:
-		// Error returned if the ingress was already created by the ingress service
-		err = nil
-	default:
-		logger.Errorw("could not create ingress object", err)
-		return nil, err
+		// The Ingress instance will create the ingress object when handling the URL pull ingress
+	} else {
+		var resp *rpc.CreateIngressResponse
+		resp, err = s.io.CreateIngress(ctx, info)
+		switch err {
+		case nil:
+			if resp.GetInfo() != nil {
+				info = resp.GetInfo()
+			}
+		case ingress.ErrIngressOutOfDate:
+			// Error returned if the ingress was already created by the ingress service
+			err = nil
+		default:
+			logger.Errorw("could not create ingress object", err)
+			return nil, err
+		}
 	}
 
 	return info, nil
+}
+
+// checkLimits rejects values the ingress participant could not join with, as the join path
+// runs the same check on the token the ingress mints from them.
+func (s *IngressService) checkLimits(roomName, identity, name, metadata string) error {
+	return CheckConnectLimits(logger.GetLogger(), s.limitConf, identity, livekit.RoomName(roomName), &auth.ClaimGrants{Name: name, Metadata: metadata})
 }
 
 func (s *IngressService) LaunchPullIngress(ctx context.Context, info *livekit.IngressInfo) (*livekit.IngressInfo, error) {
@@ -217,7 +249,7 @@ func (s *IngressService) LaunchPullIngress(ctx context.Context, info *livekit.In
 }
 
 func updateEnableTranscoding(info *livekit.IngressInfo) {
-	// Set BypassTranscoding as well for backward compatiblity
+	// Set BypassTranscoding as well for backward compatibility
 	if info.EnableTranscoding != nil {
 		info.BypassTranscoding = !*info.EnableTranscoding
 		return
@@ -261,6 +293,10 @@ func updateInfoUsingRequest(req *livekit.UpdateIngressRequest, info *livekit.Ing
 		info.Video = req.Video
 	}
 
+	if req.Enabled != nil {
+		info.Enabled = req.Enabled
+	}
+
 	if err := ingress.ValidateForSerialization(info); err != nil {
 		return err
 	}
@@ -271,7 +307,7 @@ func updateInfoUsingRequest(req *livekit.UpdateIngressRequest, info *livekit.Ing
 }
 
 func (s *IngressService) UpdateIngress(ctx context.Context, req *livekit.UpdateIngressRequest) (*livekit.IngressInfo, error) {
-	fields := []interface{}{
+	fields := []any{
 		"ingress", req.IngressId,
 		"name", req.Name,
 	}
@@ -283,8 +319,12 @@ func (s *IngressService) UpdateIngress(ctx context.Context, req *livekit.UpdateI
 	if err != nil {
 		return nil, twirpAuthError(err)
 	}
+	if err := s.checkLimits(req.RoomName, req.ParticipantIdentity, req.ParticipantName, req.ParticipantMetadata); err != nil {
+		return nil, err
+	}
 
-	if s.psrpcClient == nil {
+	// without redis there is a client, on the local message bus, but no store
+	if s.psrpcClient == nil || s.store == nil {
 		return nil, ErrIngressNotConnected
 	}
 
@@ -292,6 +332,12 @@ func (s *IngressService) UpdateIngress(ctx context.Context, req *livekit.UpdateI
 	if err != nil {
 		logger.Errorw("could not load ingress info", err)
 		return nil, err
+	}
+	if info.State == nil {
+		// LoadIngress reads the info and the state from separate keys, so the state
+		// can be missing: a concurrent DeleteIngress, or a create whose state write
+		// failed. Treat it as an empty state, as IOInfoService.UpdateIngressState does.
+		info.State = &livekit.IngressState{}
 	}
 
 	if !info.Reusable {
@@ -325,7 +371,10 @@ func (s *IngressService) UpdateIngress(ctx context.Context, req *livekit.UpdateI
 		}
 
 		// Do not store the returned state as the ingress service will do it
-		if _, err = s.psrpcClient.UpdateIngress(ctx, req.IngressId, req); err != nil {
+		if err = s.callActiveIngress(ctx, req.IngressId, func(ctx context.Context) error {
+			_, err := s.psrpcClient.UpdateIngress(ctx, req.IngressId, req)
+			return err
+		}); err != nil {
 			logger.Warnw("could not update active ingress", err)
 		}
 	}
@@ -373,7 +422,8 @@ func (s *IngressService) DeleteIngress(ctx context.Context, req *livekit.DeleteI
 		return nil, twirpAuthError(err)
 	}
 
-	if s.psrpcClient == nil {
+	// without redis there is a client, on the local message bus, but no store
+	if s.psrpcClient == nil || s.store == nil {
 		return nil, ErrIngressNotConnected
 	}
 
@@ -381,11 +431,18 @@ func (s *IngressService) DeleteIngress(ctx context.Context, req *livekit.DeleteI
 	if err != nil {
 		return nil, err
 	}
+	if info.State == nil {
+		// The state key can be missing, see UpdateIngress.
+		info.State = &livekit.IngressState{}
+	}
 
 	switch info.State.Status {
 	case livekit.IngressState_ENDPOINT_BUFFERING,
 		livekit.IngressState_ENDPOINT_PUBLISHING:
-		if _, err = s.psrpcClient.DeleteIngress(ctx, req.IngressId, req); err != nil {
+		if err = s.callActiveIngress(ctx, req.IngressId, func(ctx context.Context) error {
+			_, err := s.psrpcClient.DeleteIngress(ctx, req.IngressId, req)
+			return err
+		}); err != nil {
 			logger.Warnw("could not stop active ingress", err)
 		}
 	}
@@ -401,4 +458,36 @@ func (s *IngressService) DeleteIngress(ctx context.Context, req *livekit.DeleteI
 	s.telemetry.IngressDeleted(ctx, info)
 
 	return info, nil
+}
+
+// callActiveIngress makes an RPC to an ingress whose stored state says it is
+// active. A stale state has no server to receive the RPC. Rather than let psrpc
+// retry that, reload the ingress, and retry only while it is still active.
+func (s *IngressService) callActiveIngress(ctx context.Context, ingressID string, call func(context.Context) error) error {
+	callCtx := middleware.WithoutNoSubscriberRetry(ctx)
+	deadline := time.Now().Add(noSubscriberRetryTimeout)
+	for {
+		err := call(callCtx)
+		var nse *psrpc.NoSubscriberError
+		if !errors.As(err, &nse) || time.Now().After(deadline) {
+			return err
+		}
+
+		info, loadErr := s.store.LoadIngress(ctx, ingressID)
+		if loadErr != nil {
+			return err
+		}
+		switch info.GetState().GetStatus() {
+		case livekit.IngressState_ENDPOINT_BUFFERING,
+			livekit.IngressState_ENDPOINT_PUBLISHING:
+		default:
+			return err
+		}
+
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(noSubscriberRetryInterval):
+		}
+	}
 }

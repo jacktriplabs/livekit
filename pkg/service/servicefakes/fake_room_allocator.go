@@ -10,7 +10,18 @@ import (
 )
 
 type FakeRoomAllocator struct {
-	CreateRoomStub        func(context.Context, *livekit.CreateRoomRequest, bool) (*livekit.Room, *livekit.RoomInternal, bool, error)
+	AutoCreateEnabledStub        func(context.Context) bool
+	autoCreateEnabledMutex       sync.RWMutex
+	autoCreateEnabledArgsForCall []struct {
+		arg1 context.Context
+	}
+	autoCreateEnabledReturns struct {
+		result1 bool
+	}
+	autoCreateEnabledReturnsOnCall map[int]struct {
+		result1 bool
+	}
+	CreateRoomStub        func(context.Context, *livekit.CreateRoomRequest, bool) (*livekit.Room, *livekit.RoomInternal, *livekit.CreateRoomRequest, bool, error)
 	createRoomMutex       sync.RWMutex
 	createRoomArgsForCall []struct {
 		arg1 context.Context
@@ -20,24 +31,16 @@ type FakeRoomAllocator struct {
 	createRoomReturns struct {
 		result1 *livekit.Room
 		result2 *livekit.RoomInternal
-		result3 bool
-		result4 error
+		result3 *livekit.CreateRoomRequest
+		result4 bool
+		result5 error
 	}
 	createRoomReturnsOnCall map[int]struct {
 		result1 *livekit.Room
 		result2 *livekit.RoomInternal
-		result3 bool
-		result4 error
-	}
-	CreateRoomEnabledStub        func() bool
-	createRoomEnabledMutex       sync.RWMutex
-	createRoomEnabledArgsForCall []struct {
-	}
-	createRoomEnabledReturns struct {
-		result1 bool
-	}
-	createRoomEnabledReturnsOnCall map[int]struct {
-		result1 bool
+		result3 *livekit.CreateRoomRequest
+		result4 bool
+		result5 error
 	}
 	SelectRoomNodeStub        func(context.Context, livekit.RoomName, livekit.NodeID) error
 	selectRoomNodeMutex       sync.RWMutex
@@ -68,7 +71,68 @@ type FakeRoomAllocator struct {
 	invocationsMutex sync.RWMutex
 }
 
-func (fake *FakeRoomAllocator) CreateRoom(arg1 context.Context, arg2 *livekit.CreateRoomRequest, arg3 bool) (*livekit.Room, *livekit.RoomInternal, bool, error) {
+func (fake *FakeRoomAllocator) AutoCreateEnabled(arg1 context.Context) bool {
+	fake.autoCreateEnabledMutex.Lock()
+	ret, specificReturn := fake.autoCreateEnabledReturnsOnCall[len(fake.autoCreateEnabledArgsForCall)]
+	fake.autoCreateEnabledArgsForCall = append(fake.autoCreateEnabledArgsForCall, struct {
+		arg1 context.Context
+	}{arg1})
+	stub := fake.AutoCreateEnabledStub
+	fakeReturns := fake.autoCreateEnabledReturns
+	fake.recordInvocation("AutoCreateEnabled", []interface{}{arg1})
+	fake.autoCreateEnabledMutex.Unlock()
+	if stub != nil {
+		return stub(arg1)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeRoomAllocator) AutoCreateEnabledCallCount() int {
+	fake.autoCreateEnabledMutex.RLock()
+	defer fake.autoCreateEnabledMutex.RUnlock()
+	return len(fake.autoCreateEnabledArgsForCall)
+}
+
+func (fake *FakeRoomAllocator) AutoCreateEnabledCalls(stub func(context.Context) bool) {
+	fake.autoCreateEnabledMutex.Lock()
+	defer fake.autoCreateEnabledMutex.Unlock()
+	fake.AutoCreateEnabledStub = stub
+}
+
+func (fake *FakeRoomAllocator) AutoCreateEnabledArgsForCall(i int) context.Context {
+	fake.autoCreateEnabledMutex.RLock()
+	defer fake.autoCreateEnabledMutex.RUnlock()
+	argsForCall := fake.autoCreateEnabledArgsForCall[i]
+	return argsForCall.arg1
+}
+
+func (fake *FakeRoomAllocator) AutoCreateEnabledReturns(result1 bool) {
+	fake.autoCreateEnabledMutex.Lock()
+	defer fake.autoCreateEnabledMutex.Unlock()
+	fake.AutoCreateEnabledStub = nil
+	fake.autoCreateEnabledReturns = struct {
+		result1 bool
+	}{result1}
+}
+
+func (fake *FakeRoomAllocator) AutoCreateEnabledReturnsOnCall(i int, result1 bool) {
+	fake.autoCreateEnabledMutex.Lock()
+	defer fake.autoCreateEnabledMutex.Unlock()
+	fake.AutoCreateEnabledStub = nil
+	if fake.autoCreateEnabledReturnsOnCall == nil {
+		fake.autoCreateEnabledReturnsOnCall = make(map[int]struct {
+			result1 bool
+		})
+	}
+	fake.autoCreateEnabledReturnsOnCall[i] = struct {
+		result1 bool
+	}{result1}
+}
+
+func (fake *FakeRoomAllocator) CreateRoom(arg1 context.Context, arg2 *livekit.CreateRoomRequest, arg3 bool) (*livekit.Room, *livekit.RoomInternal, *livekit.CreateRoomRequest, bool, error) {
 	fake.createRoomMutex.Lock()
 	ret, specificReturn := fake.createRoomReturnsOnCall[len(fake.createRoomArgsForCall)]
 	fake.createRoomArgsForCall = append(fake.createRoomArgsForCall, struct {
@@ -84,9 +148,9 @@ func (fake *FakeRoomAllocator) CreateRoom(arg1 context.Context, arg2 *livekit.Cr
 		return stub(arg1, arg2, arg3)
 	}
 	if specificReturn {
-		return ret.result1, ret.result2, ret.result3, ret.result4
+		return ret.result1, ret.result2, ret.result3, ret.result4, ret.result5
 	}
-	return fakeReturns.result1, fakeReturns.result2, fakeReturns.result3, fakeReturns.result4
+	return fakeReturns.result1, fakeReturns.result2, fakeReturns.result3, fakeReturns.result4, fakeReturns.result5
 }
 
 func (fake *FakeRoomAllocator) CreateRoomCallCount() int {
@@ -95,7 +159,7 @@ func (fake *FakeRoomAllocator) CreateRoomCallCount() int {
 	return len(fake.createRoomArgsForCall)
 }
 
-func (fake *FakeRoomAllocator) CreateRoomCalls(stub func(context.Context, *livekit.CreateRoomRequest, bool) (*livekit.Room, *livekit.RoomInternal, bool, error)) {
+func (fake *FakeRoomAllocator) CreateRoomCalls(stub func(context.Context, *livekit.CreateRoomRequest, bool) (*livekit.Room, *livekit.RoomInternal, *livekit.CreateRoomRequest, bool, error)) {
 	fake.createRoomMutex.Lock()
 	defer fake.createRoomMutex.Unlock()
 	fake.CreateRoomStub = stub
@@ -108,19 +172,20 @@ func (fake *FakeRoomAllocator) CreateRoomArgsForCall(i int) (context.Context, *l
 	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
 }
 
-func (fake *FakeRoomAllocator) CreateRoomReturns(result1 *livekit.Room, result2 *livekit.RoomInternal, result3 bool, result4 error) {
+func (fake *FakeRoomAllocator) CreateRoomReturns(result1 *livekit.Room, result2 *livekit.RoomInternal, result3 *livekit.CreateRoomRequest, result4 bool, result5 error) {
 	fake.createRoomMutex.Lock()
 	defer fake.createRoomMutex.Unlock()
 	fake.CreateRoomStub = nil
 	fake.createRoomReturns = struct {
 		result1 *livekit.Room
 		result2 *livekit.RoomInternal
-		result3 bool
-		result4 error
-	}{result1, result2, result3, result4}
+		result3 *livekit.CreateRoomRequest
+		result4 bool
+		result5 error
+	}{result1, result2, result3, result4, result5}
 }
 
-func (fake *FakeRoomAllocator) CreateRoomReturnsOnCall(i int, result1 *livekit.Room, result2 *livekit.RoomInternal, result3 bool, result4 error) {
+func (fake *FakeRoomAllocator) CreateRoomReturnsOnCall(i int, result1 *livekit.Room, result2 *livekit.RoomInternal, result3 *livekit.CreateRoomRequest, result4 bool, result5 error) {
 	fake.createRoomMutex.Lock()
 	defer fake.createRoomMutex.Unlock()
 	fake.CreateRoomStub = nil
@@ -128,69 +193,18 @@ func (fake *FakeRoomAllocator) CreateRoomReturnsOnCall(i int, result1 *livekit.R
 		fake.createRoomReturnsOnCall = make(map[int]struct {
 			result1 *livekit.Room
 			result2 *livekit.RoomInternal
-			result3 bool
-			result4 error
+			result3 *livekit.CreateRoomRequest
+			result4 bool
+			result5 error
 		})
 	}
 	fake.createRoomReturnsOnCall[i] = struct {
 		result1 *livekit.Room
 		result2 *livekit.RoomInternal
-		result3 bool
-		result4 error
-	}{result1, result2, result3, result4}
-}
-
-func (fake *FakeRoomAllocator) CreateRoomEnabled() bool {
-	fake.createRoomEnabledMutex.Lock()
-	ret, specificReturn := fake.createRoomEnabledReturnsOnCall[len(fake.createRoomEnabledArgsForCall)]
-	fake.createRoomEnabledArgsForCall = append(fake.createRoomEnabledArgsForCall, struct {
-	}{})
-	stub := fake.CreateRoomEnabledStub
-	fakeReturns := fake.createRoomEnabledReturns
-	fake.recordInvocation("CreateRoomEnabled", []interface{}{})
-	fake.createRoomEnabledMutex.Unlock()
-	if stub != nil {
-		return stub()
-	}
-	if specificReturn {
-		return ret.result1
-	}
-	return fakeReturns.result1
-}
-
-func (fake *FakeRoomAllocator) CreateRoomEnabledCallCount() int {
-	fake.createRoomEnabledMutex.RLock()
-	defer fake.createRoomEnabledMutex.RUnlock()
-	return len(fake.createRoomEnabledArgsForCall)
-}
-
-func (fake *FakeRoomAllocator) CreateRoomEnabledCalls(stub func() bool) {
-	fake.createRoomEnabledMutex.Lock()
-	defer fake.createRoomEnabledMutex.Unlock()
-	fake.CreateRoomEnabledStub = stub
-}
-
-func (fake *FakeRoomAllocator) CreateRoomEnabledReturns(result1 bool) {
-	fake.createRoomEnabledMutex.Lock()
-	defer fake.createRoomEnabledMutex.Unlock()
-	fake.CreateRoomEnabledStub = nil
-	fake.createRoomEnabledReturns = struct {
-		result1 bool
-	}{result1}
-}
-
-func (fake *FakeRoomAllocator) CreateRoomEnabledReturnsOnCall(i int, result1 bool) {
-	fake.createRoomEnabledMutex.Lock()
-	defer fake.createRoomEnabledMutex.Unlock()
-	fake.CreateRoomEnabledStub = nil
-	if fake.createRoomEnabledReturnsOnCall == nil {
-		fake.createRoomEnabledReturnsOnCall = make(map[int]struct {
-			result1 bool
-		})
-	}
-	fake.createRoomEnabledReturnsOnCall[i] = struct {
-		result1 bool
-	}{result1}
+		result3 *livekit.CreateRoomRequest
+		result4 bool
+		result5 error
+	}{result1, result2, result3, result4, result5}
 }
 
 func (fake *FakeRoomAllocator) SelectRoomNode(arg1 context.Context, arg2 livekit.RoomName, arg3 livekit.NodeID) error {
@@ -321,14 +335,6 @@ func (fake *FakeRoomAllocator) ValidateCreateRoomReturnsOnCall(i int, result1 er
 func (fake *FakeRoomAllocator) Invocations() map[string][][]interface{} {
 	fake.invocationsMutex.RLock()
 	defer fake.invocationsMutex.RUnlock()
-	fake.createRoomMutex.RLock()
-	defer fake.createRoomMutex.RUnlock()
-	fake.createRoomEnabledMutex.RLock()
-	defer fake.createRoomEnabledMutex.RUnlock()
-	fake.selectRoomNodeMutex.RLock()
-	defer fake.selectRoomNodeMutex.RUnlock()
-	fake.validateCreateRoomMutex.RLock()
-	defer fake.validateCreateRoomMutex.RUnlock()
 	copiedInvocations := map[string][][]interface{}{}
 	for key, value := range fake.invocations {
 		copiedInvocations[key] = value

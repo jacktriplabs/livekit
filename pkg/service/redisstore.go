@@ -17,6 +17,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -66,6 +67,8 @@ const (
 
 	maxRetries = 5
 )
+
+var _ OSSServiceStore = (*RedisStore)(nil)
 
 type RedisStore struct {
 	rc           redis.UniversalClient
@@ -123,7 +126,9 @@ func (s *RedisStore) Stop() {
 
 func (s *RedisStore) StoreRoom(_ context.Context, room *livekit.Room, internal *livekit.RoomInternal) error {
 	if room.CreationTime == 0 {
-		room.CreationTime = time.Now().Unix()
+		now := time.Now()
+		room.CreationTime = now.Unix()
+		room.CreationTimeMs = now.UnixMilli()
 	}
 
 	roomData, err := proto.Marshal(room)
@@ -192,6 +197,16 @@ func (s *RedisStore) LoadRoom(_ context.Context, roomName livekit.RoomName, incl
 	return room, internal, nil
 }
 
+func (s *RedisStore) RoomExists(ctx context.Context, roomName livekit.RoomName) (bool, error) {
+	_, _, err := s.LoadRoom(ctx, roomName, false)
+	if err == ErrRoomNotFound {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (s *RedisStore) ListRooms(_ context.Context, roomNames []livekit.RoomName) ([]*livekit.Room, error) {
 	var items []string
 	var err error
@@ -201,8 +216,18 @@ func (s *RedisStore) ListRooms(_ context.Context, roomNames []livekit.RoomName) 
 			return nil, errors.Wrap(err, "could not get rooms")
 		}
 	} else {
-		names := livekit.IDsAsStrings(roomNames)
-		var results []interface{}
+		names := make([]string, 0, len(roomNames))
+		seen := make(map[livekit.RoomName]struct{}, len(roomNames))
+		for _, name := range roomNames {
+			if _, ok := seen[name]; !ok {
+				seen[name] = struct{}{}
+				names = append(names, string(name))
+			}
+		}
+		if len(names) == 0 {
+			return []*livekit.Room{}, nil
+		}
+		var results []any
 		results, err = s.rc.HMGet(s.ctx, RoomsKey, names...).Result()
 		if err != nil && err != redis.Nil {
 			return nil, errors.Wrap(err, "could not get rooms by names")
@@ -309,6 +334,11 @@ func (s *RedisStore) LoadParticipant(_ context.Context, roomName livekit.RoomNam
 		return nil, err
 	}
 	return &pi, nil
+}
+
+func (s *RedisStore) HasParticipant(ctx context.Context, roomName livekit.RoomName, identity livekit.ParticipantIdentity) (bool, error) {
+	p, err := s.LoadParticipant(ctx, roomName, identity)
+	return p != nil, utils.ScreenError(err, ErrParticipantNotFound)
 }
 
 func (s *RedisStore) ListParticipants(_ context.Context, roomName livekit.RoomName) ([]*livekit.ParticipantInfo, error) {
@@ -499,19 +529,20 @@ func egressEndedValue(roomName string, endedAt int64) string {
 }
 
 func parseEgressEnded(value string) (roomName string, endedAt int64, err error) {
-	s := strings.Split(value, "|")
-	if len(s) != 2 {
+	// a room name can contain the separator, the timestamp after it cannot
+	i := strings.LastIndexByte(value, '|')
+	if i < 0 {
 		err = errors.New("invalid egressEnded value")
 		return
 	}
 
-	roomName = s[0]
-	endedAt, err = strconv.ParseInt(s[1], 10, 64)
+	roomName = value[:i]
+	endedAt, err = strconv.ParseInt(value[i+1:], 10, 64)
 	return
 }
 
 func (s *RedisStore) StoreIngress(ctx context.Context, info *livekit.IngressInfo) error {
-	err := s.storeIngress(ctx, info)
+	err := s.storeIngress(ctx, info, false)
 	if err != nil {
 		return err
 	}
@@ -519,7 +550,9 @@ func (s *RedisStore) StoreIngress(ctx context.Context, info *livekit.IngressInfo
 	return s.storeIngressState(ctx, info.IngressId, nil)
 }
 
-func (s *RedisStore) storeIngress(_ context.Context, info *livekit.IngressInfo) error {
+// storeIngress writes the ingress info. With mustExist it fails with ErrIngressNotFound
+// instead of recreating an ingress that was deleted since the caller loaded it.
+func (s *RedisStore) storeIngress(_ context.Context, info *livekit.IngressInfo, mustExist bool) error {
 	if info.IngressId == "" {
 		return errors.New("Missing IngressId")
 	}
@@ -528,7 +561,7 @@ func (s *RedisStore) storeIngress(_ context.Context, info *livekit.IngressInfo) 
 	}
 
 	// ignore state
-	infoCopy := utils.CloneProto(info)
+	infoCopy := proto.CloneOf(info)
 	infoCopy.State = nil
 
 	data, err := proto.Marshal(infoCopy)
@@ -543,6 +576,11 @@ func (s *RedisStore) storeIngress(_ context.Context, info *livekit.IngressInfo) 
 		oldInfo, err := s.loadIngress(tx, info.IngressId)
 		switch err {
 		case ErrIngressNotFound:
+			if mustExist {
+				// Checked inside the WATCH: a delete landing after this point
+				// fails the EXEC instead of being overwritten.
+				return err
+			}
 			// Ingress doesn't exist yet
 		case nil:
 			oldRoom = oldInfo.RoomName
@@ -582,7 +620,7 @@ func (s *RedisStore) storeIngress(_ context.Context, info *livekit.IngressInfo) 
 	}
 
 	// Retry if the key has been changed.
-	for i := 0; i < maxRetries; i++ {
+	for range maxRetries {
 		err := s.rc.Watch(s.ctx, txf, IngressKey)
 		switch err {
 		case redis.TxFailedErr:
@@ -593,7 +631,7 @@ func (s *RedisStore) storeIngress(_ context.Context, info *livekit.IngressInfo) 
 		}
 	}
 
-	return nil
+	return psrpc.NewError(psrpc.Unavailable, errors.Wrapf(redis.TxFailedErr, "could not store ingress %s after %d attempts", info.IngressId, maxRetries))
 }
 
 func (s *RedisStore) storeIngressState(_ context.Context, ingressId string, state *livekit.IngressState) error {
@@ -657,7 +695,7 @@ func (s *RedisStore) storeIngressState(_ context.Context, ingressId string, stat
 	}
 
 	// Retry if the key has been changed.
-	for i := 0; i < maxRetries; i++ {
+	for range maxRetries {
 		err := s.rc.Watch(s.ctx, txf, IngressStatePrefix+ingressId)
 		switch err {
 		case redis.TxFailedErr:
@@ -668,7 +706,7 @@ func (s *RedisStore) storeIngressState(_ context.Context, ingressId string, stat
 		}
 	}
 
-	return nil
+	return psrpc.NewError(psrpc.Unavailable, errors.Wrapf(redis.TxFailedErr, "could not store ingress state %s after %d attempts", ingressId, maxRetries))
 }
 
 func (s *RedisStore) loadIngress(c redis.Cmdable, ingressId string) (*livekit.IngressInfo, error) {
@@ -808,7 +846,7 @@ func (s *RedisStore) ListIngress(_ context.Context, roomName livekit.RoomName) (
 }
 
 func (s *RedisStore) UpdateIngress(ctx context.Context, info *livekit.IngressInfo) error {
-	return s.storeIngress(ctx, info)
+	return s.storeIngress(ctx, info, true)
 }
 
 func (s *RedisStore) UpdateIngressState(ctx context.Context, ingressId string, state *livekit.IngressState) error {
@@ -831,7 +869,7 @@ func (s *RedisStore) DeleteIngress(_ context.Context, info *livekit.IngressInfo)
 }
 
 func (s *RedisStore) StoreAgentDispatch(_ context.Context, dispatch *livekit.AgentDispatch) error {
-	di := utils.CloneProto(dispatch)
+	di := proto.CloneOf(dispatch)
 
 	// Do not store jobs with the dispatch
 	if di.State != nil {
@@ -856,7 +894,7 @@ func (s *RedisStore) DeleteAgentDispatch(_ context.Context, dispatch *livekit.Ag
 
 func (s *RedisStore) ListAgentDispatches(_ context.Context, roomName livekit.RoomName) ([]*livekit.AgentDispatch, error) {
 	key := AgentDispatchPrefix + string(roomName)
-	dispatches, err := redisLoadMany[livekit.AgentDispatch](s.ctx, s, key)
+	dispatches, err := redisLoadAll[livekit.AgentDispatch](s.ctx, s, key)
 	if err != nil {
 		return nil, err
 	}
@@ -867,7 +905,7 @@ func (s *RedisStore) ListAgentDispatches(_ context.Context, roomName livekit.Roo
 	}
 
 	key = AgentJobPrefix + string(roomName)
-	jobs, err := redisLoadMany[livekit.Job](s.ctx, s, key)
+	jobs, err := redisLoadAll[livekit.Job](s.ctx, s, key)
 	if err != nil {
 		return nil, err
 	}
@@ -894,7 +932,7 @@ func (s *RedisStore) StoreAgentJob(_ context.Context, job *livekit.Job) error {
 
 	key := AgentJobPrefix + string(job.Room.Name)
 
-	jb := utils.CloneProto(job)
+	jb := proto.CloneOf(job)
 
 	// Do not store room with the job
 	jb.Room = nil
@@ -923,6 +961,40 @@ func (s *RedisStore) DeleteAgentJob(_ context.Context, job *livekit.Job) error {
 	return s.rc.HDel(s.ctx, key, job.Id).Err()
 }
 
+// keeps the later notBefore and expiry of an existing revocation
+var revokeRoomParticipantScript = redis.NewScript(`
+local notBefore = tonumber(ARGV[1])
+local ttl = tonumber(ARGV[2])
+local current = tonumber(redis.call("GET", KEYS[1]))
+if current ~= nil and current > notBefore then
+	notBefore = current
+end
+local currentTTL = redis.call("PTTL", KEYS[1])
+if currentTTL > ttl then
+	ttl = currentTTL
+end
+redis.call("SET", KEYS[1], notBefore, "PX", ttl)
+return 1
+`)
+
+func (s *RedisStore) RevokeRoomParticipant(ctx context.Context, room livekit.RoomName, identity livekit.ParticipantIdentity, notBefore time.Time, ttl time.Duration) error {
+	key := GenRoomParticipantRevocationIdentifier(identity, room)
+	return revokeRoomParticipantScript.Run(ctx, s.rc, []string{key}, notBefore.Unix(), ttl.Milliseconds()).Err()
+}
+
+func (s *RedisStore) IsRoomParticipantRevoked(ctx context.Context, identity livekit.ParticipantIdentity, room livekit.RoomName) (bool, *time.Time, error) {
+	revocationTimeInt, err := s.rc.Get(ctx, GenRoomParticipantRevocationIdentifier(identity, room)).Int64()
+	if err == redis.Nil {
+		return false, nil, nil
+	}
+	if err != nil {
+		return false, nil, err
+	}
+
+	revocationTime := time.Unix(revocationTimeInt, 0)
+	return true, &revocationTime, nil
+}
+
 func redisStoreOne(ctx context.Context, s *RedisStore, key, id string, p proto.Message) error {
 	if id == "" {
 		return errors.New("id is not set")
@@ -934,10 +1006,12 @@ func redisStoreOne(ctx context.Context, s *RedisStore, key, id string, p proto.M
 	return s.rc.HSet(s.ctx, key, id, data).Err()
 }
 
-func redisLoadOne[T any, P interface {
+type protoMsg[T any] interface {
 	*T
 	proto.Message
-}](ctx context.Context, s *RedisStore, key, id string, notFoundErr error) (P, error) {
+}
+
+func redisLoadOne[T any, P protoMsg[T]](ctx context.Context, s *RedisStore, key, id string, notFoundErr error) (P, error) {
 	data, err := s.rc.HGet(s.ctx, key, id).Result()
 	if err == redis.Nil {
 		return nil, notFoundErr
@@ -952,11 +1026,8 @@ func redisLoadOne[T any, P interface {
 	return p, err
 }
 
-func redisLoadMany[T any, P interface {
-	*T
-	proto.Message
-}](ctx context.Context, s *RedisStore, key string) ([]P, error) {
-	data, err := s.rc.HGetAll(s.ctx, key).Result()
+func redisLoadAll[T any, P protoMsg[T]](ctx context.Context, s *RedisStore, key string) ([]P, error) {
+	data, err := s.rc.HVals(s.ctx, key).Result()
 	if err == redis.Nil {
 		return nil, nil
 	} else if err != nil {
@@ -973,4 +1044,104 @@ func redisLoadMany[T any, P interface {
 	}
 
 	return list, nil
+}
+
+func redisLoadBatch[T any, P protoMsg[T]](ctx context.Context, s *RedisStore, key string, ids []string, keepEmpty bool) ([]P, error) {
+	data, err := s.rc.HMGet(s.ctx, key, ids...).Result()
+	if err == redis.Nil {
+		if keepEmpty {
+			return make([]P, len(ids)), nil
+		}
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	if !keepEmpty {
+		list := make([]P, 0, len(data))
+		for _, v := range data {
+			if d, ok := v.(string); ok {
+				var p P = new(T)
+				if err = proto.Unmarshal([]byte(d), p); err != nil {
+					return list, err
+				}
+				list = append(list, p)
+			}
+		}
+		return list, nil
+	}
+	// Keep zero values where ID was not found.
+	list := make([]P, len(ids))
+	for i := range ids {
+		if d, ok := data[i].(string); ok {
+			var p P = new(T)
+			if err = proto.Unmarshal([]byte(d), p); err != nil {
+				return list, err
+			}
+			list[i] = p
+		}
+	}
+	return list, nil
+}
+
+func redisIDs(ctx context.Context, s *RedisStore, key string) ([]string, error) {
+	list, err := s.rc.HKeys(s.ctx, key).Result()
+	if err == redis.Nil {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	slices.Sort(list)
+	return list, nil
+}
+
+type protoEntity[T any] interface {
+	protoMsg[T]
+	ID() string
+}
+
+func redisIterPage[T any, P protoEntity[T]](ctx context.Context, s *RedisStore, key string, page *livekit.Pagination) ([]P, error) {
+	if page == nil {
+		return redisLoadAll[T, P](ctx, s, key)
+	}
+	ids, err := redisIDs(ctx, s, key)
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if page.AfterId != "" {
+		i, ok := slices.BinarySearch(ids, page.AfterId)
+		if ok {
+			i++
+		}
+		ids = ids[i:]
+		if len(ids) == 0 {
+			return nil, nil
+		}
+	}
+	limit := 1000
+	if page.Limit > 0 {
+		limit = int(page.Limit)
+	}
+	if len(ids) > limit {
+		ids = ids[:limit]
+	}
+	return redisLoadBatch[T, P](ctx, s, key, ids, false)
+}
+
+func sortProtos[T any, P protoEntity[T]](arr []P) {
+	slices.SortFunc(arr, func(a, b P) int {
+		return strings.Compare(a.ID(), b.ID())
+	})
+}
+
+func sortPage[T any, P protoEntity[T]](items []P, page *livekit.Pagination) []P {
+	sortProtos(items)
+	if page != nil {
+		if limit := int(page.Limit); limit > 0 && len(items) > limit {
+			items = items[:limit]
+		}
+	}
+	return items
 }

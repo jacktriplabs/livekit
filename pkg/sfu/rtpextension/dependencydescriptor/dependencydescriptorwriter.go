@@ -16,8 +16,7 @@ package dependencydescriptor
 
 import (
 	"fmt"
-
-	"golang.org/x/exp/slices"
+	"slices"
 )
 
 type TemplateMatch struct {
@@ -34,23 +33,28 @@ type DependencyDescriptorWriter struct {
 	descriptor   *DependencyDescriptor
 	structure    *FrameDependencyStructure
 	activeChains uint32
-	writer       *BitStreamWriter
+	writer       BitStreamWriter
 	bestTemplate TemplateMatch
 }
 
-func NewDependencyDescriptorWriter(buf []byte, structure *FrameDependencyStructure, activeChains uint32, descriptor *DependencyDescriptor) (*DependencyDescriptorWriter, error) {
-	writer := NewBitStreamWriter(buf)
-	w := &DependencyDescriptorWriter{
+func newDependencyDescriptorWriter(buf []byte, structure *FrameDependencyStructure, activeChains uint32, descriptor *DependencyDescriptor) DependencyDescriptorWriter {
+	return DependencyDescriptorWriter{
 		descriptor:   descriptor,
 		structure:    structure,
 		activeChains: activeChains,
-		writer:       writer,
+		writer:       BitStreamWriter{buf: buf},
 	}
-	return w, w.findBestTemplate()
 }
 
-func (w *DependencyDescriptorWriter) ResetBuf(buf []byte) {
-	w.writer = NewBitStreamWriter(buf)
+func NewDependencyDescriptorWriter(buf []byte, structure *FrameDependencyStructure, activeChains uint32, descriptor *DependencyDescriptor) (*DependencyDescriptorWriter, error) {
+	w := newDependencyDescriptorWriter(buf, structure, activeChains, descriptor)
+	return &w, w.findBestTemplate()
+}
+
+// withBuf returns a copy of the writer that writes into buf, value receiver so a caller owned buffer does not escape
+func (w DependencyDescriptorWriter) withBuf(buf []byte) DependencyDescriptorWriter {
+	w.writer = BitStreamWriter{buf: buf}
+	return w
 }
 
 func (w *DependencyDescriptorWriter) Write() error {
@@ -108,11 +112,14 @@ func (w *DependencyDescriptorWriter) findBestTemplate() error {
 		return fmt.Errorf("no template found for spatial layer %d and temporal layer %d", w.descriptor.FrameDependencies.SpatialId, w.descriptor.FrameDependencies.TemporalId)
 	}
 
-	for i, t := range w.structure.Templates[firstSameLayerIdx:] {
+	lastSameLayerIdx = firstSameLayerIdx
+	for i := firstSameLayerIdx + 1; i < len(w.structure.Templates); i++ {
+		t := w.structure.Templates[i]
 		if w.descriptor.FrameDependencies.SpatialId != t.SpatialId ||
 			w.descriptor.FrameDependencies.TemporalId != t.TemporalId {
-			lastSameLayerIdx = i + firstSameLayerIdx
+			break
 		}
+		lastSameLayerIdx = i
 	}
 
 	// Search if there any better template that have small extra size.
@@ -246,8 +253,8 @@ func (w *DependencyDescriptorWriter) writeExtendedFields() error {
 }
 
 func (w *DependencyDescriptorWriter) writeTemplateDependencyStructure() error {
-	if !(w.structure.StructureId >= 0 && w.structure.StructureId < MaxTemplates &&
-		w.structure.NumDecodeTargets > 0 && w.structure.NumDecodeTargets <= MaxDecodeTargets) {
+	if w.structure.StructureId < 0 || w.structure.StructureId >= MaxTemplates ||
+		w.structure.NumDecodeTargets <= 0 || w.structure.NumDecodeTargets > MaxDecodeTargets {
 		return fmt.Errorf("invalid arguments, structureId: %d, numDecodeTargets: %d", w.structure.StructureId, w.structure.NumDecodeTargets)
 	}
 
@@ -283,8 +290,8 @@ func (w *DependencyDescriptorWriter) writeTemplateDependencyStructure() error {
 }
 
 func (w *DependencyDescriptorWriter) writeTemplateLayers() error {
-	if !(len(w.structure.Templates) > 0 && len(w.structure.Templates) <= MaxTemplates &&
-		w.structure.Templates[0].SpatialId == 0 && w.structure.Templates[0].TemporalId == 0) {
+	if len(w.structure.Templates) <= 0 || len(w.structure.Templates) > MaxTemplates ||
+		w.structure.Templates[0].SpatialId != 0 || w.structure.Templates[0].TemporalId != 0 {
 		return fmt.Errorf("invalid templates, len %d, templates[0]: spatialId %d, temporalId %d", len(w.structure.Templates), w.structure.Templates[0].SpatialId, w.structure.Templates[0].TemporalId)
 	}
 	for i := 1; i < len(w.structure.Templates); i++ {
@@ -435,6 +442,9 @@ func (w *DependencyDescriptorWriter) writeFrameChains() error {
 	for i := 0; i < w.structure.NumChains; i++ {
 		chainDiff := 0
 		if w.activeChains&(1<<i) != 0 {
+			if i >= len(w.descriptor.FrameDependencies.ChainDiffs) {
+				return fmt.Errorf("no chain diff for chain %d, chain diffs: %d", i, len(w.descriptor.FrameDependencies.ChainDiffs))
+			}
 			chainDiff = w.descriptor.FrameDependencies.ChainDiffs[i]
 		}
 		if err := w.writeBits(uint64(chainDiff), 8); err != nil {

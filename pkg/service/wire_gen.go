@@ -9,7 +9,7 @@ package service
 import (
 	"fmt"
 	"github.com/livekit/livekit-server/pkg/agent"
-	"github.com/livekit/livekit-server/pkg/clientconfiguration"
+	"github.com/livekit/livekit-server/pkg/agent/endpoint"
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/livekit-server/pkg/sfu"
@@ -22,35 +22,33 @@ import (
 	"github.com/livekit/protocol/utils"
 	"github.com/livekit/protocol/webhook"
 	"github.com/livekit/psrpc"
-	"github.com/pion/turn/v2"
+	"github.com/livekit/psrpc/pkg/bus/redisbus"
+	"github.com/livekit/psrpc/pkg/middleware/otelpsrpc"
+	"github.com/pion/turn/v5"
 	"github.com/pkg/errors"
 	"github.com/redis/go-redis/v9"
 	"gopkg.in/yaml.v3"
 	"os"
 )
 
-import (
-	_ "net/http/pprof"
-)
-
 // Injectors from wire.go:
 
 func InitializeServer(conf *config.Config, currentNode routing.LocalNode) (*LivekitServer, error) {
 	limitConfig := getLimitConf(conf)
-	apiConfig := config.DefaultAPIConfig()
+	apiConfig := getAPIConf(conf)
 	universalClient, err := createRedisClient(conf)
 	if err != nil {
 		return nil, err
 	}
 	nodeID := getNodeID(currentNode)
-	messageBus := getMessageBus(universalClient)
+	psrpcConfig := getPSRPCConfig(conf)
+	v := getMessageBus(universalClient, psrpcConfig)
 	signalRelayConfig := getSignalRelayConfig(conf)
-	signalClient, err := routing.NewSignalClient(nodeID, messageBus, signalRelayConfig)
+	signalClient, err := routing.NewSignalClient(nodeID, v, signalRelayConfig)
 	if err != nil {
 		return nil, err
 	}
-	psrpcConfig := getPSRPCConfig(conf)
-	clientParams := getPSRPCClientParams(psrpcConfig, messageBus)
+	clientParams := getPSRPCClientParams(psrpcConfig, v)
 	roomConfig := getRoomConfig(conf)
 	roomManagerClient, err := routing.NewRoomManagerClient(clientParams, roomConfig)
 	if err != nil {
@@ -60,7 +58,8 @@ func InitializeServer(conf *config.Config, currentNode routing.LocalNode) (*Live
 	if err != nil {
 		return nil, err
 	}
-	router := routing.CreateRouter(universalClient, currentNode, signalClient, roomManagerClient, keepalivePubSub)
+	nodeStatsConfig := getNodeStatsConfig(conf)
+	router := routing.CreateRouter(universalClient, currentNode, signalClient, roomManagerClient, keepalivePubSub, nodeStatsConfig)
 	objectStore := createStore(universalClient)
 	roomAllocator, err := NewRoomAllocator(conf, router, objectStore)
 	if err != nil {
@@ -82,50 +81,65 @@ func InitializeServer(conf *config.Config, currentNode routing.LocalNode) (*Live
 		return nil, err
 	}
 	analyticsService := telemetry.NewAnalyticsService(conf, currentNode)
-	telemetryService := telemetry.NewTelemetryService(queuedNotifier, analyticsService)
-	ioInfoService, err := NewIOInfoService(messageBus, egressStore, ingressStore, sipStore, telemetryService)
+	telemetryService := createTelemetryService(queuedNotifier, analyticsService)
+	ioInfoService, err := NewIOInfoService(v, egressStore, ingressStore, sipStore, telemetryService)
 	if err != nil {
 		return nil, err
 	}
-	rtcEgressLauncher := NewEgressLauncher(egressClient, ioInfoService)
+	rtcEgressLauncher := NewEgressLauncher(egressClient, ioInfoService, objectStore)
 	topicFormatter := rpc.NewTopicFormatter()
-	roomClient, err := rpc.NewTypedRoomClient(clientParams)
+	v2, err := rpc.NewTypedRoomClient(clientParams)
 	if err != nil {
 		return nil, err
 	}
-	participantClient, err := rpc.NewTypedParticipantClient(clientParams)
+	v3, err := rpc.NewTypedParticipantClient(clientParams)
 	if err != nil {
 		return nil, err
 	}
-	roomService, err := NewRoomService(limitConfig, apiConfig, router, roomAllocator, objectStore, rtcEgressLauncher, topicFormatter, roomClient, participantClient)
+	tokenRevocationStore := getTokenRevocationStore(conf, objectStore)
+	revokeTokenClient := getRevokeTokenClient(conf, tokenRevocationStore)
+	roomService, err := NewRoomService(limitConfig, apiConfig, router, roomAllocator, objectStore, rtcEgressLauncher, topicFormatter, v2, v3, revokeTokenClient)
 	if err != nil {
 		return nil, err
 	}
-	agentDispatchInternalClient, err := rpc.NewTypedAgentDispatchInternalClient(clientParams)
+	v4, err := rpc.NewTypedAgentDispatchInternalClient(clientParams)
 	if err != nil {
 		return nil, err
 	}
-	agentDispatchService := NewAgentDispatchService(agentDispatchInternalClient, topicFormatter)
-	egressService := NewEgressService(egressClient, rtcEgressLauncher, objectStore, ioInfoService, roomService)
+	agentDispatchService := NewAgentDispatchService(limitConfig, v4, topicFormatter, roomAllocator, router)
+	egressService := NewEgressService(egressClient, rtcEgressLauncher, ioInfoService, roomService)
 	ingressConfig := getIngressConfig(conf)
 	ingressClient, err := rpc.NewIngressClient(clientParams)
 	if err != nil {
 		return nil, err
 	}
-	ingressService := NewIngressService(ingressConfig, nodeID, messageBus, ingressClient, ingressStore, ioInfoService, telemetryService)
+	ingressService := NewIngressService(ingressConfig, limitConfig, nodeID, v, ingressClient, ingressStore, ioInfoService, telemetryService)
 	sipConfig := getSIPConfig(conf)
-	sipClient, err := rpc.NewSIPClient(messageBus)
+	sipClient, err := newSIPClient(clientParams)
 	if err != nil {
 		return nil, err
 	}
-	sipService := NewSIPService(sipConfig, nodeID, messageBus, sipClient, sipStore, roomService, telemetryService)
-	rtcService := NewRTCService(conf, roomAllocator, objectStore, router, currentNode, telemetryService)
-	agentService, err := NewAgentService(conf, currentNode, messageBus, keyProvider)
+	sipService := NewSIPService(sipConfig, nodeID, v, sipClient, sipStore, roomService, telemetryService)
+	rtcService := NewRTCService(conf, roomAllocator, router, telemetryService)
+	v5, err := rpc.NewTypedWHIPParticipantClient(clientParams)
 	if err != nil {
 		return nil, err
 	}
-	clientConfigurationManager := createClientConfiguration()
-	client, err := agent.NewAgentClient(messageBus)
+	serviceWHIPService, err := NewWHIPService(conf, router, roomAllocator, clientParams, topicFormatter, v5)
+	if err != nil {
+		return nil, err
+	}
+	registry := endpoint.NewRegistry()
+	endpointScopes := NewEndpointScopes()
+	agentHandler, err := NewAgentHandler(conf, currentNode, v, keyProvider, registry, endpointScopes)
+	if err != nil {
+		return nil, err
+	}
+	agentWSService := NewAgentWSService(conf, agentHandler)
+	agentWTService := NewAgentWTService(agentHandler)
+	agentEndpointService := NewAgentEndpointService(agentHandler, endpointScopes)
+	agentConfig := getAgentConfig(conf)
+	client, err := agent.NewAgentClient(v, agentConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -133,20 +147,20 @@ func InitializeServer(conf *config.Config, currentNode routing.LocalNode) (*Live
 	timedVersionGenerator := utils.NewDefaultTimedVersionGenerator()
 	turnAuthHandler := NewTURNAuthHandler(keyProvider)
 	forwardStats := createForwardStats(conf)
-	roomManager, err := NewLocalRoomManager(conf, objectStore, currentNode, router, roomAllocator, telemetryService, clientConfigurationManager, client, agentStore, rtcEgressLauncher, timedVersionGenerator, turnAuthHandler, messageBus, forwardStats)
+	roomManager, err := NewLocalRoomManager(conf, objectStore, currentNode, router, roomAllocator, telemetryService, client, agentStore, rtcEgressLauncher, timedVersionGenerator, turnAuthHandler, v, forwardStats)
 	if err != nil {
 		return nil, err
 	}
-	signalServer, err := NewDefaultSignalServer(currentNode, messageBus, signalRelayConfig, router, roomManager)
+	signalServer, err := NewDefaultSignalServer(currentNode, v, signalRelayConfig, router, roomManager)
 	if err != nil {
 		return nil, err
 	}
-	authHandler := getTURNAuthHandlerFunc(turnAuthHandler)
-	server, err := newInProcessTurnServer(conf, authHandler)
+	v6 := getTURNAuthHandlerFunc(turnAuthHandler)
+	server, err := newInProcessTurnServer(conf, v6)
 	if err != nil {
 		return nil, err
 	}
-	livekitServer, err := NewLivekitServer(conf, roomService, agentDispatchService, egressService, ingressService, sipService, ioInfoService, rtcService, agentService, keyProvider, router, roomManager, signalServer, server, currentNode)
+	livekitServer, err := NewLivekitServer(conf, roomService, agentDispatchService, egressService, ingressService, sipService, ioInfoService, rtcService, serviceWHIPService, agentWSService, agentWTService, agentEndpointService, keyProvider, router, roomManager, telemetryService, signalServer, server, tokenRevocationStore, currentNode)
 	if err != nil {
 		return nil, err
 	}
@@ -159,14 +173,14 @@ func InitializeRouter(conf *config.Config, currentNode routing.LocalNode) (routi
 		return nil, err
 	}
 	nodeID := getNodeID(currentNode)
-	messageBus := getMessageBus(universalClient)
+	psrpcConfig := getPSRPCConfig(conf)
+	v := getMessageBus(universalClient, psrpcConfig)
 	signalRelayConfig := getSignalRelayConfig(conf)
-	signalClient, err := routing.NewSignalClient(nodeID, messageBus, signalRelayConfig)
+	signalClient, err := routing.NewSignalClient(nodeID, v, signalRelayConfig)
 	if err != nil {
 		return nil, err
 	}
-	psrpcConfig := getPSRPCConfig(conf)
-	clientParams := getPSRPCClientParams(psrpcConfig, messageBus)
+	clientParams := getPSRPCClientParams(psrpcConfig, v)
 	roomConfig := getRoomConfig(conf)
 	roomManagerClient, err := routing.NewRoomManagerClient(clientParams, roomConfig)
 	if err != nil {
@@ -176,14 +190,15 @@ func InitializeRouter(conf *config.Config, currentNode routing.LocalNode) (routi
 	if err != nil {
 		return nil, err
 	}
-	router := routing.CreateRouter(universalClient, currentNode, signalClient, roomManagerClient, keepalivePubSub)
+	nodeStatsConfig := getNodeStatsConfig(conf)
+	router := routing.CreateRouter(universalClient, currentNode, signalClient, roomManagerClient, keepalivePubSub, nodeStatsConfig)
 	return router, nil
 }
 
 // wire.go:
 
 func getNodeID(currentNode routing.LocalNode) livekit.NodeID {
-	return livekit.NodeID(currentNode.Id)
+	return currentNode.NodeID()
 }
 
 func createKeyProvider(conf *config.Config) (auth.KeyProvider, error) {
@@ -217,15 +232,21 @@ func createKeyProvider(conf *config.Config) (auth.KeyProvider, error) {
 
 func createWebhookNotifier(conf *config.Config, provider auth.KeyProvider) (webhook.QueuedNotifier, error) {
 	wc := conf.WebHook
-	if len(wc.URLs) == 0 {
-		return nil, nil
-	}
+
 	secret := provider.GetSecret(wc.APIKey)
-	if secret == "" {
+	if secret == "" && len(wc.URLs) > 0 {
 		return nil, ErrWebHookMissingAPIKey
 	}
 
-	return webhook.NewDefaultNotifier(wc.APIKey, secret, wc.URLs), nil
+	return webhook.NewDefaultNotifier(wc, provider)
+}
+
+func createTelemetryService(notifier webhook.QueuedNotifier, analytics telemetry.AnalyticsService) telemetry.TelemetryService {
+	svc := telemetry.NewTelemetryService(notifier, analytics)
+	if notifier != nil {
+		notifier.RegisterProcessedHook(svc.Webhook)
+	}
+	return svc
 }
 
 func createRedisClient(conf *config.Config) (redis.UniversalClient, error) {
@@ -242,11 +263,12 @@ func createStore(rc redis.UniversalClient) ObjectStore {
 	return NewLocalStore()
 }
 
-func getMessageBus(rc redis.UniversalClient) psrpc.MessageBus {
+func getMessageBus(rc redis.UniversalClient, psrpcConf rpc.PSRPCConfig) psrpc.MessageBus {
+	opts := psrpcConf.BusOptions()
 	if rc == nil {
-		return psrpc.NewLocalMessageBus()
+		return psrpc.NewLocalMessageBus(opts...)
 	}
-	return psrpc.NewRedisMessageBus(rc)
+	return redisbus.New(rc, opts...)
 }
 
 func getEgressStore(s ObjectStore) EgressStore {
@@ -278,8 +300,37 @@ func getAgentStore(s ObjectStore) AgentStore {
 	}
 }
 
+func getTokenRevocationStore(conf *config.Config, s ObjectStore) TokenRevocationStore {
+	if !conf.TokenRevocation.Enabled {
+		return nil
+	}
+	switch store := s.(type) {
+	case *RedisStore:
+		return store
+	case *LocalStore:
+		return store
+	default:
+		return nil
+	}
+}
+
+func getRevokeTokenClient(conf *config.Config, store TokenRevocationStore) RevokeTokenClient {
+	if store == nil {
+		return NilRevokeTokenClient{}
+	}
+	return newStoreRevokeTokenClient(store, conf.TokenRevocation.TTL)
+}
+
 func getIngressConfig(conf *config.Config) *config.IngressConfig {
 	return &conf.Ingress
+}
+
+func newSIPClient(p rpc.ClientParams) (rpc.SIPClient, error) {
+
+	return rpc.NewSIPClientWithParams(rpc.ClientParams{
+		Bus:           p.Bus,
+		ClientOptions: []psrpc.ClientOption{rpc.WithClientLogger(p.Logger), otelpsrpc.ClientOptions(otelpsrpc.Config{})},
+	})
 }
 
 func getSIPStore(s ObjectStore) SIPStore {
@@ -293,10 +344,6 @@ func getSIPStore(s ObjectStore) SIPStore {
 
 func getSIPConfig(conf *config.Config) *config.SIPConfig {
 	return &conf.SIP
-}
-
-func createClientConfiguration() clientconfiguration.ClientConfigurationManager {
-	return clientconfiguration.NewStaticClientConfigurationManager(clientconfiguration.StaticConfigurations)
 }
 
 func getLimitConf(config2 *config.Config) config.LimitConfig {
@@ -316,7 +363,7 @@ func getPSRPCConfig(config2 *config.Config) rpc.PSRPCConfig {
 }
 
 func getPSRPCClientParams(config2 rpc.PSRPCConfig, bus psrpc.MessageBus) rpc.ClientParams {
-	return rpc.NewClientParams(config2, bus, logger.GetLogger(), rpc.PSRPCMetricsObserver{})
+	return rpc.NewClientParams(config2, bus, logger.GetLogger(), rpc.PSRPCMetricsObserver{}, otelpsrpc.ClientOptions(otelpsrpc.Config{}))
 }
 
 func createForwardStats(conf *config.Config) *sfu.ForwardStats {
@@ -328,4 +375,16 @@ func createForwardStats(conf *config.Config) *sfu.ForwardStats {
 
 func newInProcessTurnServer(conf *config.Config, authHandler turn.AuthHandler) (*turn.Server, error) {
 	return NewTurnServer(conf, authHandler, false)
+}
+
+func getNodeStatsConfig(config2 *config.Config) config.NodeStatsConfig {
+	return config2.NodeStats
+}
+
+func getAgentConfig(config2 *config.Config) agent.Config {
+	return config2.Agents
+}
+
+func getAPIConf(config2 *config.Config) config.APIConfig {
+	return config2.API
 }

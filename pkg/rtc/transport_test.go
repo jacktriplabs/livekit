@@ -16,28 +16,39 @@ package rtc
 
 import (
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/pion/dtls/v4/pkg/protocol/handshake"
 	"github.com/pion/sdp/v3"
-	"github.com/pion/webrtc/v3"
+	"github.com/pion/stun/v4"
+	"github.com/pion/transport/v5/packetio"
+	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/rtc/transport"
 	"github.com/livekit/livekit-server/pkg/rtc/transport/transportfakes"
+	"github.com/livekit/livekit-server/pkg/sfu/buffer"
+	"github.com/livekit/livekit-server/pkg/sfu/datachannel"
 	"github.com/livekit/livekit-server/pkg/testutils"
+	"github.com/livekit/protocol/codecs/mime"
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/logger"
+	"github.com/livekit/protocol/logger/zaputil"
+	lksdp "github.com/livekit/protocol/sdp"
 )
 
 func TestMissingAnswerDuringICERestart(t *testing.T) {
 	params := TransportParams{
-		ParticipantID:       "id",
-		ParticipantIdentity: "identity",
-		Config:              &WebRTCConfig{},
-		IsOfferer:           true,
+		Config:    &WebRTCConfig{},
+		IsOfferer: true,
 	}
 
 	paramsA := params
@@ -59,8 +70,8 @@ func TestMissingAnswerDuringICERestart(t *testing.T) {
 	handleICEExchange(t, transportA, transportB, handlerA, handlerB)
 
 	connectTransports(t, transportA, transportB, handlerA, handlerB, false, 1, 1)
-	require.Equal(t, webrtc.ICEConnectionStateConnected, transportA.pc.ICEConnectionState())
-	require.Equal(t, webrtc.ICEConnectionStateConnected, transportB.pc.ICEConnectionState())
+	require.True(t, iceConnected(transportA.pc))
+	require.True(t, iceConnected(transportB.pc))
 
 	var negotiationState atomic.Value
 	transportA.OnNegotiationStateChanged(func(state transport.NegotiationState) {
@@ -69,7 +80,7 @@ func TestMissingAnswerDuringICERestart(t *testing.T) {
 
 	// offer again, but missed
 	var offerReceived atomic.Bool
-	handlerA.OnOfferCalls(func(sd webrtc.SessionDescription) error {
+	handlerA.OnOfferCalls(func(sd webrtc.SessionDescription, _offerId uint32, _midToTrackID map[string]string) error {
 		require.Equal(t, webrtc.SignalingStateHaveLocalOffer, transportA.pc.SignalingState())
 		require.Equal(t, transport.NegotiationStateRemote, negotiationState.Load().(transport.NegotiationState))
 		offerReceived.Store(true)
@@ -81,8 +92,8 @@ func TestMissingAnswerDuringICERestart(t *testing.T) {
 	}, 10*time.Second, time.Millisecond*10, "transportA offer not received")
 
 	connectTransports(t, transportA, transportB, handlerA, handlerB, true, 1, 1)
-	require.Equal(t, webrtc.ICEConnectionStateConnected, transportA.pc.ICEConnectionState())
-	require.Equal(t, webrtc.ICEConnectionStateConnected, transportB.pc.ICEConnectionState())
+	require.True(t, iceConnected(transportA.pc))
+	require.True(t, iceConnected(transportB.pc))
 
 	transportA.Close()
 	transportB.Close()
@@ -90,10 +101,8 @@ func TestMissingAnswerDuringICERestart(t *testing.T) {
 
 func TestNegotiationTiming(t *testing.T) {
 	params := TransportParams{
-		ParticipantID:       "id",
-		ParticipantIdentity: "identity",
-		Config:              &WebRTCConfig{},
-		IsOfferer:           true,
+		Config:    &WebRTCConfig{},
+		IsOfferer: true,
 	}
 
 	paramsA := params
@@ -115,9 +124,16 @@ func TestNegotiationTiming(t *testing.T) {
 	require.False(t, transportB.IsEstablished())
 
 	handleICEExchange(t, transportA, transportB, handlerA, handlerB)
-	offer := atomic.Value{}
-	handlerA.OnOfferCalls(func(sd webrtc.SessionDescription) error {
-		offer.Store(&sd)
+	firstOffer := atomic.Value{}
+	firstOfferId := atomic.Uint32{}
+	secondOffer := atomic.Value{}
+	handlerA.OnOfferCalls(func(sd webrtc.SessionDescription, offerId uint32, _midToTrackID map[string]string) error {
+		if _, ok := firstOffer.Load().(*webrtc.SessionDescription); !ok {
+			firstOffer.Store(&sd)
+			firstOfferId.Store(offerId)
+		} else {
+			secondOffer.Store(&sd)
+		}
 		return nil
 	})
 
@@ -160,15 +176,22 @@ func TestNegotiationTiming(t *testing.T) {
 		return state == transport.NegotiationStateRetry
 	}, 10*time.Second, 10*time.Millisecond, "negotiation state does not match NegotiateStateRetry")
 
-	time.Sleep(5 * time.Millisecond)
-	actualOffer, ok := offer.Load().(*webrtc.SessionDescription)
-	require.True(t, ok)
+	require.Eventually(t, func() bool {
+		_, ok := firstOffer.Load().(*webrtc.SessionDescription)
+		if !ok {
+			return false
+		}
+		if firstOfferId.Load() == 0 {
+			return false
+		}
+		return true
+	}, 10*time.Second, 10*time.Millisecond, "first offer not received yet")
 
-	handlerB.OnAnswerCalls(func(answer webrtc.SessionDescription) error {
-		transportA.HandleRemoteDescription(answer)
+	handlerB.OnAnswerCalls(func(answer webrtc.SessionDescription, answerId uint32, _midToTrackID map[string]string) error {
+		transportA.HandleRemoteDescription(answer, answerId)
 		return nil
 	})
-	transportB.HandleRemoteDescription(*actualOffer)
+	transportB.HandleRemoteDescription(*firstOffer.Load().(*webrtc.SessionDescription), firstOfferId.Load())
 
 	require.Eventually(t, func() bool {
 		return transportA.IsEstablished()
@@ -177,22 +200,143 @@ func TestNegotiationTiming(t *testing.T) {
 		return transportB.IsEstablished()
 	}, 10*time.Second, time.Millisecond*10, "transportB is not established")
 
-	// it should still be negotiating again
-	require.Equal(t, transport.NegotiationStateRemote, negotiationState.Load().(transport.NegotiationState))
-	offer2, ok := offer.Load().(*webrtc.SessionDescription)
+	// offerer should send another offer after processing the answer
+	// as there were forced negotiations a couple of time above
+	require.Eventually(t, func() bool {
+		state, ok := negotiationState.Load().(transport.NegotiationState)
+		if !ok {
+			return false
+		}
+
+		return state == transport.NegotiationStateRemote
+	}, 10*time.Second, 10*time.Millisecond, "negotiation state does not match NegotiateStateRemote")
+	_, ok := secondOffer.Load().(*webrtc.SessionDescription)
 	require.True(t, ok)
-	require.False(t, offer2 == actualOffer)
 
 	transportA.Close()
 	transportB.Close()
 }
 
+func TestFirstNegotiationUsesFastDebounce(t *testing.T) {
+	offered := make(chan string, 2)
+	newOfferer := func(name string) *PCTransport {
+		handler := &transportfakes.FakeHandler{}
+		handler.OnOfferCalls(func(webrtc.SessionDescription, uint32, map[string]string) error {
+			select {
+			case offered <- name:
+			default:
+			}
+			return nil
+		})
+		transport, err := NewPCTransport(TransportParams{
+			Config:    &WebRTCConfig{},
+			IsOfferer: true,
+			Handler:   handler,
+		})
+		require.NoError(t, err)
+		t.Cleanup(transport.Close)
+		_, err = transport.pc.CreateDataChannel(ReliableDataChannel, nil)
+		require.NoError(t, err)
+		return transport
+	}
+
+	// a transport that negotiated just now waits for the full debounce
+	recent := newOfferer("recent")
+	recent.lock.Lock()
+	recent.updateLastNegotiateLocked()
+	recent.lock.Unlock()
+	recent.Negotiate(false)
+
+	// a new transport starts later, but its first offer uses the fast debounce and goes out first
+	time.Sleep(20 * time.Millisecond)
+	newOfferer("fresh").Negotiate(false)
+
+	for _, want := range []string{"fresh", "recent"} {
+		select {
+		case got := <-offered:
+			require.Equal(t, want, got)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no offer from %s", want)
+		}
+	}
+}
+
+func TestDTLSHandshakeSkipsHelloVerify(t *testing.T) {
+	// the SFU offers as on the subscriber connection, and a plain pion peer answers active like a browser,
+	// so the SFU is the DTLS server and only the peer sends ClientHello
+	handler := &transportfakes.FakeHandler{}
+	sfu, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{}, IsOfferer: true, Handler: handler})
+	require.NoError(t, err)
+	defer sfu.Close()
+	_, err = sfu.pc.CreateDataChannel(ReliableDataChannel, nil)
+	require.NoError(t, err)
+
+	var clientHellos atomic.Int32
+	se := webrtc.SettingEngine{}
+	require.NoError(t, se.SetAnsweringDTLSRole(webrtc.DTLSRoleClient))
+	se.SetDTLSClientHelloMessageHook(func(m handshake.MessageClientHello) handshake.Message {
+		clientHellos.Inc()
+		return &m
+	})
+	client, err := webrtc.NewAPI(webrtc.WithSettingEngine(se)).NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	defer client.Close()
+
+	var lock sync.Mutex
+	var pending []webrtc.ICECandidateInit
+	hasOffer := false
+	handler.OnICECandidateCalls(func(c *webrtc.ICECandidate, _ livekit.SignalTarget) error {
+		if c == nil {
+			return nil
+		}
+		lock.Lock()
+		defer lock.Unlock()
+		if !hasOffer {
+			pending = append(pending, c.ToJSON())
+			return nil
+		}
+		return client.AddICECandidate(c.ToJSON())
+	})
+	client.OnICECandidate(func(c *webrtc.ICECandidate) {
+		if c != nil {
+			sfu.AddICECandidate(c.ToJSON())
+		}
+	})
+	handler.OnOfferCalls(func(offer webrtc.SessionDescription, offerId uint32, _ map[string]string) error {
+		lock.Lock()
+		if err := client.SetRemoteDescription(offer); err != nil {
+			lock.Unlock()
+			return err
+		}
+		hasOffer = true
+		for _, c := range pending {
+			_ = client.AddICECandidate(c)
+		}
+		lock.Unlock()
+
+		answer, err := client.CreateAnswer(nil)
+		if err != nil {
+			return err
+		}
+		if err := client.SetLocalDescription(answer); err != nil {
+			return err
+		}
+		return sfu.HandleRemoteDescription(answer, offerId)
+	})
+	sfu.Negotiate(true)
+
+	require.Eventually(t, func() bool {
+		return sfu.IsEstablished() && client.ConnectionState() == webrtc.PeerConnectionStateConnected
+	}, 10*time.Second, 10*time.Millisecond, "transports did not connect")
+
+	// a HelloVerifyRequest from the SFU makes the peer send its ClientHello a second time, with the cookie
+	require.Equal(t, int32(1), clientHellos.Load())
+}
+
 func TestFirstOfferMissedDuringICERestart(t *testing.T) {
 	params := TransportParams{
-		ParticipantID:       "id",
-		ParticipantIdentity: "identity",
-		Config:              &WebRTCConfig{},
-		IsOfferer:           true,
+		Config:    &WebRTCConfig{},
+		IsOfferer: true,
 	}
 
 	paramsA := params
@@ -215,7 +359,7 @@ func TestFirstOfferMissedDuringICERestart(t *testing.T) {
 
 	// first offer missed
 	var firstOfferReceived atomic.Bool
-	handlerA.OnOfferCalls(func(sd webrtc.SessionDescription) error {
+	handlerA.OnOfferCalls(func(sd webrtc.SessionDescription, _offerId uint32, _midToTrackID map[string]string) error {
 		firstOfferReceived.Store(true)
 		return nil
 	})
@@ -227,13 +371,13 @@ func TestFirstOfferMissedDuringICERestart(t *testing.T) {
 	// set offer/answer with restart ICE, will negotiate twice,
 	// first one is recover from missed offer
 	// second one is restartICE
-	handlerB.OnAnswerCalls(func(answer webrtc.SessionDescription) error {
-		transportA.HandleRemoteDescription(answer)
+	handlerB.OnAnswerCalls(func(answer webrtc.SessionDescription, answerId uint32, _midToTrackID map[string]string) error {
+		transportA.HandleRemoteDescription(answer, answerId)
 		return nil
 	})
 
 	var offerCount atomic.Int32
-	handlerA.OnOfferCalls(func(sd webrtc.SessionDescription) error {
+	handlerA.OnOfferCalls(func(sd webrtc.SessionDescription, offerId uint32, _midToTrackID map[string]string) error {
 		offerCount.Inc()
 
 		// the second offer is a ice restart offer, so we wait transportB complete the ice gathering
@@ -243,7 +387,7 @@ func TestFirstOfferMissedDuringICERestart(t *testing.T) {
 			}, 10*time.Second, time.Millisecond*10)
 		}
 
-		transportB.HandleRemoteDescription(sd)
+		transportB.HandleRemoteDescription(sd, offerId)
 		return nil
 	})
 
@@ -252,8 +396,8 @@ func TestFirstOfferMissedDuringICERestart(t *testing.T) {
 
 	// ensure we are connected
 	require.Eventually(t, func() bool {
-		return transportA.pc.ICEConnectionState() == webrtc.ICEConnectionStateConnected &&
-			transportB.pc.ICEConnectionState() == webrtc.ICEConnectionStateConnected &&
+		return iceConnected(transportA.pc) &&
+			iceConnected(transportB.pc) &&
 			offerCount.Load() == 2
 	}, testutils.ConnectTimeout, 10*time.Millisecond, "transport did not connect")
 
@@ -263,10 +407,8 @@ func TestFirstOfferMissedDuringICERestart(t *testing.T) {
 
 func TestFirstAnswerMissedDuringICERestart(t *testing.T) {
 	params := TransportParams{
-		ParticipantID:       "id",
-		ParticipantIdentity: "identity",
-		Config:              &WebRTCConfig{},
-		IsOfferer:           true,
+		Config:    &WebRTCConfig{},
+		IsOfferer: true,
 	}
 
 	paramsA := params
@@ -289,17 +431,17 @@ func TestFirstAnswerMissedDuringICERestart(t *testing.T) {
 
 	// first answer missed
 	var firstAnswerReceived atomic.Bool
-	handlerB.OnAnswerCalls(func(sd webrtc.SessionDescription) error {
+	handlerB.OnAnswerCalls(func(sd webrtc.SessionDescription, answerId uint32, _midToTrackID map[string]string) error {
 		if firstAnswerReceived.Load() {
-			transportA.HandleRemoteDescription(sd)
+			transportA.HandleRemoteDescription(sd, answerId)
 		} else {
 			// do not send first answer so that remote misses the first answer
 			firstAnswerReceived.Store(true)
 		}
 		return nil
 	})
-	handlerA.OnOfferCalls(func(sd webrtc.SessionDescription) error {
-		transportB.HandleRemoteDescription(sd)
+	handlerA.OnOfferCalls(func(sd webrtc.SessionDescription, offerId uint32, _midToTrackID map[string]string) error {
+		transportB.HandleRemoteDescription(sd, offerId)
 		return nil
 	})
 
@@ -312,7 +454,7 @@ func TestFirstAnswerMissedDuringICERestart(t *testing.T) {
 	// first one is recover from missed offer
 	// second one is restartICE
 	var offerCount atomic.Int32
-	handlerA.OnOfferCalls(func(sd webrtc.SessionDescription) error {
+	handlerA.OnOfferCalls(func(sd webrtc.SessionDescription, offerId uint32, _midToTrackID map[string]string) error {
 		offerCount.Inc()
 
 		// the second offer is a ice restart offer, so we wait for transportB to complete ICE gathering
@@ -322,7 +464,7 @@ func TestFirstAnswerMissedDuringICERestart(t *testing.T) {
 			}, 10*time.Second, time.Millisecond*10)
 		}
 
-		transportB.HandleRemoteDescription(sd)
+		transportB.HandleRemoteDescription(sd, offerId)
 		return nil
 	})
 
@@ -331,8 +473,8 @@ func TestFirstAnswerMissedDuringICERestart(t *testing.T) {
 
 	// ensure we are connected
 	require.Eventually(t, func() bool {
-		return transportA.pc.ICEConnectionState() == webrtc.ICEConnectionStateConnected &&
-			transportB.pc.ICEConnectionState() == webrtc.ICEConnectionStateConnected &&
+		return iceConnected(transportA.pc) &&
+			iceConnected(transportB.pc) &&
 			offerCount.Load() == 2
 	}, testutils.ConnectTimeout, 10*time.Millisecond, "transport did not connect")
 
@@ -340,12 +482,82 @@ func TestFirstAnswerMissedDuringICERestart(t *testing.T) {
 	transportB.Close()
 }
 
+func TestRestartOfferAnsweredWhileGathering(t *testing.T) {
+	// a STUN server that never answers keeps the server reflexive gathering of the answerer
+	// running until it times out, as for a server that gathers against STUN servers
+	stunConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer stunConn.Close()
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			if _, _, err := stunConn.ReadFrom(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	handlerA := &transportfakes.FakeHandler{}
+	transportA, err := NewPCTransport(TransportParams{
+		Config:    &WebRTCConfig{},
+		IsOfferer: true,
+		Handler:   handlerA,
+	})
+	require.NoError(t, err)
+	defer transportA.Close()
+	_, err = transportA.pc.CreateDataChannel(ReliableDataChannel, nil)
+	require.NoError(t, err)
+
+	configB := &WebRTCConfig{}
+	configB.Configuration.ICEServers = []webrtc.ICEServer{{URLs: []string{"stun:" + stunConn.LocalAddr().String()}}}
+	handlerB := &transportfakes.FakeHandler{}
+	transportB, err := NewPCTransport(TransportParams{
+		Config:    configB,
+		IsOfferer: false,
+		Handler:   handlerB,
+	})
+	require.NoError(t, err)
+	defer transportB.Close()
+
+	handleICEExchange(t, transportA, transportB, handlerA, handlerB)
+
+	var answerCount atomic.Int32
+	handlerB.OnAnswerCalls(func(answer webrtc.SessionDescription, answerId uint32, _midToTrackID map[string]string) error {
+		answerCount.Inc()
+		transportA.HandleRemoteDescription(answer, answerId)
+		return nil
+	})
+	var offerCount atomic.Int32
+	var gatheringAtRestartOffer atomic.Value
+	handlerA.OnOfferCalls(func(offer webrtc.SessionDescription, offerId uint32, _midToTrackID map[string]string) error {
+		if offerCount.Inc() == 2 {
+			gatheringAtRestartOffer.Store(transportB.pc.ICEGatheringState())
+		}
+		transportB.HandleRemoteDescription(offer, offerId)
+		return nil
+	})
+
+	transportA.Negotiate(true)
+	require.Eventually(t, func() bool {
+		return answerCount.Load() == 1 && iceConnected(transportA.pc) && iceConnected(transportB.pc)
+	}, testutils.ConnectTimeout, 10*time.Millisecond, "transports did not connect")
+
+	// restart while the answerer is still gathering, it should answer without waiting for gathering to complete
+	require.NoError(t, transportA.ICERestart())
+	require.Eventually(t, func() bool {
+		return answerCount.Load() == 2
+	}, 2*time.Second, 10*time.Millisecond, "ICE restart offer not answered while gathering")
+	require.Equal(t, webrtc.ICEGatheringStateGathering, gatheringAtRestartOffer.Load(), "restart offer did not arrive while gathering")
+
+	require.Eventually(t, func() bool {
+		return iceConnected(transportA.pc) && iceConnected(transportB.pc)
+	}, testutils.ConnectTimeout, 10*time.Millisecond, "transports did not reconnect after ICE restart")
+}
+
 func TestNegotiationFailed(t *testing.T) {
 	params := TransportParams{
-		ParticipantID:       "id",
-		ParticipantIdentity: "identity",
-		Config:              &WebRTCConfig{},
-		IsOfferer:           true,
+		Config:    &WebRTCConfig{},
+		IsOfferer: true,
 	}
 
 	paramsA := params
@@ -370,7 +582,9 @@ func TestNegotiationFailed(t *testing.T) {
 	connectTransports(t, transportA, transportB, handlerA, handlerB, false, 1, 1)
 
 	// reset OnOffer to force a negotiation failure
-	handlerA.OnOfferCalls(func(sd webrtc.SessionDescription) error { return nil })
+	handlerA.OnOfferCalls(func(sd webrtc.SessionDescription, offerId uint32, _midToTrackID map[string]string) error {
+		return nil
+	})
 	var failed atomic.Int32
 	handlerA.OnNegotiationFailedCalls(func() {
 		failed.Inc()
@@ -385,13 +599,11 @@ func TestNegotiationFailed(t *testing.T) {
 
 func TestFilteringCandidates(t *testing.T) {
 	params := TransportParams{
-		ParticipantID:       "id",
-		ParticipantIdentity: "identity",
-		Config:              &WebRTCConfig{},
-		EnabledCodecs: []*livekit.Codec{
-			{Mime: webrtc.MimeTypeOpus},
-			{Mime: webrtc.MimeTypeVP8},
-			{Mime: webrtc.MimeTypeH264},
+		Config: &WebRTCConfig{},
+		EnabledPublishCodecs: []*livekit.Codec{
+			{Mime: mime.MimeTypeOpus.String()},
+			{Mime: mime.MimeTypeVP8.String()},
+			{Mime: mime.MimeTypeH264.String()},
 		},
 		Handler: &transportfakes.FakeHandler{},
 	}
@@ -504,6 +716,15 @@ func TestFilteringCandidates(t *testing.T) {
 	transport.Close()
 }
 
+// iceConnected reports whether a peer connection's ICE has established. The
+// controlling agent (the offerer) advances Connected -> Completed once its
+// connectivity checks finish, so asserting exactly Connected races the poll
+// against that transition; both states mean the transport is up.
+func iceConnected(pc *webrtc.PeerConnection) bool {
+	s := pc.ICEConnectionState()
+	return s == webrtc.ICEConnectionStateConnected || s == webrtc.ICEConnectionStateCompleted
+}
+
 func handleICEExchange(t *testing.T, a, b *PCTransport, ah, bh *transportfakes.FakeHandler) {
 	ah.OnICECandidateCalls(func(candidate *webrtc.ICECandidate, target livekit.SignalTarget) error {
 		if candidate == nil {
@@ -526,15 +747,15 @@ func handleICEExchange(t *testing.T, a, b *PCTransport, ah, bh *transportfakes.F
 func connectTransports(t *testing.T, offerer, answerer *PCTransport, offererHandler, answererHandler *transportfakes.FakeHandler, isICERestart bool, expectedOfferCount int32, expectedAnswerCount int32) {
 	var offerCount atomic.Int32
 	var answerCount atomic.Int32
-	answererHandler.OnAnswerCalls(func(answer webrtc.SessionDescription) error {
+	answererHandler.OnAnswerCalls(func(answer webrtc.SessionDescription, answerId uint32, _midToTrackID map[string]string) error {
 		answerCount.Inc()
-		offerer.HandleRemoteDescription(answer)
+		offerer.HandleRemoteDescription(answer, answerId)
 		return nil
 	})
 
-	offererHandler.OnOfferCalls(func(offer webrtc.SessionDescription) error {
+	offererHandler.OnOfferCalls(func(offer webrtc.SessionDescription, offerId uint32, _midToTrackID map[string]string) error {
 		offerCount.Inc()
-		answerer.HandleRemoteDescription(offer)
+		answerer.HandleRemoteDescription(offer, offerId)
 		return nil
 	})
 
@@ -549,7 +770,7 @@ func connectTransports(t *testing.T, offerer, answerer *PCTransport, offererHand
 	}, 10*time.Second, time.Millisecond*10, fmt.Sprintf("offer count mismatch, expected: %d, actual: %d", expectedOfferCount, offerCount.Load()))
 
 	require.Eventually(t, func() bool {
-		return offerer.pc.ICEConnectionState() == webrtc.ICEConnectionStateConnected
+		return iceConnected(offerer.pc)
 	}, 10*time.Second, time.Millisecond*10, "offerer did not become connected")
 
 	require.Eventually(t, func() bool {
@@ -557,7 +778,7 @@ func connectTransports(t *testing.T, offerer, answerer *PCTransport, offererHand
 	}, 10*time.Second, time.Millisecond*10, fmt.Sprintf("answer count mismatch, expected: %d, actual: %d", expectedAnswerCount, answerCount.Load()))
 
 	require.Eventually(t, func() bool {
-		return answerer.pc.ICEConnectionState() == webrtc.ICEConnectionStateConnected
+		return iceConnected(answerer.pc)
 	}, 10*time.Second, time.Millisecond*10, "answerer did not become connected")
 
 	transportsConnected := untilTransportsConnected(offererHandler, answererHandler)
@@ -569,28 +790,23 @@ func untilTransportsConnected(transports ...*transportfakes.FakeHandler) *sync.W
 	triggered.Add(len(transports))
 
 	for _, t := range transports {
-		var done atomic.Value
-		done.Store(false)
+		var done atomic.Bool
 		hdlr := func() {
-			if val, ok := done.Load().(bool); ok && !val {
-				done.Store(true)
+			if done.CompareAndSwap(false, true) {
 				triggered.Done()
 			}
 		}
 
+		// register before checking the count, so a call in between is not missed
+		t.OnInitialConnectedCalls(hdlr)
 		if t.OnInitialConnectedCallCount() != 0 {
 			hdlr()
 		}
-		t.OnInitialConnectedCalls(hdlr)
 	}
 	return &triggered
 }
 
 func TestConfigureAudioTransceiver(t *testing.T) {
-	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
-	require.NoError(t, err)
-	defer pc.Close()
-
 	for _, testcase := range []struct {
 		nack   bool
 		stereo bool
@@ -601,13 +817,18 @@ func TestConfigureAudioTransceiver(t *testing.T) {
 		{true, true},
 	} {
 		t.Run(fmt.Sprintf("nack=%v,stereo=%v", testcase.nack, testcase.stereo), func(t *testing.T) {
-			tr, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RtpTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
+			var me webrtc.MediaEngine
+			registerCodecs(&me, []*livekit.Codec{{Mime: mime.MimeTypeOpus.String()}}, RTCPFeedbackConfig{Audio: []webrtc.RTCPFeedback{{Type: webrtc.TypeRTCPFBNACK}}}, false)
+			pc, err := webrtc.NewAPI(webrtc.WithMediaEngine(&me)).NewPeerConnection(webrtc.Configuration{})
+			require.NoError(t, err)
+			defer pc.Close()
+			tr, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
 			require.NoError(t, err)
 
-			configureAudioTransceiver(tr, testcase.stereo, testcase.nack)
+			configureSenderAudio(tr, testcase.stereo, testcase.nack, nil)
 			codecs := tr.Sender().GetParameters().Codecs
 			for _, codec := range codecs {
-				if strings.Contains(codec.MimeType, webrtc.MimeTypeOpus) {
+				if mime.IsMimeTypeStringOpus(codec.MimeType) {
 					require.Equal(t, testcase.stereo, strings.Contains(codec.SDPFmtpLine, "sprop-stereo=1"))
 					var nackEnabled bool
 					for _, fb := range codec.RTCPFeedback {
@@ -621,4 +842,1000 @@ func TestConfigureAudioTransceiver(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConfigureReceiverCodecsKeepsPreferredRTX(t *testing.T) {
+	for _, comply := range []bool{true, false} {
+		t.Run(fmt.Sprintf("complies=%v", comply), func(t *testing.T) {
+			var me webrtc.MediaEngine
+			require.NoError(t, registerCodecs(&me, []*livekit.Codec{
+				{Mime: mime.MimeTypeVP8.String()},
+				{Mime: mime.MimeTypeH264.String()},
+				{Mime: mime.MimeTypeRTX.String()},
+			}, RTCPFeedbackConfig{}, false))
+			pc, err := webrtc.NewAPI(webrtc.WithMediaEngine(&me)).NewPeerConnection(webrtc.Configuration{})
+			require.NoError(t, err)
+			defer pc.Close()
+			tr, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly})
+			require.NoError(t, err)
+
+			configureReceiverCodecs(tr, mime.MimeTypeVP8.String(), comply)
+
+			var vp8PT webrtc.PayloadType
+			var hasH264, hasVP8RTX bool
+			for _, c := range tr.Receiver().GetParameters().Codecs {
+				switch {
+				case mime.IsMimeTypeStringVP8(c.MimeType):
+					vp8PT = c.PayloadType
+				case mime.IsMimeTypeStringH264(c.MimeType):
+					hasH264 = true
+				}
+			}
+			for _, c := range tr.Receiver().GetParameters().Codecs {
+				if mime.IsMimeTypeStringRTX(c.MimeType) && c.SDPFmtpLine == fmt.Sprintf("apt=%d", vp8PT) {
+					hasVP8RTX = true
+				}
+			}
+			require.NotZero(t, vp8PT)
+			require.True(t, hasVP8RTX, "RTX of the preferred codec")
+			require.Equal(t, comply, hasH264, "other codecs only when the client follows the answer order")
+		})
+	}
+}
+
+// the trimmed answer must keep the RTX of the preferred codec at the payload types the client offered
+func TestTrimmedPublisherAnswerKeepsOfferedRTX(t *testing.T) {
+	publishCodecs := []*livekit.Codec{
+		{Mime: mime.MimeTypeVP8.String()},
+		{Mime: mime.MimeTypeH264.String()},
+		{Mime: mime.MimeTypeRTX.String()},
+	}
+
+	handler := &transportfakes.FakeHandler{}
+	server, err := NewPCTransport(TransportParams{
+		Config:               &WebRTCConfig{BufferFactory: buffer.NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()},
+		EnabledPublishCodecs: publishCodecs,
+		Handler:              handler,
+	})
+	require.NoError(t, err)
+	defer server.Close()
+
+	// client payload types differ from the server's registration
+	var clientME webrtc.MediaEngine
+	for _, c := range []webrtc.RTPCodecParameters{
+		{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000}, PayloadType: 120},
+		{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=120"}, PayloadType: 124},
+		{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"}, PayloadType: 126},
+		{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=126"}, PayloadType: 127},
+	} {
+		require.NoError(t, clientME.RegisterCodec(c, webrtc.RTPCodecTypeVideo))
+	}
+	client, err := webrtc.NewAPI(webrtc.WithMediaEngine(&clientME)).NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	defer client.Close()
+
+	_, err = client.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{
+		Direction: webrtc.RTPTransceiverDirectionSendonly,
+	})
+	require.NoError(t, err)
+	offer, err := client.CreateOffer(nil)
+	require.NoError(t, err)
+	require.NoError(t, client.SetLocalDescription(offer))
+
+	// as the publisher does on the remote offer, for a client that does not follow the answer's codec order
+	handler.OnSetRemoteDescriptionOfferCalls(func() {
+		for _, tr := range server.pc.GetTransceivers() {
+			if tr.Kind() == webrtc.RTPCodecTypeVideo {
+				configureReceiverCodecs(tr, mime.MimeTypeVP8.String(), false)
+			}
+		}
+	})
+	var answer atomic.Pointer[webrtc.SessionDescription]
+	handler.OnAnswerCalls(func(sd webrtc.SessionDescription, _ uint32, _ map[string]string) error {
+		answer.Store(&sd)
+		return nil
+	})
+	require.NoError(t, server.HandleRemoteDescription(*client.LocalDescription(), 1))
+
+	require.Eventually(t, func() bool {
+		return answer.Load() != nil
+	}, 5*time.Second, 10*time.Millisecond, "server did not produce answer")
+
+	parsed, err := answer.Load().Unmarshal()
+	require.NoError(t, err)
+
+	var payloads, rtpmaps, fmtps []string
+	for _, m := range parsed.MediaDescriptions {
+		if m.MediaName.Media != "video" {
+			continue
+		}
+		payloads = append(payloads, m.MediaName.Formats...)
+		for _, a := range m.Attributes {
+			switch a.Key {
+			case "rtpmap":
+				rtpmaps = append(rtpmaps, a.Value)
+			case "fmtp":
+				fmtps = append(fmtps, a.Value)
+			}
+		}
+	}
+	require.ElementsMatch(t, []string{"120", "124"}, payloads, "video m-line must list only VP8 and its RTX")
+	require.Contains(t, rtpmaps, "120 VP8/90000")
+	require.Contains(t, rtpmaps, "124 rtx/90000")
+	require.Contains(t, fmtps, "124 apt=120")
+	for _, r := range rtpmaps {
+		require.NotContains(t, r, "H264/", "answer must be trimmed to the preferred codec")
+	}
+	require.NotContains(t, fmtps, "127 apt=126", "RTX of a dropped codec must not stay")
+}
+
+// When answering a subscriber offer, the sender's audio payload type must echo
+// the payload type the offer assigned (RFC 3264), otherwise Firefox decodes no
+// audio. See https://github.com/livekit/livekit/issues/4599.
+func TestConfigureAudioTransceiverEchoesOfferPayloadType(t *testing.T) {
+	var me webrtc.MediaEngine
+	registerCodecs(&me, []*livekit.Codec{{Mime: mime.MimeTypeOpus.String()}}, RTCPFeedbackConfig{Audio: []webrtc.RTCPFeedback{{Type: webrtc.TypeRTCPFBNACK}}}, false)
+	pc, err := webrtc.NewAPI(webrtc.WithMediaEngine(&me)).NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	defer pc.Close()
+	tr, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
+	require.NoError(t, err)
+
+	// offer mapped Opus to a payload type different from the server MediaEngine's.
+	const offeredOpusPT = webrtc.PayloadType(109)
+	configureSenderAudio(tr, false, true, map[mime.MimeType]webrtc.PayloadType{mime.MimeTypeOpus: offeredOpusPT})
+
+	var found bool
+	for _, codec := range tr.Sender().GetParameters().Codecs {
+		if mime.IsMimeTypeStringOpus(codec.MimeType) {
+			require.Equal(t, offeredOpusPT, codec.PayloadType)
+			found = true
+		}
+	}
+	require.True(t, found, "opus codec must be present in sender preferences")
+}
+
+// In single-PC mode the publisher PC carries both publish and subscribe
+// directions. If the MediaEngine were built only from the publish codec list,
+// the SDP offer would not advertise some codecs in the m-section even though
+// the subscribe direction is supposed to support it. This regression-tests
+// the union behavior in newPeerConnection: build the MediaEngine from publish +
+// subscribe codec lists.
+func TestSinglePCMediaEngineUnionsCodecs(t *testing.T) {
+	videoMSectionCodecs := func(transport *PCTransport) []string {
+		_, err := transport.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo)
+		require.NoError(t, err)
+		offer, err := transport.pc.CreateOffer(nil)
+		require.NoError(t, err)
+		parsed, err := offer.Unmarshal()
+		require.NoError(t, err)
+		var rtpmaps []string
+		for _, m := range parsed.MediaDescriptions {
+			if m.MediaName.Media != "video" {
+				continue
+			}
+			for _, a := range m.Attributes {
+				if a.Key == "rtpmap" {
+					rtpmaps = append(rtpmaps, a.Value)
+				}
+			}
+		}
+		return rtpmaps
+	}
+
+	sdpHasH264 := func(rtpmaps []string) bool {
+		for _, r := range rtpmaps {
+			if strings.Contains(r, "H264/") {
+				return true
+			}
+		}
+		return false
+	}
+
+	publishOnly := []*livekit.Codec{
+		{Mime: mime.MimeTypeOpus.String()},
+		{Mime: mime.MimeTypeVP8.String()},
+	}
+	subscribeOnly := []*livekit.Codec{
+		{Mime: mime.MimeTypeOpus.String()},
+		{Mime: mime.MimeTypeVP8.String()},
+		{Mime: mime.MimeTypeH264.String()},
+	}
+
+	// Control: only publish codecs set (dual-PC publisher PC). H.264 absent.
+	dualPC, err := NewPCTransport(TransportParams{
+		Config:               &WebRTCConfig{},
+		EnabledPublishCodecs: publishOnly,
+		Handler:              &transportfakes.FakeHandler{},
+	})
+	require.NoError(t, err)
+	require.False(t, sdpHasH264(videoMSectionCodecs(dualPC)),
+		"dual-PC publisher must not advertise H.264 when it's stripped from the publish list")
+
+	// Single-PC publisher PC: both lists set. H.264 must appear.
+	singlePC, err := NewPCTransport(TransportParams{
+		Config:                 &WebRTCConfig{},
+		EnabledPublishCodecs:   publishOnly,
+		EnabledSubscribeCodecs: subscribeOnly,
+		IsSendSide:             true,
+		Handler:                &transportfakes.FakeHandler{},
+	})
+	require.NoError(t, err)
+	require.True(t, sdpHasH264(videoMSectionCodecs(singlePC)),
+		"single-PC publisher must advertise H.264 from the subscribe list even when it's stripped from the publish list")
+}
+
+// Regression test for restrictReceiverCodecsToPublishList: subscribe-only
+// codecs (e.g., H.264) registered for subscriptions must not leak into the
+// recv-side m-section of an answer, or the peer could publish them.
+func TestSinglePCAnswerStripsSubscribeOnlyCodecsFromRecvSide(t *testing.T) {
+	publishCodecs := []*livekit.Codec{
+		{Mime: mime.MimeTypeOpus.String()},
+		{Mime: mime.MimeTypeVP8.String()},
+	}
+	subscribeCodecs := []*livekit.Codec{
+		{Mime: mime.MimeTypeOpus.String()},
+		{Mime: mime.MimeTypeVP8.String()},
+		{Mime: mime.MimeTypeH264.String()},
+	}
+
+	handler := &transportfakes.FakeHandler{}
+	server, err := NewPCTransport(TransportParams{
+		Config:                 &WebRTCConfig{},
+		EnabledPublishCodecs:   publishCodecs,
+		EnabledSubscribeCodecs: subscribeCodecs,
+		IsSendSide:             true,
+		Handler:                handler,
+	})
+	require.NoError(t, err)
+	defer server.Close()
+
+	var clientME webrtc.MediaEngine
+	require.NoError(t, registerCodecs(&clientME, subscribeCodecs, RTCPFeedbackConfig{}, false))
+	client, err := webrtc.NewAPI(webrtc.WithMediaEngine(&clientME)).NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	defer client.Close()
+
+	_, err = client.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{
+		Direction: webrtc.RTPTransceiverDirectionSendonly,
+	})
+	require.NoError(t, err)
+	offer, err := client.CreateOffer(nil)
+	require.NoError(t, err)
+	require.Contains(t, offer.SDP, "H264/", "offer must advertise H.264")
+	require.NoError(t, client.SetLocalDescription(offer))
+
+	var answer atomic.Pointer[webrtc.SessionDescription]
+	handler.OnAnswerCalls(func(sd webrtc.SessionDescription, _ uint32, _ map[string]string) error {
+		answer.Store(&sd)
+		return nil
+	})
+	require.NoError(t, server.HandleRemoteDescription(*client.LocalDescription(), 1))
+
+	require.Eventually(t, func() bool {
+		return answer.Load() != nil
+	}, 5*time.Second, 10*time.Millisecond, "server did not produce answer")
+
+	parsed, err := answer.Load().Unmarshal()
+	require.NoError(t, err)
+
+	var videoSection *sdp.MediaDescription
+	for _, m := range parsed.MediaDescriptions {
+		if m.MediaName.Media == "video" {
+			videoSection = m
+			break
+		}
+	}
+	require.NotNil(t, videoSection, "answer missing video m-section")
+
+	for _, a := range videoSection.Attributes {
+		if a.Key != "rtpmap" {
+			continue
+		}
+		require.NotContains(t, a.Value, "H264/",
+			"answer must not advertise H.264 in recv-side m-section: %s", a.Value)
+	}
+}
+
+// the parsed remote offer kept by the transport must follow every accepted offer
+// and survive an offer that does not parse
+func TestRemoteOfferParsedTracksOffers(t *testing.T) {
+	codecs := []*livekit.Codec{{Mime: mime.MimeTypeVP8.String()}}
+	handler := &transportfakes.FakeHandler{}
+	tr, err := NewPCTransport(TransportParams{
+		Config: &WebRTCConfig{
+			// offers from a real client carry RTX pairs that the transport registers here
+			BufferFactory: buffer.NewFactoryOfBufferFactory(500, 200).CreateBufferFactory(),
+		},
+		EnabledPublishCodecs: codecs,
+		IsOfferer:            false,
+		Handler:              handler,
+	})
+	require.NoError(t, err)
+	defer tr.Close()
+
+	var clientME webrtc.MediaEngine
+	require.NoError(t, registerCodecs(&clientME, codecs, RTCPFeedbackConfig{}, false))
+	client, err := webrtc.NewAPI(webrtc.WithMediaEngine(&clientME)).NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	defer client.Close()
+
+	handler.OnAnswerCalls(func(sd webrtc.SessionDescription, _ uint32, _ map[string]string) error {
+		return client.SetRemoteDescription(sd)
+	})
+
+	mids := func(parsed *sdp.SessionDescription) []string {
+		var out []string
+		for _, m := range parsed.MediaDescriptions {
+			mid, _ := m.Attribute(sdp.AttrKeyMID)
+			out = append(out, mid)
+		}
+		return out
+	}
+
+	var offerId uint32
+	sendOffer := func(numSections int) {
+		_, err := client.AddTransceiverFromKind(
+			webrtc.RTPCodecTypeVideo,
+			webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly},
+		)
+		require.NoError(t, err)
+		offer, err := client.CreateOffer(nil)
+		require.NoError(t, err)
+		require.NoError(t, client.SetLocalDescription(offer))
+
+		offerId++
+		setCalls := handler.OnSetRemoteDescriptionOfferCallCount()
+		require.NoError(t, tr.HandleRemoteDescription(offer, offerId))
+		require.Eventually(t, func() bool {
+			return handler.OnSetRemoteDescriptionOfferCallCount() > setCalls
+		}, 5*time.Second, 10*time.Millisecond)
+
+		parsed := tr.RemoteOfferParsed()
+		require.NotNil(t, parsed)
+		require.Len(t, parsed.MediaDescriptions, numSections)
+		var want []string
+		for _, tc := range client.GetTransceivers() {
+			want = append(want, tc.Mid())
+		}
+		require.Equal(t, want, mids(parsed))
+
+		// wait for the answer so that the client can offer again
+		require.Eventually(t, func() bool {
+			return client.SignalingState() == webrtc.SignalingStateStable
+		}, 5*time.Second, 10*time.Millisecond)
+	}
+
+	sendOffer(1)
+	sendOffer(2)
+
+	// an offer that does not parse fails the negotiation and leaves the last parse alone
+	before := tr.RemoteOfferParsed()
+	failures := handler.OnNegotiationFailedCallCount()
+	require.NoError(t, tr.HandleRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: "not an sdp"}, offerId+1))
+	require.Eventually(t, func() bool {
+		return handler.OnNegotiationFailedCallCount() > failures
+	}, 5*time.Second, 10*time.Millisecond)
+	require.Same(t, before, tr.RemoteOfferParsed())
+}
+
+// in one-shot signalling mode an ICE restart arrives as an SDP fragment that is patched into
+// the remote offer and set on pion directly, the stored parse must follow it
+func TestRemoteOfferParsedFollowsICERestartFragment(t *testing.T) {
+	codecs := []*livekit.Codec{{Mime: mime.MimeTypeVP8.String()}}
+	handler := &transportfakes.FakeHandler{}
+	tr, err := NewPCTransport(TransportParams{
+		Config: &WebRTCConfig{
+			BufferFactory: buffer.NewFactoryOfBufferFactory(500, 200).CreateBufferFactory(),
+		},
+		EnabledPublishCodecs:     codecs,
+		IsOfferer:                false,
+		UseOneShotSignallingMode: true,
+		Handler:                  handler,
+	})
+	require.NoError(t, err)
+	defer tr.Close()
+
+	var clientME webrtc.MediaEngine
+	require.NoError(t, registerCodecs(&clientME, codecs, RTCPFeedbackConfig{}, false))
+	client, err := webrtc.NewAPI(webrtc.WithMediaEngine(&clientME)).NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	defer client.Close()
+
+	_, err = client.AddTransceiverFromKind(
+		webrtc.RTPCodecTypeVideo,
+		webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly},
+	)
+	require.NoError(t, err)
+	offer, err := client.CreateOffer(nil)
+	require.NoError(t, err)
+	require.NoError(t, client.SetLocalDescription(offer))
+
+	require.NoError(t, tr.HandleRemoteDescription(offer, 1))
+	before := tr.RemoteOfferParsed()
+	require.NotNil(t, before)
+	ufrag, _, err := lksdp.ExtractICECredential(before)
+	require.NoError(t, err)
+	require.NotEqual(t, "restartUfrag", ufrag)
+
+	_, _, err = tr.GetAnswer()
+	require.NoError(t, err)
+
+	mid := client.GetTransceivers()[0].Mid()
+	fragment := "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n" +
+		"a=mid:" + mid + "\r\n" +
+		"a=ice-ufrag:restartUfrag\r\n" +
+		"a=ice-pwd:restartPwd0123456789abcdef\r\n" +
+		"a=candidate:1 1 udp 2122260223 192.0.2.1 61764 typ host generation 0\r\n"
+	answer, err := tr.HandleICERestartSDPFragment(fragment)
+	require.NoError(t, err)
+	require.NotEmpty(t, answer)
+
+	after := tr.RemoteOfferParsed()
+	require.NotSame(t, before, after)
+	ufrag, pwd, err := lksdp.ExtractICECredential(after)
+	require.NoError(t, err)
+	require.Equal(t, "restartUfrag", ufrag)
+	require.Equal(t, "restartPwd0123456789abcdef", pwd)
+}
+
+// in an ICE restart offer, libwebrtc gives a rejected section (port 0, outside BUNDLE) its own credentials
+func TestICERestartOfferWithRejectedSection(t *testing.T) {
+	codecs := []*livekit.Codec{{Mime: mime.MimeTypeOpus.String()}, {Mime: mime.MimeTypeVP8.String()}}
+	handler := &transportfakes.FakeHandler{}
+	tr, err := NewPCTransport(TransportParams{
+		Config: &WebRTCConfig{
+			BufferFactory: buffer.NewFactoryOfBufferFactory(500, 200).CreateBufferFactory(),
+		},
+		EnabledPublishCodecs: codecs,
+		IsOfferer:            false,
+		Handler:              handler,
+	})
+	require.NoError(t, err)
+	defer tr.Close()
+
+	var clientME webrtc.MediaEngine
+	require.NoError(t, registerCodecs(&clientME, codecs, RTCPFeedbackConfig{}, false))
+	client, err := webrtc.NewAPI(webrtc.WithMediaEngine(&clientME)).NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	defer client.Close()
+
+	_, err = client.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
+	require.NoError(t, err)
+	video, err := client.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
+	require.NoError(t, err)
+
+	handler.OnAnswerCalls(func(sd webrtc.SessionDescription, _ uint32, _ map[string]string) error {
+		return client.SetRemoteDescription(sd)
+	})
+	offer, err := client.CreateOffer(nil)
+	require.NoError(t, err)
+	require.NoError(t, client.SetLocalDescription(offer))
+	require.NoError(t, tr.HandleRemoteDescription(offer, 1))
+	require.Eventually(t, func() bool {
+		return client.SignalingState() == webrtc.SignalingStateStable
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// the restart offer the client would send after stopping its video transceiver
+	restart, err := client.CreateOffer(&webrtc.OfferOptions{ICERestart: true})
+	require.NoError(t, err)
+	parsed, err := restart.Unmarshal()
+	require.NoError(t, err)
+	var bundle []string
+	var restartUfrag string
+	for _, m := range parsed.MediaDescriptions {
+		mid := lksdp.GetMidValue(m)
+		if mid != video.Mid() {
+			bundle = append(bundle, mid)
+			if restartUfrag == "" {
+				restartUfrag, _ = m.Attribute("ice-ufrag")
+			}
+			continue
+		}
+		m.MediaName.Port.Value = 0
+		for i, a := range m.Attributes {
+			switch a.Key {
+			case "ice-ufrag":
+				m.Attributes[i].Value = "rejectedUfrag"
+			case "ice-pwd":
+				m.Attributes[i].Value = "rejectedPwd0123456789abcd"
+			case webrtc.RTPTransceiverDirectionSendonly.String():
+				m.Attributes[i].Key = webrtc.RTPTransceiverDirectionInactive.String()
+			}
+		}
+	}
+	for i, a := range parsed.Attributes {
+		if a.Key == sdp.AttrKeyGroup {
+			parsed.Attributes[i].Value = "BUNDLE " + strings.Join(bundle, " ")
+		}
+	}
+	require.NotEmpty(t, restartUfrag)
+	restartSDP, err := parsed.Marshal()
+	require.NoError(t, err)
+
+	answers := handler.OnAnswerCallCount()
+	handler.OnAnswerCalls(func(webrtc.SessionDescription, uint32, map[string]string) error { return nil })
+	require.NoError(t, tr.HandleRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: string(restartSDP)}, 2))
+	require.Eventually(t, func() bool {
+		return handler.OnAnswerCallCount() > answers || handler.OnNegotiationFailedCallCount() > 0
+	}, 5*time.Second, 10*time.Millisecond)
+	require.Zero(t, handler.OnNegotiationFailedCallCount())
+
+	ufrag, _, err := lksdp.ExtractICECredential(tr.RemoteOfferParsed())
+	require.NoError(t, err)
+	require.Equal(t, restartUfrag, ufrag)
+}
+
+func TestAnsweringDTLSRole(t *testing.T) {
+	sdkInfo := func(sdk livekit.ClientInfo_SDK) ClientInfo {
+		return ClientInfo{ClientInfo: &livekit.ClientInfo{Sdk: sdk}}
+	}
+	cases := []struct {
+		name       string
+		clientInfo ClientInfo
+		expected   sdp.ConnectionRole
+	}{
+		{name: "js", clientInfo: sdkInfo(livekit.ClientInfo_JS), expected: sdp.ConnectionRolePassive},
+		{name: "unknown sdk", clientInfo: ClientInfo{}, expected: sdp.ConnectionRoleActive},
+		{name: "esp32", clientInfo: sdkInfo(livekit.ClientInfo_ESP32), expected: sdp.ConnectionRoleActive},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			conf := &WebRTCConfig{}
+			answerer, err := NewPCTransport(TransportParams{
+				Config:          conf,
+				ProtocolVersion: 16,
+				ClientInfo:      c.clientInfo,
+				Handler:         &transportfakes.FakeHandler{},
+			})
+			require.NoError(t, err)
+			defer answerer.Close()
+
+			offerer, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+			require.NoError(t, err)
+			defer offerer.Close()
+			_, err = offerer.CreateDataChannel("test", nil)
+			require.NoError(t, err)
+			offer, err := offerer.CreateOffer(nil)
+			require.NoError(t, err)
+
+			require.NoError(t, answerer.pc.SetRemoteDescription(offer))
+			answer, err := answerer.pc.CreateAnswer(nil)
+			require.NoError(t, err)
+
+			parsed, err := answer.Unmarshal()
+			require.NoError(t, err)
+			setup, ok := parsed.MediaDescriptions[0].Attribute(sdp.AttrKeyConnectionSetup)
+			require.True(t, ok)
+			require.Equal(t, c.expected.String(), setup)
+		})
+	}
+}
+
+func TestICELitePlacement(t *testing.T) {
+	js := ClientInfo{ClientInfo: &livekit.ClientInfo{Sdk: livekit.ClientInfo_JS}}
+	cases := []struct {
+		name       string
+		configLite bool // server use_ice_lite
+		isOfferer  bool // true = subscriber (SFU offers); false = publisher (SFU answers)
+		migration  bool
+		expectLite bool
+	}{
+		{name: "subscriber honors lite", configLite: true, isOfferer: true, expectLite: true},
+		{name: "subscriber full when off", configLite: false, isOfferer: true, expectLite: false},
+		{name: "publisher stays full despite lite", configLite: true, isOfferer: false, expectLite: false},
+		{name: "publisher full when off", configLite: false, isOfferer: false, expectLite: false},
+		{name: "migrated publisher honors lite", configLite: true, isOfferer: false, migration: true, expectLite: true},
+		{name: "migrated publisher lite when off", configLite: false, isOfferer: false, migration: true, expectLite: true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			conf := &WebRTCConfig{}
+			conf.SettingEngine.SetLite(c.configLite)
+			tr, err := NewPCTransport(TransportParams{
+				Config:          conf,
+				ProtocolVersion: 16,
+				ClientInfo:      js,
+				IsOfferer:       c.isOfferer,
+				Migration:       c.migration,
+				Handler:         &transportfakes.FakeHandler{},
+			})
+			require.NoError(t, err)
+			defer tr.Close()
+
+			var desc webrtc.SessionDescription
+			if c.isOfferer {
+				_, err = tr.pc.CreateDataChannel("test", nil)
+				require.NoError(t, err)
+				desc, err = tr.pc.CreateOffer(nil)
+				require.NoError(t, err)
+			} else {
+				offerer, err2 := webrtc.NewPeerConnection(webrtc.Configuration{})
+				require.NoError(t, err2)
+				defer offerer.Close()
+				_, err2 = offerer.CreateDataChannel("test", nil)
+				require.NoError(t, err2)
+				offer, err2 := offerer.CreateOffer(nil)
+				require.NoError(t, err2)
+				require.NoError(t, tr.pc.SetRemoteDescription(offer))
+				desc, err = tr.pc.CreateAnswer(nil)
+				require.NoError(t, err)
+			}
+
+			parsed, err := desc.Unmarshal()
+			require.NoError(t, err)
+			_, hasLite := parsed.Attribute(sdp.AttrKeyICELite)
+			require.Equal(t, c.expectLite, hasLite, "a=ice-lite presence")
+		})
+	}
+}
+
+func TestShutdownICE(t *testing.T) {
+	params := TransportParams{
+		Config:    &WebRTCConfig{},
+		IsOfferer: true,
+	}
+
+	handlerA := &transportfakes.FakeHandler{}
+	paramsA := params
+	paramsA.Handler = handlerA
+	transportA, err := NewPCTransport(paramsA)
+	require.NoError(t, err)
+	defer transportA.Close()
+	_, err = transportA.pc.CreateDataChannel(ReliableDataChannel, nil)
+	require.NoError(t, err)
+
+	handlerB := &transportfakes.FakeHandler{}
+	paramsB := params
+	paramsB.Handler = handlerB
+	paramsB.IsOfferer = false
+	transportB, err := NewPCTransport(paramsB)
+	require.NoError(t, err)
+	defer transportB.Close()
+
+	handleICEExchange(t, transportA, transportB, handlerA, handlerB)
+	connectTransports(t, transportA, transportB, handlerA, handlerB, false, 1, 1)
+
+	pair, err := transportB.iceTransport.GetSelectedCandidatePair()
+	require.NoError(t, err)
+	require.NotNil(t, pair)
+	bAddr := &net.UDPAddr{IP: net.ParseIP(pair.Local.Address), Port: int(pair.Local.Port)}
+	blocalSDPParsed, err := transportB.pc.LocalDescription().Unmarshal()
+	require.NoError(t, err)
+	bUfrag, bPwd, err := lksdp.ExtractICECredential(blocalSDPParsed)
+	require.NoError(t, err)
+	alocalSDPParsed, err := transportA.pc.LocalDescription().Unmarshal()
+	require.NoError(t, err)
+	aUfrag, _, err := lksdp.ExtractICECredential(alocalSDPParsed)
+	require.NoError(t, err)
+
+	// a check from A's ufrag at a new address, as a remote would send on a new pair to this node
+	conn, err := net.ListenUDP("udp", nil)
+	require.NoError(t, err)
+	defer conn.Close()
+	probe := func() bool {
+		req, err := stun.Build(
+			stun.BindingRequest,
+			stun.TransactionID,
+			stun.NewUsername(bUfrag+":"+aUfrag),
+			stun.RawAttribute{Type: stun.AttrPriority, Value: []byte{0x6e, 0x00, 0x00, 0xff}},
+			stun.NewShortTermIntegrity(bPwd),
+			stun.Fingerprint,
+		)
+		require.NoError(t, err)
+		if _, err := conn.WriteToUDP(req.Raw, bAddr); err != nil {
+			return false
+		}
+
+		buf := make([]byte, 1500)
+		_ = conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		for {
+			n, _, err := conn.ReadFromUDP(buf)
+			if err != nil {
+				return false
+			}
+			res := &stun.Message{Raw: append([]byte{}, buf[:n]...)}
+			if res.Decode() == nil && res.Type == stun.BindingSuccess && res.TransactionID == req.TransactionID {
+				return true
+			}
+		}
+	}
+	require.Eventually(t, probe, 5*time.Second, 10*time.Millisecond, "check not answered before shutdown")
+
+	candidateCount := handlerB.OnICECandidateCallCount()
+	answerCount := handlerB.OnAnswerCallCount()
+
+	transportB.ShutdownICE()
+	require.Eventually(t, func() bool { return !probe() }, 5*time.Second, 10*time.Millisecond, "check still answered after shutdown")
+	require.Never(t, probe, 2*time.Second, 100*time.Millisecond, "check answered after shutdown")
+
+	// the restart's offer and candidates are dropped, and the stalled ICE is not reported
+	require.Equal(t, candidateCount, handlerB.OnICECandidateCallCount())
+	require.Equal(t, answerCount, handlerB.OnAnswerCallCount())
+	require.Zero(t, handlerB.OnOfferCallCount())
+	require.Zero(t, handlerB.OnFailedCallCount())
+}
+
+func TestConcurrentOneShotICEFragments(t *testing.T) {
+	codecs := []*livekit.Codec{{Mime: mime.MimeTypeVP8.String()}}
+	tr, err := NewPCTransport(TransportParams{
+		Config:               &WebRTCConfig{BufferFactory: buffer.NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()},
+		EnabledPublishCodecs: codecs, UseOneShotSignallingMode: true, Handler: &transportfakes.FakeHandler{},
+	})
+	require.NoError(t, err)
+	defer tr.Close()
+	var me webrtc.MediaEngine
+	require.NoError(t, registerCodecs(&me, codecs, RTCPFeedbackConfig{}, false))
+	client, err := webrtc.NewAPI(webrtc.WithMediaEngine(&me)).NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	defer client.Close()
+	_, err = client.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
+	require.NoError(t, err)
+	offer, err := client.CreateOffer(nil)
+	require.NoError(t, err)
+	require.NoError(t, client.SetLocalDescription(offer))
+	require.NoError(t, tr.HandleRemoteDescription(offer, 1))
+	_, _, err = tr.GetAnswer()
+	require.NoError(t, err)
+	mid := client.GetTransceivers()[0].Mid()
+	fragment := "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:" + mid + "\r\na=ice-ufrag:restartUfrag\r\na=ice-pwd:restartPwd0123456789abcdef\r\na=candidate:1 1 udp 2122260223 192.0.2.1 61764 typ host\r\n"
+	errs := make(chan error, 12)
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Go(func() { _, err := tr.HandleICERestartSDPFragment(fragment); errs <- err })
+		wg.Go(func() { _ = tr.HandleICETrickleSDPFragment(fragment) })
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+}
+
+func TestBufferFactoryOverflowClosesOwningTransport(t *testing.T) {
+	factory := buffer.NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()
+	handler := &transportfakes.FakeHandler{}
+	tr, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{BufferFactory: factory}, Handler: handler})
+	require.NoError(t, err)
+	defer tr.Close()
+	handler.OnNegotiationFailedCalls(func() { tr.Close() })
+	for i := range limits.MaxMediaBuffers + 1 {
+		factory.GetOrNew(packetio.RTCPBufferPacket, uint32(i))
+	}
+	require.Eventually(t, func() bool { return tr.pc.ConnectionState() == webrtc.PeerConnectionStateClosed }, time.Second, time.Millisecond)
+	require.Equal(t, 1, handler.OnNegotiationFailedCallCount())
+}
+
+func TestBufferFactoryOverflowNotifiesOnceWithoutSDPs(t *testing.T) {
+	for _, mode := range []string{"standalone", "dual", "single", "one-shot"} {
+		t.Run(mode, func(t *testing.T) {
+			core, logs := observer.New(zapcore.WarnLevel)
+			lgr, err := logger.NewZapLogger(&logger.Config{Level: "warn"}, logger.WithTee(zaputil.NewTee(func(zapcore.LevelEnabler) zapcore.Core { return core })))
+			require.NoError(t, err)
+			conf := &WebRTCConfig{}
+			conf.SetBufferFactory(buffer.NewFactoryOfBufferFactory(500, 200).CreateBufferFactory())
+			publisherHandler := &transportfakes.FakeHandler{}
+			subscriberHandler := &transportfakes.FakeHandler{}
+			var transports []*PCTransport
+			if mode == "standalone" {
+				tr, err := NewPCTransport(TransportParams{Config: conf, Handler: publisherHandler, Logger: lgr})
+				require.NoError(t, err)
+				defer tr.Close()
+				transports = append(transports, tr)
+			} else {
+				manager, err := NewTransportManager(TransportManagerParams{
+					Config: conf, Logger: lgr,
+					PublisherHandler: publisherHandler, SubscriberHandler: subscriberHandler,
+					UseSinglePeerConnection: mode == "single", UseOneShotSignallingMode: mode == "one-shot",
+				})
+				require.NoError(t, err)
+				defer manager.Close()
+				transports = append(transports, manager.publisher)
+				if manager.subscriber != nil {
+					transports = append(transports, manager.subscriber)
+				}
+			}
+
+			// Factory callbacks for both owners may run at the same time.
+			var wg sync.WaitGroup
+			for _, tr := range transports {
+				wg.Go(tr.onBufferFactoryOverflow)
+			}
+			wg.Wait()
+			require.Equal(t, 1, publisherHandler.OnNegotiationFailedCallCount()+subscriberHandler.OnNegotiationFailedCallCount())
+			entries := logs.All()
+			require.Len(t, entries, 1)
+			for _, key := range []string{"localCurrent", "localPending", "remoteCurrent", "remotePending"} {
+				require.NotContains(t, entries[0].ContextMap(), key)
+			}
+		})
+	}
+}
+
+func TestOneShotICEFragmentsWithConcurrentPionCandidate(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
+			tr, offer := newOneShotMediaSectionsOffer(t, 1)
+			require.NoError(t, tr.HandleRemoteDescription(offer, 1))
+			_, _, err := tr.GetAnswer()
+			require.NoError(t, err)
+			ufrag, pwd, err := lksdp.ExtractICECredential(tr.RemoteOfferParsed())
+			require.NoError(t, err)
+			fragment := "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:" + tr.pc.GetTransceivers()[0].Mid() +
+				"\r\na=ice-ufrag:" + ufrag + "\r\na=ice-pwd:" + pwd + "\r\n"
+
+			// The ufrag extension makes Pion read its cached remote parse while
+			// the fragment handler parses the same description.
+			candidate := webrtc.ICECandidateInit{Candidate: "candidate:1 1 udp 2122260223 192.0.2.1 61764 typ host ufrag " + ufrag}
+			stop := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				for {
+					select {
+					case <-stop:
+						done <- nil
+						return
+					default:
+					}
+					if err := tr.pc.AddICECandidate(candidate); err != nil {
+						done <- err
+						return
+					}
+				}
+			}()
+			t.Cleanup(func() {
+				close(stop)
+				require.NoError(t, <-done)
+			})
+			for range 20 {
+				if restart {
+					_, err = tr.HandleICERestartSDPFragment(fragment)
+				} else {
+					err = tr.HandleICETrickleSDPFragment(fragment)
+				}
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestRemoteDescriptionQueueBound(t *testing.T) {
+	handler := &transportfakes.FakeHandler{}
+	tr, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{}, Handler: handler})
+	require.NoError(t, err)
+	gate := make(chan struct{})
+	started := make(chan struct{})
+	tr.eventsQueue.Enqueue(func(event) { close(started); <-gate }, event{})
+	<-started
+	t.Cleanup(func() { close(gate); tr.Close() })
+	offer := webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"}
+	for i := range limits.MaxPendingRemoteDescriptions {
+		require.NoError(t, tr.HandleRemoteDescription(offer, uint32(i+1)))
+	}
+	require.ErrorIs(t, tr.HandleRemoteDescription(offer, 20), ErrRemoteDescriptionQueueFull)
+	require.EqualValues(t, limits.MaxPendingRemoteDescriptions, tr.pendingRemoteDescriptions.Load())
+}
+
+func TestDataChannelAdmissionBound(t *testing.T) {
+	handler := &transportfakes.FakeHandler{}
+	tr, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{}, Handler: handler})
+	require.NoError(t, err)
+	defer tr.Close()
+	for i := range limits.MaxRemoteDataChannels + 1 {
+		dc, err := tr.pc.CreateDataChannel(fmt.Sprintf("custom-%d", i), nil)
+		require.NoError(t, err)
+		tr.onDataChannel(dc)
+		if i == limits.MaxRemoteDataChannels {
+			require.Equal(t, webrtc.DataChannelStateClosing, dc.ReadyState())
+		}
+	}
+	tr.lock.RLock()
+	require.Equal(t, limits.MaxRemoteDataChannels, tr.numDataChannels)
+	tr.lock.RUnlock()
+	require.Eventually(t, func() bool { return handler.OnNegotiationFailedCallCount() == 1 }, time.Second, time.Millisecond)
+}
+
+func TestICECandidateAdmissionBound(t *testing.T) {
+	handler := &transportfakes.FakeHandler{}
+	tr, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{}, Handler: handler})
+	require.NoError(t, err)
+	defer tr.Close()
+	for i := range limits.MaxICECandidates + 1 {
+		tr.AddICECandidate(webrtc.ICECandidateInit{Candidate: fmt.Sprintf("candidate:%d 1 udp 1 192.0.2.1 %d typ host", i, 10000+i)})
+	}
+	require.Eventually(t, func() bool { return len(tr.connectionDetails.GetInfo().Remote) == limits.MaxICECandidates }, time.Second, time.Millisecond)
+	// candidates over the bound are ignored; the transport stays up
+	time.Sleep(50 * time.Millisecond)
+	require.Len(t, tr.connectionDetails.GetInfo().Remote, limits.MaxICECandidates)
+	require.Zero(t, handler.OnNegotiationFailedCallCount())
+}
+
+func TestICETrickleFragmentCandidateBound(t *testing.T) {
+	tr, offer := newOneShotMediaSectionsOffer(t, 1)
+	require.NoError(t, tr.HandleRemoteDescription(offer, 1))
+	_, _, err := tr.GetAnswer()
+	require.NoError(t, err)
+	ufrag, pwd, err := lksdp.ExtractICECredential(tr.RemoteOfferParsed())
+	require.NoError(t, err)
+	header := "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:" + tr.pc.GetTransceivers()[0].Mid() +
+		"\r\na=ice-ufrag:" + ufrag + "\r\na=ice-pwd:" + pwd + "\r\n"
+	port := 10000
+	fragment := func(n int) string {
+		f := header
+		for range n {
+			f += fmt.Sprintf("a=candidate:%d 1 udp 2122260223 192.0.2.1 %d typ host\r\n", port, port)
+			port++
+		}
+		return f
+	}
+	before := len(tr.connectionDetails.GetInfo().Remote)
+
+	// the second fragment fills the budget and its extra candidates are ignored
+	require.NoError(t, tr.HandleICETrickleSDPFragment(fragment(200)))
+	require.NoError(t, tr.HandleICETrickleSDPFragment(fragment(200)))
+	require.Len(t, tr.connectionDetails.GetInfo().Remote, before+limits.MaxICECandidates)
+
+	// a later fragment is accepted but adds nothing
+	require.NoError(t, tr.HandleICETrickleSDPFragment(fragment(1)))
+	require.Len(t, tr.connectionDetails.GetInfo().Remote, before+limits.MaxICECandidates)
+}
+
+func TestRejectedDataTrackChannelsReleaseAdmissionSlots(t *testing.T) {
+	handlerA := &transportfakes.FakeHandler{}
+	transportA, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{}, IsOfferer: true, Handler: handlerA})
+	require.NoError(t, err)
+	defer transportA.Close()
+	_, err = transportA.pc.CreateDataChannel(ReliableDataChannel, nil)
+	require.NoError(t, err)
+
+	handlerB := &transportfakes.FakeHandler{}
+	transportB, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{}, Handler: handlerB, EnableDataTracks: false})
+	require.NoError(t, err)
+	defer transportB.Close()
+
+	handleICEExchange(t, transportA, transportB, handlerA, handlerB)
+	connectTransports(t, transportA, transportB, handlerA, handlerB, false, 1, 1)
+
+	// Each rejected channel is fully closed before the next is opened, so at most two are ever open at once.
+	for i := range limits.MaxRemoteDataChannels + 8 {
+		dc, err := transportA.pc.CreateDataChannel(DataTrackDataChannel, nil)
+		require.NoError(t, err)
+		closed := make(chan struct{})
+		dc.OnOpen(func() {
+			raw, err := dc.Detach()
+			if err != nil {
+				close(closed)
+				return
+			}
+			go func() {
+				defer close(closed)
+				buf := make([]byte, 1500)
+				for {
+					if _, err := raw.Read(buf); err != nil {
+						return
+					}
+				}
+			}()
+		})
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("server did not close rejected data track channel %d", i)
+		}
+	}
+
+	time.Sleep(200 * time.Millisecond)
+	require.Zero(t, handlerB.OnNegotiationFailedCallCount(), "transport failed after %d sequential rejected data track channels", limits.MaxRemoteDataChannels+8)
+}
+
+func TestDataChannelBufferLimitFailsConnection(t *testing.T) {
+	handler := &transportfakes.FakeHandler{}
+	tr, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{}, Handler: handler})
+	require.NoError(t, err)
+	defer tr.Close()
+	dc, err := tr.pc.CreateDataChannel(ReliableDataChannel, nil)
+	require.NoError(t, err)
+	writer := datachannel.NewDataChannelWriterReliable(dc, nil, 0)
+	require.ErrorIs(t, tr.sendDataMessage(writer, make([]byte, limits.MaxDataChannelBufferedAmount+1)), ErrDataChannelBufferFull)
+	require.Eventually(t, func() bool { return handler.OnNegotiationFailedCallCount() == 1 }, time.Second, time.Millisecond)
 }

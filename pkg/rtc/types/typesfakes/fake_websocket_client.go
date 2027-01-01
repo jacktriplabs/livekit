@@ -2,6 +2,7 @@
 package typesfakes
 
 import (
+	"io"
 	"sync"
 	"time"
 
@@ -18,6 +19,20 @@ type FakeWebsocketClient struct {
 	}
 	closeReturnsOnCall map[int]struct {
 		result1 error
+	}
+	NextReaderStub        func() (int, io.Reader, error)
+	nextReaderMutex       sync.RWMutex
+	nextReaderArgsForCall []struct {
+	}
+	nextReaderReturns struct {
+		result1 int
+		result2 io.Reader
+		result3 error
+	}
+	nextReaderReturnsOnCall map[int]struct {
+		result1 int
+		result2 io.Reader
+		result3 error
 	}
 	ReadMessageStub        func() (int, []byte, error)
 	readMessageMutex       sync.RWMutex
@@ -42,6 +57,17 @@ type FakeWebsocketClient struct {
 		result1 error
 	}
 	setReadDeadlineReturnsOnCall map[int]struct {
+		result1 error
+	}
+	SetWriteDeadlineStub        func(time.Time) error
+	setWriteDeadlineMutex       sync.RWMutex
+	setWriteDeadlineArgsForCall []struct {
+		arg1 time.Time
+	}
+	setWriteDeadlineReturns struct {
+		result1 error
+	}
+	setWriteDeadlineReturnsOnCall map[int]struct {
 		result1 error
 	}
 	WriteControlStub        func(int, []byte, time.Time) error
@@ -124,6 +150,65 @@ func (fake *FakeWebsocketClient) CloseReturnsOnCall(i int, result1 error) {
 	fake.closeReturnsOnCall[i] = struct {
 		result1 error
 	}{result1}
+}
+
+func (fake *FakeWebsocketClient) NextReader() (int, io.Reader, error) {
+	fake.nextReaderMutex.Lock()
+	ret, specificReturn := fake.nextReaderReturnsOnCall[len(fake.nextReaderArgsForCall)]
+	fake.nextReaderArgsForCall = append(fake.nextReaderArgsForCall, struct {
+	}{})
+	stub := fake.NextReaderStub
+	fakeReturns := fake.nextReaderReturns
+	fake.recordInvocation("NextReader", []interface{}{})
+	fake.nextReaderMutex.Unlock()
+	if stub != nil {
+		return stub()
+	}
+	if specificReturn {
+		return ret.result1, ret.result2, ret.result3
+	}
+	return fakeReturns.result1, fakeReturns.result2, fakeReturns.result3
+}
+
+func (fake *FakeWebsocketClient) NextReaderCallCount() int {
+	fake.nextReaderMutex.RLock()
+	defer fake.nextReaderMutex.RUnlock()
+	return len(fake.nextReaderArgsForCall)
+}
+
+func (fake *FakeWebsocketClient) NextReaderCalls(stub func() (int, io.Reader, error)) {
+	fake.nextReaderMutex.Lock()
+	defer fake.nextReaderMutex.Unlock()
+	fake.NextReaderStub = stub
+}
+
+func (fake *FakeWebsocketClient) NextReaderReturns(result1 int, result2 io.Reader, result3 error) {
+	fake.nextReaderMutex.Lock()
+	defer fake.nextReaderMutex.Unlock()
+	fake.NextReaderStub = nil
+	fake.nextReaderReturns = struct {
+		result1 int
+		result2 io.Reader
+		result3 error
+	}{result1, result2, result3}
+}
+
+func (fake *FakeWebsocketClient) NextReaderReturnsOnCall(i int, result1 int, result2 io.Reader, result3 error) {
+	fake.nextReaderMutex.Lock()
+	defer fake.nextReaderMutex.Unlock()
+	fake.NextReaderStub = nil
+	if fake.nextReaderReturnsOnCall == nil {
+		fake.nextReaderReturnsOnCall = make(map[int]struct {
+			result1 int
+			result2 io.Reader
+			result3 error
+		})
+	}
+	fake.nextReaderReturnsOnCall[i] = struct {
+		result1 int
+		result2 io.Reader
+		result3 error
+	}{result1, result2, result3}
 }
 
 func (fake *FakeWebsocketClient) ReadMessage() (int, []byte, error) {
@@ -242,6 +327,67 @@ func (fake *FakeWebsocketClient) SetReadDeadlineReturnsOnCall(i int, result1 err
 		})
 	}
 	fake.setReadDeadlineReturnsOnCall[i] = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeWebsocketClient) SetWriteDeadline(arg1 time.Time) error {
+	fake.setWriteDeadlineMutex.Lock()
+	ret, specificReturn := fake.setWriteDeadlineReturnsOnCall[len(fake.setWriteDeadlineArgsForCall)]
+	fake.setWriteDeadlineArgsForCall = append(fake.setWriteDeadlineArgsForCall, struct {
+		arg1 time.Time
+	}{arg1})
+	stub := fake.SetWriteDeadlineStub
+	fakeReturns := fake.setWriteDeadlineReturns
+	fake.recordInvocation("SetWriteDeadline", []interface{}{arg1})
+	fake.setWriteDeadlineMutex.Unlock()
+	if stub != nil {
+		return stub(arg1)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeWebsocketClient) SetWriteDeadlineCallCount() int {
+	fake.setWriteDeadlineMutex.RLock()
+	defer fake.setWriteDeadlineMutex.RUnlock()
+	return len(fake.setWriteDeadlineArgsForCall)
+}
+
+func (fake *FakeWebsocketClient) SetWriteDeadlineCalls(stub func(time.Time) error) {
+	fake.setWriteDeadlineMutex.Lock()
+	defer fake.setWriteDeadlineMutex.Unlock()
+	fake.SetWriteDeadlineStub = stub
+}
+
+func (fake *FakeWebsocketClient) SetWriteDeadlineArgsForCall(i int) time.Time {
+	fake.setWriteDeadlineMutex.RLock()
+	defer fake.setWriteDeadlineMutex.RUnlock()
+	argsForCall := fake.setWriteDeadlineArgsForCall[i]
+	return argsForCall.arg1
+}
+
+func (fake *FakeWebsocketClient) SetWriteDeadlineReturns(result1 error) {
+	fake.setWriteDeadlineMutex.Lock()
+	defer fake.setWriteDeadlineMutex.Unlock()
+	fake.SetWriteDeadlineStub = nil
+	fake.setWriteDeadlineReturns = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeWebsocketClient) SetWriteDeadlineReturnsOnCall(i int, result1 error) {
+	fake.setWriteDeadlineMutex.Lock()
+	defer fake.setWriteDeadlineMutex.Unlock()
+	fake.SetWriteDeadlineStub = nil
+	if fake.setWriteDeadlineReturnsOnCall == nil {
+		fake.setWriteDeadlineReturnsOnCall = make(map[int]struct {
+			result1 error
+		})
+	}
+	fake.setWriteDeadlineReturnsOnCall[i] = struct {
 		result1 error
 	}{result1}
 }
@@ -384,16 +530,6 @@ func (fake *FakeWebsocketClient) WriteMessageReturnsOnCall(i int, result1 error)
 func (fake *FakeWebsocketClient) Invocations() map[string][][]interface{} {
 	fake.invocationsMutex.RLock()
 	defer fake.invocationsMutex.RUnlock()
-	fake.closeMutex.RLock()
-	defer fake.closeMutex.RUnlock()
-	fake.readMessageMutex.RLock()
-	defer fake.readMessageMutex.RUnlock()
-	fake.setReadDeadlineMutex.RLock()
-	defer fake.setReadDeadlineMutex.RUnlock()
-	fake.writeControlMutex.RLock()
-	defer fake.writeControlMutex.RUnlock()
-	fake.writeMessageMutex.RLock()
-	defer fake.writeMessageMutex.RUnlock()
 	copiedInvocations := map[string][][]interface{}{}
 	for key, value := range fake.invocations {
 		copiedInvocations[key] = value

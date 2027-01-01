@@ -15,58 +15,44 @@
 package sfu
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"math"
-	"strings"
+	"math/rand"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/sdp/v3"
-	"github.com/pion/transport/v2/packetio"
-	"github.com/pion/webrtc/v3"
+	"github.com/pion/transport/v5/packetio"
+	"github.com/pion/webrtc/v4"
 	"go.uber.org/atomic"
 	"go.uber.org/zap/zapcore"
 
+	"github.com/livekit/protocol/codecs/mime"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/utils/mono"
 
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
+	"github.com/livekit/livekit-server/pkg/sfu/bwe"
+	"github.com/livekit/livekit-server/pkg/sfu/ccutils"
 	"github.com/livekit/livekit-server/pkg/sfu/connectionquality"
+	"github.com/livekit/livekit-server/pkg/sfu/flexfec"
 	"github.com/livekit/livekit-server/pkg/sfu/pacer"
+	"github.com/livekit/livekit-server/pkg/sfu/packettrailer"
 	act "github.com/livekit/livekit-server/pkg/sfu/rtpextension/abscapturetime"
 	dd "github.com/livekit/livekit-server/pkg/sfu/rtpextension/dependencydescriptor"
 	pd "github.com/livekit/livekit-server/pkg/sfu/rtpextension/playoutdelay"
 	"github.com/livekit/livekit-server/pkg/sfu/rtpstats"
 	"github.com/livekit/livekit-server/pkg/sfu/utils"
+	"github.com/livekit/livekit-server/pkg/telemetry/prometheus"
 )
-
-// TrackSender defines an interface send media to remote peer
-type TrackSender interface {
-	UpTrackLayersChange()
-	UpTrackBitrateAvailabilityChange()
-	UpTrackMaxPublishedLayerChange(maxPublishedLayer int32)
-	UpTrackMaxTemporalLayerSeenChange(maxTemporalLayerSeen int32)
-	UpTrackBitrateReport(availableLayers []int32, bitrates Bitrates)
-	WriteRTP(p *buffer.ExtPacket, layer int32) error
-	Close()
-	IsClosed() bool
-	// ID is the globally unique identifier for this Track.
-	ID() string
-	SubscriberID() livekit.ParticipantID
-	HandleRTCPSenderReportData(
-		payloadType webrtc.PayloadType,
-		isSVC bool,
-		layer int32,
-		publisherSRData *livekit.RTCPSenderReportState,
-	) error
-	Resync()
-}
 
 // -------------------------------------------------------------------
 
@@ -82,21 +68,28 @@ const (
 	keyFrameIntervalMax = 1000
 	flushTimeout        = 1 * time.Second
 
+	// upper bound on NACKed sequence numbers buffered between retransmit worker runs
+	maxPendingNACKs = 5000
+
 	waitBeforeSendPaddingOnMute = 100 * time.Millisecond
 	maxPaddingOnMuteDuration    = 5 * time.Second
+	paddingOnMuteInterval       = 100 * time.Millisecond
 )
 
 // -------------------------------------------------------------------
 
 var (
-	ErrUnknownKind                       = errors.New("unknown kind of codec")
-	ErrOutOfOrderSequenceNumberCacheMiss = errors.New("out-of-order sequence number not found in cache")
-	ErrPaddingOnlyPacket                 = errors.New("padding only packet that need not be forwarded")
-	ErrDuplicatePacket                   = errors.New("duplicate packet")
-	ErrPaddingNotOnFrameBoundary         = errors.New("padding cannot send on non-frame boundary")
-	ErrDownTrackAlreadyBound             = errors.New("already bound")
-	ErrPayloadOverflow                   = errors.New("payload overflow")
+	errUnknownKind                       = errors.New("unknown kind of codec")
+	errOutOfOrderSequenceNumberCacheMiss = errors.New("out-of-order sequence number not found in cache")
+	errPaddingOnlyPacket                 = errors.New("padding only packet that need not be forwarded")
+	errDuplicatePacket                   = errors.New("duplicate packet")
+	errPaddingNotOnFrameBoundary         = errors.New("padding cannot send on non-frame boundary")
+	errDownTrackAlreadyBound             = errors.New("already bound")
+	errPayloadOverflow                   = errors.New("payload overflow")
 )
+
+// padding of a dropped packet's slot, one byte: the count byte itself
+const droppedSlotPaddingSize = 1
 
 var (
 	VP8KeyFrame8x8 = []byte{
@@ -132,190 +125,92 @@ var (
 		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 	}
+
+	// PCMU (G.711 µ-law) silence frame - 0xff represents zero amplitude
+	// 160 samples = 20ms at 8kHz sample rate
+	PCMUSilenceFrame = []byte{
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	}
+
+	// PCMA (G.711 A-law) silence frame - 0xd5 represents zero amplitude
+	// 160 samples = 20ms at 8kHz sample rate
+	PCMASilenceFrame = []byte{
+		0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5,
+		0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5,
+		0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5,
+		0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5,
+		0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5,
+		0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5,
+		0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5,
+		0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5,
+		0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5,
+		0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5,
+		0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5,
+		0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5,
+		0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5,
+		0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5,
+		0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5,
+		0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5,
+		0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5,
+		0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5,
+		0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5,
+		0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5,
+	}
+
+	dummyAbsSendTimeExt, _ = rtp.NewAbsSendTimeExtension(mono.Now()).Marshal()
+	dummyTransportCCExt, _ = rtp.TransportCCExtension{TransportSequence: 12345}.Marshal()
 )
 
 // -------------------------------------------------------------------
 
 type DownTrackState struct {
-	RTPStats                   *rtpstats.RTPStatsSender
-	DeltaStatsSenderSnapshotId uint32
-	ForwarderState             *livekit.RTPForwarderState
+	SubscriberID                  livekit.ParticipantID
+	RTPStats                      *rtpstats.RTPStatsSender
+	DeltaStatsSenderSnapshotId    uint32
+	RTPStatsRTX                   *rtpstats.RTPStatsSender
+	DeltaStatsRTXSenderSnapshotId uint32
+	ForwarderState                *livekit.RTPForwarderState
+	PlayoutDelayControllerState   PlayoutDelayControllerState
+	FECState                      flexfec.EncoderState
 }
 
 func (d DownTrackState) MarshalLogObject(e zapcore.ObjectEncoder) error {
+	e.AddString("SubscriberID", string(d.SubscriberID))
 	e.AddObject("RTPStats", d.RTPStats)
 	e.AddUint32("DeltaStatsSenderSnapshotId", d.DeltaStatsSenderSnapshotId)
+	e.AddObject("RTPStatsRTX", d.RTPStatsRTX)
+	e.AddUint32("DeltaStatsRTXSenderSnapshotId", d.DeltaStatsRTXSenderSnapshotId)
 	e.AddObject("ForwarderState", logger.Proto(d.ForwarderState))
+	e.AddObject("PlayoutDelayControllerState", d.PlayoutDelayControllerState)
+	e.AddObject("FECState", d.FECState)
 	return nil
 }
 
+// statsAheadOfForwarder is true when a seed would make the forwarder restart below the sent sequence numbers.
+func (d DownTrackState) statsAheadOfForwarder() bool {
+	return d.RTPStats != nil && d.RTPStats.ExtHighestSequenceNumber() > d.ForwarderState.GetRtpMunger().GetExtLastSequenceNumber()
+}
+
 // -------------------------------------------------------------------
-
-/* STREAM-ALLOCATOR-DATA
-type NackInfo struct {
-	Timestamp      uint32
-	SequenceNumber uint16
-	Attempts       uint8
-}
-*/
-
-type DownTrackStreamAllocatorListener interface {
-	// RTCP received
-	OnREMB(dt *DownTrack, remb *rtcp.ReceiverEstimatedMaximumBitrate)
-	OnTransportCCFeedback(dt *DownTrack, cc *rtcp.TransportLayerCC)
-
-	// video layer availability changed
-	OnAvailableLayersChanged(dt *DownTrack)
-
-	// video layer bitrate availability changed
-	OnBitrateAvailabilityChanged(dt *DownTrack)
-
-	// max published spatial layer changed
-	OnMaxPublishedSpatialChanged(dt *DownTrack)
-
-	// max published temporal layer changed
-	OnMaxPublishedTemporalChanged(dt *DownTrack)
-
-	// subscription changed - mute/unmute
-	OnSubscriptionChanged(dt *DownTrack)
-
-	// subscribed max video layer changed
-	OnSubscribedLayerChanged(dt *DownTrack, layers buffer.VideoLayer)
-
-	// stream resumed
-	OnResume(dt *DownTrack)
-
-	// packet(s) sent
-	OnPacketsSent(dt *DownTrack, size int)
-
-	/* STREAM-ALLOCATOR-DATA
-	// NACKs received
-	OnNACK(dt *DownTrack, nackInfos []NackInfo)
-
-	// RTCP Receiver Report received
-	OnRTCPReceiverReport(dt *DownTrack, rr rtcp.ReceptionReport)
-	*/
-
-	// check if track should participate in BWE
-	IsBWEEnabled(dt *DownTrack) bool
-
-	// check if subscription mute can be applied
-	IsSubscribeMutable(dt *DownTrack) bool
-}
-
-type ReceiverReportListener func(dt *DownTrack, report *rtcp.ReceiverReport)
-
-type DowntrackParams struct {
-	Codecs                         []webrtc.RTPCodecParameters
-	Source                         livekit.TrackSource
-	Receiver                       TrackReceiver
-	BufferFactory                  *buffer.Factory
-	SubID                          livekit.ParticipantID
-	StreamID                       string
-	MaxTrack                       int
-	PlayoutDelayLimit              *livekit.PlayoutDelay
-	Pacer                          pacer.Pacer
-	Logger                         logger.Logger
-	Trailer                        []byte
-	RTCPWriter                     func([]rtcp.Packet) error
-	DisableSenderReportPassThrough bool
-}
-
-// DownTrack implements TrackLocal, is the track used to write packets
-// to SFU Subscriber, the track handle the packets for simple, simulcast
-// and SVC Publisher.
-// A DownTrack has the following lifecycle
-// - new
-// - bound / unbound
-// - closed
-// once closed, a DownTrack cannot be re-used.
-type DownTrack struct {
-	params      DowntrackParams
-	id          livekit.TrackID
-	kind        webrtc.RTPCodecType
-	mime        string
-	ssrc        uint32
-	payloadType uint8
-	sequencer   *sequencer
-
-	forwarder *Forwarder
-
-	upstreamCodecs []webrtc.RTPCodecParameters
-	codec          webrtc.RTPCodecCapability
-	clockRate      uint32
-
-	// payload types for red codec only
-	isRED             bool
-	upstreamPrimaryPT uint8
-	primaryPT         uint8
-
-	absSendTimeExtID          int
-	transportWideExtID        int
-	dependencyDescriptorExtID int
-	playoutDelayExtID         int
-	absCaptureTimeExtID       int
-	transceiver               atomic.Pointer[webrtc.RTPTransceiver]
-	writeStream               webrtc.TrackLocalWriter
-	rtcpReader                *buffer.RTCPReader
-
-	listenerLock            sync.RWMutex
-	receiverReportListeners []ReceiverReportListener
-
-	bindLock            sync.Mutex
-	bindState           atomic.Value
-	onBinding           func(error)
-	bindOnReceiverReady func()
-
-	isClosed             atomic.Bool
-	connected            atomic.Bool
-	bindAndConnectedOnce atomic.Bool
-	writable             atomic.Bool
-	writeStopped         atomic.Bool
-	isReceiverReady      bool
-
-	rtpStats *rtpstats.RTPStatsSender
-
-	totalRepeatedNACKs atomic.Uint32
-
-	blankFramesGeneration atomic.Uint32
-
-	connectionStats            *connectionquality.ConnectionStats
-	deltaStatsSenderSnapshotId uint32
-
-	isNACKThrottled atomic.Bool
-
-	activePaddingOnMuteUpTrack atomic.Bool
-
-	streamAllocatorLock             sync.RWMutex
-	streamAllocatorListener         DownTrackStreamAllocatorListener
-	streamAllocatorReportGeneration int
-	streamAllocatorBytesCounter     atomic.Uint32
-	/* STREAM-ALLOCATOR-DATA
-	bytesSent                       atomic.Uint32
-	bytesRetransmitted              atomic.Uint32
-	*/
-
-	playoutDelay *PlayoutDelayController
-
-	pacer pacer.Pacer
-
-	maxLayerNotifierChMu     sync.RWMutex
-	maxLayerNotifierCh       chan string
-	maxLayerNotifierChClosed bool
-
-	keyFrameRequesterChMu     sync.RWMutex
-	keyFrameRequesterCh       chan struct{}
-	keyFrameRequesterChClosed bool
-
-	cbMu                        sync.RWMutex
-	onStatsUpdate               func(dt *DownTrack, stat *livekit.AnalyticsStat)
-	onMaxSubscribedLayerChanged func(dt *DownTrack, layer int32)
-	onRttUpdate                 func(dt *DownTrack, rtt uint32)
-	onCloseHandler              func(isExpectedToResume bool)
-	onCodecNegotiated           func(webrtc.RTPCodecCapability)
-
-	createdAt int64
-}
 
 type bindState int
 
@@ -339,55 +234,226 @@ func (bs bindState) String() string {
 	return "unknown"
 }
 
+// -------------------------------------------------------------------
+
+var _ TrackSender = (*DownTrack)(nil)
+
+type ReceiverReportListener func(dt *DownTrack, report *rtcp.ReceiverReport)
+
+type DownTrackParams struct {
+	Codecs                         []webrtc.RTPCodecParameters
+	BindableCodecs                 []webrtc.RTPCodecParameters // subset of Codecs that Bind can pick, all of Codecs if empty
+	IsEncrypted                    bool
+	Source                         livekit.TrackSource
+	Receiver                       TrackReceiver
+	BufferFactory                  *buffer.Factory
+	SubID                          livekit.ParticipantID
+	StreamID                       string
+	MaxTrack                       int
+	PlayoutDelayLimit              *livekit.PlayoutDelay
+	Pacer                          pacer.Pacer
+	Logger                         logger.Logger
+	Trailer                        []byte
+	RTCPWriter                     func([]rtcp.Packet) error
+	DisableSenderReportPassThrough bool
+	SupportsCodecChange            bool
+	StripPacketTrailer             bool
+	DisableBlankVideoFrames        bool // subscriber needs no blank key frames to flush its video decoder on close
+	EnableStartAtDesiredQuality    bool
+	RTXBudget                      RTXBudgetConfig
+	EnableFlexFEC                  bool
+	OnFECSent                      func(packets int, bytes int)
+	Listener                       DownTrackListener
+}
+
+// DownTrack implements webrtc.TrackLocal, is the track used to write packets
+// to SFU Subscriber, the track handle the packets for simple, simulcast
+// and SVC Publisher.
+// A DownTrack has the following lifecycle
+// - new
+// - bound / unbound
+// - closed
+// once closed, a DownTrack cannot be re-used.
+type DownTrack struct {
+	params            DownTrackParams
+	id                livekit.TrackID
+	kind              webrtc.RTPCodecType
+	ssrc              uint32
+	ssrcRTX           uint32
+	payloadType       atomic.Uint32
+	payloadTypeRTX    atomic.Uint32
+	sequencer         *sequencer
+	rtxSequenceNumber atomic.Uint64
+	rtxBudget         *rtxBudget
+
+	fecLock       sync.Mutex
+	fecEncoder    atomic.Pointer[flexfec.Encoder]
+	fecProtection flexfec.Protection
+	// overhead the stream allocator last reallocated for, see maybeNotifyFECOverhead
+	fecNotifyLock       sync.Mutex
+	fecNotifiedOverhead flexfec.OverheadEstimate
+	fecState            flexfec.EncoderState
+	// loss samples for adaptive protection, accessed only from the RTCP handler
+	fecLoss flexfec.LossAggregator
+
+	receiverLock sync.RWMutex
+	receiver     TrackReceiver
+
+	forwarder *Forwarder
+
+	upstreamCodecs            []webrtc.RTPCodecParameters
+	codec                     atomic.Value // webrtc.RTPCodecCapability
+	clockRate                 uint32
+	negotiatedCodecParameters []webrtc.RTPCodecParameters
+
+	// payload types for red codec only
+	isRED             bool
+	upstreamPrimaryPT uint8
+	primaryPT         uint8
+
+	absSendTimeExtID   int
+	transportWideExtID int
+	// negotiated transport-cc ID, which an interceptor can write even when
+	// transportWideExtID is zero; FEC protects it as zeros. Atomic because
+	// extensions can be set again while media is forwarded.
+	fecTransportWideExtID     atomic.Uint32
+	dependencyDescriptorExtID int
+	playoutDelayExtID         int
+	absCaptureTimeExtID       int
+	transceiver               atomic.Pointer[webrtc.RTPTransceiver]
+	writeStream               webrtc.TrackLocalWriter
+	rtcpReader                *buffer.RTCPReader
+	rtcpReaderRTX             *buffer.RTCPReader
+
+	listenerLock            sync.RWMutex
+	receiverReportListeners []ReceiverReportListener
+
+	bindLock            sync.Mutex
+	bindState           atomic.Value
+	onBinding           func(error)
+	bindOnReceiverReady func()
+
+	isClosed             atomic.Bool
+	connected            atomic.Bool
+	bindAndConnectedOnce atomic.Bool
+	writable             atomic.Bool
+	writableAt           atomic.Time
+	writeStopped         atomic.Bool
+	isReceiverReady      bool
+
+	rtpStats                   *rtpstats.RTPStatsSender
+	deltaStatsSenderSnapshotId uint32
+
+	rtpStatsRTX                   *rtpstats.RTPStatsSender
+	deltaStatsRTXSenderSnapshotId uint32
+
+	totalRepeatedNACKs atomic.Uint32
+
+	blankFramesGeneration atomic.Uint32
+
+	connectionStats *connectionquality.ConnectionStats
+	onStatsUpdate   atomic.Value // func(d *DownTrack, stat *livekit.AnalyticsStat)
+
+	isNACKThrottled atomic.Bool
+
+	activePaddingOnMuteUpTrack atomic.Bool
+
+	streamAllocatorLock     sync.RWMutex
+	streamAllocatorListener DownTrackStreamAllocatorListener
+	probeClusterId          atomic.Uint32
+
+	playoutDelay *PlayoutDelayController
+
+	pacer pacer.Pacer
+
+	maxLayerNotifierChMu     sync.RWMutex
+	maxLayerNotifierCh       chan string
+	maxLayerNotifierChClosed bool
+
+	keyFrameRequesterChMu     sync.RWMutex
+	keyFrameRequesterCh       chan struct{}
+	keyFrameRequesterChClosed bool
+	keyFrameRequesterWakeups  atomic.Uint32
+
+	retransmitChMu     sync.RWMutex
+	retransmitCh       chan struct{}
+	retransmitChClosed bool
+	pendingNACKsMu     sync.Mutex
+	pendingNACKs       []uint16
+
+	createdAt     int64
+	lastUnmutedAt atomic.Time
+}
+
 // NewDownTrack returns a DownTrack.
-func NewDownTrack(params DowntrackParams) (*DownTrack, error) {
-	codecs := params.Codecs
+func NewDownTrack(params DownTrackParams) (*DownTrack, error) {
+	mimeType := mime.NormalizeMimeType(params.Codecs[0].MimeType)
 	var kind webrtc.RTPCodecType
 	switch {
-	case strings.HasPrefix(codecs[0].MimeType, "audio/"):
+	case mime.IsMimeTypeAudio(mimeType):
 		kind = webrtc.RTPCodecTypeAudio
-	case strings.HasPrefix(codecs[0].MimeType, "video/"):
+	case mime.IsMimeTypeVideo(mimeType):
 		kind = webrtc.RTPCodecTypeVideo
 	default:
 		kind = webrtc.RTPCodecType(0)
 	}
 
+	codec := params.Codecs[0].RTPCodecCapability
 	d := &DownTrack{
 		params:              params,
 		id:                  params.Receiver.TrackID(),
-		upstreamCodecs:      codecs,
+		upstreamCodecs:      params.Codecs,
 		kind:                kind,
-		codec:               codecs[0].RTPCodecCapability,
-		clockRate:           codecs[0].ClockRate,
+		clockRate:           codec.ClockRate,
 		pacer:               params.Pacer,
 		maxLayerNotifierCh:  make(chan string, 1),
 		keyFrameRequesterCh: make(chan struct{}, 1),
+		retransmitCh:        make(chan struct{}, 1),
 		createdAt:           time.Now().UnixNano(),
+		receiver:            params.Receiver,
+		rtxBudget:           newRTXBudget(params.RTXBudget.forKind(kind)),
 	}
+	d.lastUnmutedAt.Store(time.Now())
+
+	d.codec.Store(codec)
 	d.bindState.Store(bindStateUnbound)
 	d.params.Logger = params.Logger.WithValues(
 		"subscriberID", d.SubscriberID(),
 	)
+
+	var mdCacheSize, mdCacheSizeRTX int
+	if d.kind == webrtc.RTPCodecTypeVideo {
+		mdCacheSize, mdCacheSizeRTX = 8192, 8192
+	} else {
+		mdCacheSize, mdCacheSizeRTX = 8192, 1024
+	}
+	d.rtpStats = rtpstats.NewRTPStatsSender(rtpstats.RTPStatsParams{}, mdCacheSize)
+	// clock rate will be set on bind or codec change with matching codec's clock rate
+	d.rtpStats.SetLogger(d.params.Logger.WithValues("stream", "primary"))
+	d.deltaStatsSenderSnapshotId = d.rtpStats.NewSenderSnapshotId()
+
+	d.rtpStatsRTX = rtpstats.NewRTPStatsSender(rtpstats.RTPStatsParams{IsRTX: true}, mdCacheSizeRTX)
+	// clock rate will be set on bind or codec change with matching codec's clock rate
+	d.rtpStatsRTX.SetLogger(d.params.Logger.WithValues("stream", "rtx"))
+	d.deltaStatsRTXSenderSnapshotId = d.rtpStatsRTX.NewSenderSnapshotId()
+
 	d.forwarder = NewForwarder(
 		d.kind,
 		d.params.Logger,
-		false,
-		d.getExpectedRTPTimestamp,
+		false, // skipReferenceTS
+		false, // disableOpportunisticAllocation
+		d.params.EnableStartAtDesiredQuality,
+		d.rtpStats,
 	)
-
-	d.rtpStats = rtpstats.NewRTPStatsSender(rtpstats.RTPStatsParams{
-		ClockRate: d.codec.ClockRate,
-		Logger:    d.params.Logger,
-	})
-	d.deltaStatsSenderSnapshotId = d.rtpStats.NewSenderSnapshotId()
 
 	d.connectionStats = connectionquality.NewConnectionStats(connectionquality.ConnectionStatsParams{
 		SenderProvider: d,
 		Logger:         d.params.Logger.WithValues("direction", "down"),
 	})
 	d.connectionStats.OnStatsUpdate(func(_cs *connectionquality.ConnectionStats, stat *livekit.AnalyticsStat) {
-		if onStatsUpdate := d.getOnStatsUpdate(); onStatsUpdate != nil {
-			onStatsUpdate(d, stat)
+		d.params.Listener.OnStatsUpdate(stat)
+		if fn, ok := d.onStatsUpdate.Load().(func(*DownTrack, *livekit.AnalyticsStat)); ok && fn != nil {
+			fn(d, stat)
 		}
 	})
 
@@ -403,16 +469,13 @@ func NewDownTrack(params DowntrackParams) (*DownTrack, error) {
 		go d.keyFrameRequester()
 	}
 
+	go d.retransmitWorker()
+
 	d.params.Receiver.AddOnReady(d.handleReceiverReady)
+	d.rtxSequenceNumber.Store(uint64(rand.Intn(1<<14)) + uint64(1<<15)) // a random number in third quartile of sequence number space
 	d.params.Logger.Debugw("downtrack created", "upstreamCodecs", d.upstreamCodecs)
 
 	return d, nil
-}
-
-func (d *DownTrack) OnCodecNegotiated(f func(webrtc.RTPCodecCapability)) {
-	d.bindLock.Lock()
-	d.onCodecNegotiated = f
-	d.bindLock.Unlock()
 }
 
 // Bind is called by the PeerConnection after negotiation is complete
@@ -422,11 +485,15 @@ func (d *DownTrack) Bind(t webrtc.TrackLocalContext) (webrtc.RTPCodecParameters,
 	d.bindLock.Lock()
 	if d.bindState.Load() != bindStateUnbound {
 		d.bindLock.Unlock()
-		return webrtc.RTPCodecParameters{}, ErrDownTrackAlreadyBound
+		return webrtc.RTPCodecParameters{}, errDownTrackAlreadyBound
 	}
+
+	// the TrackLocalContext's codec parameters will be set to the bound codec after Bind returns,
+	// so keep a copy of the codec parameters here to use it later
+	d.negotiatedCodecParameters = append([]webrtc.RTPCodecParameters{}, t.CodecParameters()...)
 	var codec, matchedUpstreamCodec webrtc.RTPCodecParameters
-	for _, c := range d.upstreamCodecs {
-		matchCodec, err := utils.CodecParametersFuzzySearch(c, t.CodecParameters())
+	for _, c := range d.BindableCodecs() {
+		matchCodec, err := utils.CodecParametersFuzzySearch(c, d.negotiatedCodecParameters)
 		if err == nil {
 			codec = matchCodec
 			matchedUpstreamCodec = c
@@ -438,7 +505,11 @@ func (d *DownTrack) Bind(t webrtc.TrackLocalContext) (webrtc.RTPCodecParameters,
 		err := webrtc.ErrUnsupportedCodec
 		onBinding := d.onBinding
 		d.bindLock.Unlock()
-		d.params.Logger.Infow("bind error for unsupported codec", "codecs", d.upstreamCodecs, "remoteParameters", t.CodecParameters())
+		d.params.Logger.Infow(
+			"bind error for unsupported codec",
+			"codecs", d.upstreamCodecs,
+			"remoteParameters", d.negotiatedCodecParameters,
+		)
 		if onBinding != nil {
 			onBinding(err)
 		}
@@ -453,16 +524,10 @@ func (d *DownTrack) Bind(t webrtc.TrackLocalContext) (webrtc.RTPCodecParameters,
 		return codec, nil
 	}
 
-	// Bind is called under RTPSender.mu lock, call the RTPSender.GetParameters in goroutine to avoid deadlock
-	go func() {
-		if tr := d.transceiver.Load(); tr != nil {
-			if sender := tr.Sender(); sender != nil {
-				extensions := sender.GetParameters().HeaderExtensions
-				d.params.Logger.Debugw("negotiated downtrack extensions", "extensions", extensions)
-				d.SetRTPHeaderExtensions(extensions)
-			}
-		}
-	}()
+	// Bind is called under RTPSender.mu lock,
+	// call the RTPSender.GetParameters (which setRTPHeaderExtensions invokes)
+	// in goroutine to avoid deadlock
+	go d.setRTPHeaderExtensions()
 
 	doBind := func() {
 		d.bindLock.Lock()
@@ -472,76 +537,94 @@ func (d *DownTrack) Bind(t webrtc.TrackLocalContext) (webrtc.RTPCodecParameters,
 			return
 		}
 
-		if bs := d.bindState.Load(); bs != bindStateWaitForReceiverReady {
-			d.bindLock.Unlock()
-			d.params.Logger.Debugw("DownTrack.Bind: not in wait for receiver state", "state", bs)
-			return
-		}
-
-		isFECEnabled := false
-		if strings.EqualFold(matchedUpstreamCodec.MimeType, MimeTypeAudioRed) {
+		isFECEnabled := utils.IsFECEnabled(matchedUpstreamCodec, d.upstreamCodecs)
+		if mime.IsMimeTypeStringRED(matchedUpstreamCodec.MimeType) {
 			d.isRED = true
 			for _, c := range d.upstreamCodecs {
-				isFECEnabled = strings.Contains(strings.ToLower(c.SDPFmtpLine), "useinbandfec=1")
-
 				// assume upstream primary codec is opus since we only support it for audio now
-				if strings.EqualFold(c.MimeType, webrtc.MimeTypeOpus) {
+				if mime.IsMimeTypeStringOpus(c.MimeType) {
 					d.upstreamPrimaryPT = uint8(c.PayloadType)
 					break
 				}
 			}
 			if d.upstreamPrimaryPT == 0 {
-				d.params.Logger.Errorw("failed to find upstream primary opus payload type for RED", nil, "matchedCodec", codec, "upstreamCodec", d.upstreamCodecs)
+				d.params.Logger.Errorw(
+					"failed to find upstream primary opus payload type for RED", nil,
+					"matchedCodec", codec,
+					"upstreamCodec", d.upstreamCodecs,
+				)
 			}
 
 			var primaryPT, secondaryPT int
 			if n, err := fmt.Sscanf(codec.SDPFmtpLine, "%d/%d", &primaryPT, &secondaryPT); err != nil || n != 2 {
-				d.params.Logger.Errorw("failed to parse primary and secondary payload type for RED", err, "matchedCodec", codec)
+				d.params.Logger.Errorw(
+					"failed to parse primary and secondary payload type for RED", err,
+					"matchedCodec", codec,
+				)
 			}
 			d.primaryPT = uint8(primaryPT)
-		} else if strings.HasPrefix(strings.ToLower(matchedUpstreamCodec.MimeType), "audio/") {
-			isFECEnabled = strings.Contains(strings.ToLower(matchedUpstreamCodec.SDPFmtpLine), "fec")
 		}
 
-		logFields := []interface{}{
+		logFields := []any{
 			"codecs", d.upstreamCodecs,
 			"matchCodec", codec,
 			"ssrc", t.SSRC(),
+			"ssrcRTX", t.SSRCRetransmission(),
 			"isFECEnabled", isFECEnabled,
 		}
 		if d.isRED {
-			logFields = append(logFields,
+			logFields = append(
+				logFields,
 				"isRED", d.isRED,
 				"upstreamPrimaryPT", d.upstreamPrimaryPT,
 				"primaryPT", d.primaryPT,
 			)
 		}
-		d.params.Logger.Debugw("DownTrack.Bind",
-			logFields...,
-		)
 
 		d.ssrc = uint32(t.SSRC())
-		d.payloadType = uint8(codec.PayloadType)
+		d.ssrcRTX = uint32(t.SSRCRetransmission())
+		d.payloadType.Store(uint32(codec.PayloadType))
+		d.payloadTypeRTX.Store(uint32(utils.FindRTXPayloadType(codec.PayloadType, d.negotiatedCodecParameters)))
+		logFields = append(
+			logFields,
+			"payloadType", d.payloadType.Load(),
+			"payloadTypeRTX", d.payloadTypeRTX.Load(),
+			"codecParameters", d.negotiatedCodecParameters,
+		)
+		d.params.Logger.Debugw("DownTrack.Bind", logFields...)
+
+		d.bindFEC(t)
 		d.writeStream = t.WriteStream()
-		d.mime = strings.ToLower(codec.MimeType)
-		if rr := d.params.BufferFactory.GetOrNew(packetio.RTCPBufferPacket, uint32(t.SSRC())).(*buffer.RTCPReader); rr != nil {
+		if rr, ok := d.params.BufferFactory.GetOrNew(packetio.RTCPBufferPacket, d.ssrc).(*buffer.RTCPReader); ok && rr != nil {
 			rr.OnPacket(func(pkt []byte) {
 				d.handleRTCP(pkt)
 			})
 			d.rtcpReader = rr
 		}
+		if d.ssrcRTX != 0 {
+			if rr, ok := d.params.BufferFactory.GetOrNew(packetio.RTCPBufferPacket, d.ssrcRTX).(*buffer.RTCPReader); ok && rr != nil {
+				rr.OnPacket(func(pkt []byte) {
+					d.handleRTCPRTX(pkt)
+				})
+				d.rtcpReaderRTX = rr
+			}
+		}
 
 		d.sequencer = newSequencer(d.params.MaxTrack, d.kind == webrtc.RTPCodecTypeVideo, d.params.Logger)
 
-		d.codec = codec.RTPCodecCapability
+		d.codec.Store(codec.RTPCodecCapability)
+		d.rtpStats.SetClockRate(codec.RTPCodecCapability.ClockRate)
+		d.rtpStatsRTX.SetClockRate(codec.RTPCodecCapability.ClockRate)
+
 		if d.onBinding != nil {
 			d.onBinding(nil)
 		}
 		d.setBindStateLocked(bindStateBound)
 		d.bindLock.Unlock()
 
-		d.forwarder.DetermineCodec(codec.RTPCodecCapability, d.params.Receiver.HeaderExtensions())
-		d.connectionStats.Start(codec.MimeType, isFECEnabled)
+		receiver := d.Receiver()
+		d.forwarder.DetermineCodec(codec.RTPCodecCapability, receiver.HeaderExtensions(), receiver.VideoLayerMode())
+		d.connectionStats.Start(d.Mime(), isFECEnabled)
 		d.params.Logger.Debugw("downtrack bound")
 	}
 
@@ -551,13 +634,9 @@ func (d *DownTrack) Bind(t webrtc.TrackLocalContext) (webrtc.RTPCodecParameters,
 		d.bindOnReceiverReady = doBind
 		d.setBindStateLocked(bindStateWaitForReceiverReady)
 	}
-
-	onCodecNegotiated := d.onCodecNegotiated
 	d.bindLock.Unlock()
 
-	if onCodecNegotiated != nil {
-		onCodecNegotiated(codec.RTPCodecCapability)
-	}
+	d.params.Listener.OnCodecNegotiated(codec.RTPCodecCapability)
 
 	if isReceiverReady {
 		doBind()
@@ -577,8 +656,12 @@ func (d *DownTrack) setBindStateLocked(state bindState) {
 }
 
 func (d *DownTrack) handleReceiverReady() {
-	d.params.Logger.Debugw("downtrack receiver ready")
 	d.bindLock.Lock()
+	if d.isReceiverReady {
+		d.bindLock.Unlock()
+		return
+	}
+	d.params.Logger.Debugw("downtrack receiver ready")
 	d.isReceiverReady = true
 	doBind := d.bindOnReceiverReady
 	d.bindOnReceiverReady = nil
@@ -589,11 +672,82 @@ func (d *DownTrack) handleReceiverReady() {
 	}
 }
 
+func (d *DownTrack) handleUpstreamCodecChange(mimeType string) {
+	d.bindLock.Lock()
+	existingMimeType := d.codec.Load().(webrtc.RTPCodecCapability).MimeType
+	if mime.IsMimeTypeStringEqual(existingMimeType, mimeType) {
+		d.bindLock.Unlock()
+		return
+	}
+
+	if !d.params.SupportsCodecChange {
+		d.bindLock.Unlock()
+		d.params.Logger.Infow("client doesn't support codec change, renegotiate new codec")
+		go d.Close()
+		return
+	}
+
+	oldPT, oldRtxPT, oldCodec := d.payloadType.Load(), d.payloadTypeRTX.Load(), d.codec.Load().(webrtc.RTPCodecCapability)
+
+	var codec, matchedUpstreamCodec webrtc.RTPCodecParameters
+	for _, c := range d.upstreamCodecs {
+		if !mime.IsMimeTypeStringEqual(c.MimeType, mimeType) {
+			continue
+		}
+
+		matchCodec, err := utils.CodecParametersFuzzySearch(c, d.negotiatedCodecParameters)
+		if err == nil {
+			codec = matchCodec
+			matchedUpstreamCodec = c
+			break
+		}
+	}
+
+	if codec.MimeType == "" {
+		// codec not found, should not happen since the upstream codec should only fall back to higher compatibility (vp8)
+		d.params.Logger.Errorw(
+			"can't find matched codec for new upstream payload type", nil,
+			"upstreamCodecs", d.upstreamCodecs,
+			"remoteParameters", d.negotiatedCodecParameters,
+			"mime", mimeType,
+		)
+		d.bindLock.Unlock()
+		return
+	}
+
+	d.payloadType.Store(uint32(codec.PayloadType))
+	d.payloadTypeRTX.Store(uint32(utils.FindRTXPayloadType(codec.PayloadType, d.negotiatedCodecParameters)))
+
+	d.codec.Store(codec.RTPCodecCapability)
+	d.rtpStats.SetClockRate(codec.RTPCodecCapability.ClockRate)
+	d.rtpStatsRTX.SetClockRate(codec.RTPCodecCapability.ClockRate)
+
+	// FEC is what the publisher encodes, so check the upstream codec, not the negotiated one
+	isFECEnabled := utils.IsFECEnabled(matchedUpstreamCodec, d.upstreamCodecs)
+	d.bindLock.Unlock()
+
+	d.params.Logger.Infow(
+		"upstream codec changed",
+		"oldPT", oldPT, "newPT", d.payloadType.Load(),
+		"oldRTXPT", oldRtxPT, "newRTXPT", d.payloadTypeRTX.Load(),
+		"oldCodec", oldCodec, "newCodec", codec.RTPCodecCapability,
+		"isFECEnabled", isFECEnabled,
+	)
+
+	receiver := d.Receiver()
+	d.forwarder.Restart()
+	d.flushSequencer()
+	d.forwarder.DetermineCodec(codec.RTPCodecCapability, receiver.HeaderExtensions(), receiver.VideoLayerMode())
+
+	d.connectionStats.UpdateCodec(d.Mime(), isFECEnabled)
+}
+
 // Unbind implements the teardown logic when the track is no longer needed. This happens
 // because a track has been stopped.
 func (d *DownTrack) Unbind(_ webrtc.TrackLocalContext) error {
 	d.bindLock.Lock()
 	d.setBindStateLocked(bindStateUnbound)
+	d.closeFEC()
 	d.bindLock.Unlock()
 	return nil
 }
@@ -603,12 +757,9 @@ func (d *DownTrack) SetStreamAllocatorListener(listener DownTrackStreamAllocator
 	d.streamAllocatorListener = listener
 	d.streamAllocatorLock.Unlock()
 
-	if listener != nil {
-		if !listener.IsBWEEnabled(d) {
-			d.absSendTimeExtID = 0
-			d.transportWideExtID = 0
-		}
+	d.setRTPHeaderExtensions()
 
+	if listener != nil {
 		// kick off a gratuitous allocation
 		listener.OnSubscriptionChanged(d)
 	}
@@ -621,48 +772,12 @@ func (d *DownTrack) getStreamAllocatorListener() DownTrackStreamAllocatorListene
 	return d.streamAllocatorListener
 }
 
-func (d *DownTrack) SetStreamAllocatorReportInterval(interval time.Duration) {
-	d.ClearStreamAllocatorReportInterval()
-
-	if interval == 0 {
-		return
-	}
-
-	d.streamAllocatorLock.Lock()
-	d.streamAllocatorBytesCounter.Store(0)
-
-	d.streamAllocatorReportGeneration++
-	gen := d.streamAllocatorReportGeneration
-	d.streamAllocatorLock.Unlock()
-
-	go func(generation int) {
-		timer := time.NewTimer(interval)
-		for {
-			<-timer.C
-
-			d.streamAllocatorLock.Lock()
-			if generation != d.streamAllocatorReportGeneration {
-				d.streamAllocatorLock.Unlock()
-				return
-			}
-
-			sal := d.streamAllocatorListener
-			bytes := d.streamAllocatorBytesCounter.Swap(0)
-			d.streamAllocatorLock.Unlock()
-
-			if sal != nil {
-				sal.OnPacketsSent(d, int(bytes))
-			}
-
-			timer.Reset(interval)
-		}
-	}(gen)
+func (d *DownTrack) SetProbeClusterId(probeClusterId ccutils.ProbeClusterId) {
+	d.probeClusterId.Store(uint32(probeClusterId))
 }
 
-func (d *DownTrack) ClearStreamAllocatorReportInterval() {
-	d.streamAllocatorLock.Lock()
-	d.streamAllocatorReportGeneration++
-	d.streamAllocatorLock.Unlock()
+func (d *DownTrack) SwapProbeClusterId(match ccutils.ProbeClusterId, swap ccutils.ProbeClusterId) {
+	d.probeClusterId.CompareAndSwap(uint32(match), uint32(swap))
 }
 
 // ID is the unique identifier for this Track. This should be unique for the
@@ -672,47 +787,156 @@ func (d *DownTrack) ID() string { return string(d.id) }
 
 // Codec returns current track codec capability
 func (d *DownTrack) Codec() webrtc.RTPCodecCapability {
-	d.bindLock.Lock()
-	defer d.bindLock.Unlock()
-	return d.codec
+	return d.codec.Load().(webrtc.RTPCodecCapability)
+}
+
+// BindableCodecs returns the upstream codecs Bind can pick, in preference order
+func (d *DownTrack) BindableCodecs() []webrtc.RTPCodecParameters {
+	if len(d.params.BindableCodecs) != 0 {
+		return d.params.BindableCodecs
+	}
+	return d.upstreamCodecs
+}
+
+func (d *DownTrack) Mime() mime.MimeType {
+	return mime.NormalizeMimeType(d.codec.Load().(webrtc.RTPCodecCapability).MimeType)
 }
 
 // StreamID is the group this track belongs too. This must be unique
 func (d *DownTrack) StreamID() string { return d.params.StreamID }
 
 func (d *DownTrack) SubscriberID() livekit.ParticipantID {
-	// add `createdAt` to ensure repeated subscriptions from same subscrober to same publisher does not collide
+	// add `createdAt` to ensure repeated subscriptions from same subscriber to same publisher does not collide
 	return livekit.ParticipantID(fmt.Sprintf("%s:%d", d.params.SubID, d.createdAt))
 }
 
-// Sets RTP header extensions for this track
-func (d *DownTrack) SetRTPHeaderExtensions(rtpHeaderExtensions []webrtc.RTPHeaderExtensionParameter) {
-	isBWEEnabled := true
-	if sal := d.getStreamAllocatorListener(); sal != nil {
-		isBWEEnabled = sal.IsBWEEnabled(d)
+func (d *DownTrack) Receiver() TrackReceiver {
+	d.receiverLock.RLock()
+	defer d.receiverLock.RUnlock()
+	return d.receiver
+}
+
+func (d *DownTrack) SetReceiver(r TrackReceiver) {
+	d.params.Logger.Debugw("downtrack set receiver", "codec", r.Codec())
+	d.bindLock.Lock()
+	if d.IsClosed() {
+		d.bindLock.Unlock()
+		return
 	}
-	for _, ext := range rtpHeaderExtensions {
+
+	d.receiverLock.Lock()
+	old := d.receiver
+	d.receiver = r
+	d.receiverLock.Unlock()
+
+	old.DeleteDownTrack(d.SubscriberID())
+	d.bindLock.Unlock()
+
+	r.AddOnReady(d.handleReceiverReady)
+	d.handleUpstreamCodecChange(r.Codec().MimeType)
+
+	d.bindLock.Lock()
+	// a close that ran while bindLock was released may already have removed the down
+	// track from r, adding it now would leave a closed down track registered there
+	if d.IsClosed() {
+		d.bindLock.Unlock()
+		return
+	}
+	if err := r.AddDownTrack(d); err != nil {
+		d.params.Logger.Warnw("failed to add downtrack to receiver", err)
+	}
+	d.bindLock.Unlock()
+
+	if sal := d.getStreamAllocatorListener(); sal != nil {
+		sal.OnSubscribedLayerChanged(d, d.forwarder.MaxLayer())
+	}
+}
+
+// Sets RTP header extensions for this track
+func (d *DownTrack) setRTPHeaderExtensions() {
+	isBWEEnabled := false
+	bweType := bwe.BWETypeNone
+	sal := d.getStreamAllocatorListener()
+	if sal != nil {
+		isBWEEnabled = sal.IsBWEEnabled(d)
+		bweType = sal.BWEType()
+	}
+
+	tr := d.transceiver.Load()
+	if tr == nil {
+		return
+	}
+
+	var extensions []webrtc.RTPHeaderExtensionParameter
+	if sender := tr.Sender(); sender != nil {
+		extensions = sender.GetParameters().HeaderExtensions
+		d.params.Logger.Debugw("negotiated downtrack extensions", "extensions", extensions)
+	}
+
+	d.bindLock.Lock()
+	fecTransportWideExtID := 0
+	for _, ext := range extensions {
 		switch ext.URI {
 		case sdp.ABSSendTimeURI:
-			if isBWEEnabled {
-				d.absSendTimeExtID = ext.ID
-			} else {
-				d.absSendTimeExtID = 0
+			if sal != nil {
+				if isBWEEnabled && bweType == bwe.BWETypeRemote {
+					if d.absSendTimeExtID != 0 && d.absSendTimeExtID != ext.ID {
+						d.params.Logger.Infow("absSendTimeExtID mismatch", "current", d.absSendTimeExtID, "negotiated", ext.ID)
+					}
+					d.absSendTimeExtID = ext.ID
+				} else {
+					if d.absSendTimeExtID != 0 {
+						d.params.Logger.Infow("absSendTimeExtID disabled unexpectedly", "negotiated", ext.ID)
+					}
+					d.absSendTimeExtID = 0
+				}
 			}
+
 		case dd.ExtensionURI:
-			d.dependencyDescriptorExtID = ext.ID
-		case pd.PlayoutDelayURI:
-			d.playoutDelayExtID = ext.ID
-		case sdp.TransportCCURI:
-			if isBWEEnabled {
-				d.transportWideExtID = ext.ID
-			} else {
-				d.transportWideExtID = 0
+			if d.dependencyDescriptorExtID != 0 && d.dependencyDescriptorExtID != ext.ID {
+				d.params.Logger.Infow("dependencyDescriptorExtID mismatch", "current", d.dependencyDescriptorExtID, "negotiated", ext.ID)
 			}
+			d.dependencyDescriptorExtID = ext.ID
+
+		case pd.PlayoutDelayURI:
+			if d.playoutDelayExtID != 0 && d.playoutDelayExtID != ext.ID {
+				d.params.Logger.Infow("playoutDelayExtID mismatch", "current", d.playoutDelayExtID, "negotiated", ext.ID)
+			}
+			d.playoutDelayExtID = ext.ID
+
+		case sdp.TransportCCURI:
+			fecTransportWideExtID = ext.ID
+			if sal != nil {
+				if isBWEEnabled && bweType == bwe.BWETypeSendSide {
+					if d.transportWideExtID != 0 && d.transportWideExtID != ext.ID {
+						d.params.Logger.Infow("transportWideExtID mismatch", "current", d.transportWideExtID, "negotiated", ext.ID)
+					}
+					d.transportWideExtID = ext.ID
+				} else {
+					if d.transportWideExtID != 0 {
+						d.params.Logger.Infow("transportWideExtID disabled unexpectedly", "negotiated", ext.ID)
+					}
+					d.transportWideExtID = 0
+				}
+			}
+
 		case act.AbsCaptureTimeURI:
+			if d.absCaptureTimeExtID != 0 && d.absCaptureTimeExtID != ext.ID {
+				d.params.Logger.Infow("absCaptureTimeExtID mismatch", "current", d.absCaptureTimeExtID, "negotiated", ext.ID)
+			}
 			d.absCaptureTimeExtID = ext.ID
 		}
 	}
+	d.fecTransportWideExtID.Store(uint32(fecTransportWideExtID))
+	d.params.Logger.Debugw(
+		"negotiated extension ids",
+		"absSendTimeExtID", d.absSendTimeExtID,
+		"dependencyDescriptorExtID", d.dependencyDescriptorExtID,
+		"playoutDelayExtID", d.playoutDelayExtID,
+		"transportWideExtID", d.transportWideExtID,
+		"absCaptureTimeExtID", d.absCaptureTimeExtID,
+	)
+	d.bindLock.Unlock()
 }
 
 // Kind controls if this TrackLocal is audio or video
@@ -729,15 +953,13 @@ func (d *DownTrack) SSRC() uint32 {
 	return d.ssrc
 }
 
-func (d *DownTrack) Stop() error {
-	if tr := d.transceiver.Load(); tr != nil {
-		return tr.Stop()
-	}
-	return errors.New("downtrack transceiver does not exist")
+func (d *DownTrack) SSRCRTX() uint32 {
+	return d.ssrcRTX
 }
 
 func (d *DownTrack) SetTransceiver(transceiver *webrtc.RTPTransceiver) {
 	d.transceiver.Store(transceiver)
+	d.setRTPHeaderExtensions()
 }
 
 func (d *DownTrack) GetTransceiver() *webrtc.RTPTransceiver {
@@ -761,13 +983,7 @@ func (d *DownTrack) postKeyFrameRequestEvent() {
 
 func (d *DownTrack) keyFrameRequester() {
 	getInterval := func() time.Duration {
-		interval := 2 * d.rtpStats.GetRtt()
-		if interval < keyFrameIntervalMin {
-			interval = keyFrameIntervalMin
-		}
-		if interval > keyFrameIntervalMax {
-			interval = keyFrameIntervalMax
-		}
+		interval := min(max(2*d.rtpStats.GetRtt(), keyFrameIntervalMin), keyFrameIntervalMax)
 		return time.Duration(interval) * time.Millisecond
 	}
 
@@ -777,24 +993,42 @@ func (d *DownTrack) keyFrameRequester() {
 	defer timer.Stop()
 
 	for !d.IsClosed() {
-		timer.Reset(getInterval())
-
 		select {
 		case _, more := <-d.keyFrameRequesterCh:
 			if !more {
 				return
 			}
 			if !timer.Stop() {
-				<-timer.C
+				select {
+				case <-timer.C:
+				default:
+				}
 			}
 		case <-timer.C:
 		}
+		d.keyFrameRequesterWakeups.Inc()
 
 		locked, layer := d.forwarder.CheckSync()
 		if !locked && layer != buffer.InvalidLayerSpatial && d.writable.Load() {
 			d.params.Logger.Debugw("sending PLI for layer lock", "layer", layer)
-			d.params.Receiver.SendPLI(layer, false)
+			d.Receiver().SendPLI(layer, false)
 			d.rtpStats.UpdateLayerLockPliAndTime(1)
+		}
+
+		// if the initial-acquisition grace expired without latching the requested layer, force a
+		// re-allocation so the target falls back to the highest layer actually seen (rather than
+		// stalling while waiting for a requested layer that never showed up)
+		if d.forwarder.MaybeExpireAcquireGrace() {
+			if sal := d.getStreamAllocatorListener(); sal != nil {
+				sal.OnAvailableLayersChanged(d)
+			}
+		}
+
+		// Re-arm only while there is something to wait for: a requested layer that is not locked yet,
+		// or a lock state that can change without an event. Once locked, sleep until the
+		// next event so a locked track does not wake up every interval.
+		if (!locked && layer != buffer.InvalidLayerSpatial) || d.forwarder.NeedsPeriodicSyncCheck() {
+			timer.Reset(getInterval())
 		}
 	}
 }
@@ -820,30 +1054,26 @@ func (d *DownTrack) maxLayerNotifierWorker() {
 		maxLayerSpatial := d.forwarder.GetMaxSubscribedSpatial()
 		d.params.Logger.Debugw("max subscribed layer processed", "layer", maxLayerSpatial, "event", event)
 
-		if onMaxSubscribedLayerChanged := d.getOnMaxLayerChanged(); onMaxSubscribedLayerChanged != nil {
-			d.params.Logger.Debugw(
-				"notifying max subscribed layer",
-				"layer", maxLayerSpatial,
-				"event", event,
-			)
-			onMaxSubscribedLayerChanged(d, maxLayerSpatial)
-		}
-	}
-
-	if onMaxSubscribedLayerChanged := d.getOnMaxLayerChanged(); onMaxSubscribedLayerChanged != nil {
 		d.params.Logger.Debugw(
 			"notifying max subscribed layer",
-			"layer", buffer.InvalidLayerSpatial,
-			"event", "close",
+			"layer", maxLayerSpatial,
+			"event", event,
 		)
-		onMaxSubscribedLayerChanged(d, buffer.InvalidLayerSpatial)
+		d.params.Listener.OnMaxSubscribedLayerChanged(maxLayerSpatial)
 	}
+
+	d.params.Logger.Debugw(
+		"notifying max subscribed layer",
+		"layer", buffer.InvalidLayerSpatial,
+		"event", "close",
+	)
+	d.params.Listener.OnMaxSubscribedLayerChanged(buffer.InvalidLayerSpatial)
 }
 
 // WriteRTP writes an RTP Packet to the DownTrack
-func (d *DownTrack) WriteRTP(extPkt *buffer.ExtPacket, layer int32) error {
+func (d *DownTrack) WriteRTP(extPkt *buffer.ExtPacket, layer int32) int32 {
 	if !d.writable.Load() {
-		return nil
+		return 0
 	}
 
 	tp, err := d.forwarder.GetTranslationParams(extPkt, layer)
@@ -851,46 +1081,85 @@ func (d *DownTrack) WriteRTP(extPkt *buffer.ExtPacket, layer int32) error {
 		if err != nil {
 			d.params.Logger.Errorw("could not get translation params", err)
 		}
-		return err
+		if tp.padDroppedSlot {
+			d.writeDroppedSlotPadding(tp.rtp.extSequenceNumber, tp.rtp.extTimestamp, tp.rtp.snOrdering == SequenceNumberOrderingOutOfOrder)
+		}
+		return 0
 	}
 
+	if tp.incomingHeaderSize > len(extPkt.Packet.Payload) {
+		d.params.Logger.Errorw(
+			"incoming header size overflow", errPayloadOverflow,
+			"incomingHeaderSize", tp.incomingHeaderSize,
+			"payloadSize", len(extPkt.Packet.Payload),
+		)
+		return 0
+	}
+
+	codecBytes := tp.codecHeader()
 	poolEntity := PacketFactory.Get().(*[]byte)
 	payload := *poolEntity
-	copy(payload, tp.codecBytes)
-	n := copy(payload[len(tp.codecBytes):], extPkt.Packet.Payload[tp.incomingHeaderSize:])
+	copy(payload, codecBytes)
+	n := copy(payload[len(codecBytes):], extPkt.Packet.Payload[tp.incomingHeaderSize:])
 	if n != len(extPkt.Packet.Payload[tp.incomingHeaderSize:]) {
-		d.params.Logger.Errorw("payload overflow", nil, "want", len(extPkt.Packet.Payload[tp.incomingHeaderSize:]), "have", n)
-		PacketFactory.Put(poolEntity)
-		return ErrPayloadOverflow
-	}
-	payload = payload[:len(tp.codecBytes)+n]
-
-	hdr, err := d.getTranslatedRTPHeader(extPkt, &tp)
-	if err != nil {
-		d.params.Logger.Errorw("could not get translated RTP header", err)
-		PacketFactory.Put(poolEntity)
-		return err
-	}
-
-	var extensions []pacer.ExtensionData
-	if tp.ddBytes != nil {
-		extensions = append(
-			extensions,
-			pacer.ExtensionData{
-				ID:      uint8(d.dependencyDescriptorExtID),
-				Payload: tp.ddBytes,
-			},
+		d.params.Logger.Errorw(
+			"payload overflow", errPayloadOverflow,
+			"want", len(extPkt.Packet.Payload[tp.incomingHeaderSize:]),
+			"have", n,
 		)
+		PacketFactory.Put(poolEntity)
+		return 0
+	}
+	payload = payload[:len(codecBytes)+n]
+
+	trailerStripped := 0
+	if d.params.StripPacketTrailer {
+		if trailerStripped = packettrailer.StripTrailer(payload, d.Mime(), tp.marker || tp.isEndOfLayerFrame); trailerStripped > 0 {
+			payload = payload[:len(payload)-trailerStripped]
+		}
+	}
+
+	// translate RTP header
+	hdr := RTPHeaderFactory.Get().(*rtp.Header)
+	initPooledRTPHeader(hdr, rtp.Header{
+		Version:        extPkt.Packet.Version,
+		Padding:        false,
+		Marker:         tp.marker,
+		PayloadType:    d.getTranslatedPayloadType(extPkt.Packet.PayloadType),
+		SequenceNumber: uint16(tp.rtp.extSequenceNumber),
+		Timestamp:      uint32(tp.rtp.extTimestamp),
+		SSRC:           d.ssrc,
+	})
+
+	pacerPacket := pacer.PacketFactory.Get().(*pacer.Packet)
+	*pacerPacket = pacer.Packet{
+		Header:                hdr,
+		HeaderPool:            RTPHeaderFactory,
+		Payload:               payload,
+		FEC:                   d.getActiveFECEncoder(),
+		IsKeyFrame:            extPkt.IsKeyFrame,
+		FECTransportWideExtID: uint8(d.fecTransportWideExtID.Load()),
+		ProbeClusterId:        ccutils.ProbeClusterId(d.probeClusterId.Load()),
+		AbsSendTimeExtID:      uint8(d.absSendTimeExtID),
+		TransportWideExtID:    uint8(d.transportWideExtID),
+		WriteStream:           d.writeStream,
+		Pool:                  PacketFactory,
+		PoolEntity:            poolEntity,
+	}
+
+	// add extensions
+	//
+	// the header refers to extensions until the pacer marshals them, so hold the ones on the stack in the pacer packet, which one send owns
+	ddBytes, ddExt := tp.ddBytesSpill, tp.ddBytesSpill
+	if inline := tp.ddInline(); ddBytes == nil && len(inline) != 0 {
+		ddBytes, ddExt = inline, pacerPacket.HoldExtension(inline)
+	}
+	if d.dependencyDescriptorExtID != 0 && len(ddExt) != 0 {
+		hdr.SetExtension(uint8(d.dependencyDescriptorExtID), ddExt)
 	}
 	if d.playoutDelayExtID != 0 && d.playoutDelay != nil {
 		if val := d.playoutDelay.GetDelayExtension(hdr.SequenceNumber); val != nil {
-			extensions = append(
-				extensions,
-				pacer.ExtensionData{
-					ID:      uint8(d.playoutDelayExtID),
-					Payload: val,
-				},
-			)
+			hdr.SetExtension(uint8(d.playoutDelayExtID), val)
 
 			// NOTE: play out delay extension is not cached in sequencer,
 			// i. e. they will not be added to retransmitted packet.
@@ -903,69 +1172,167 @@ func (d *DownTrack) WriteRTP(extPkt *buffer.ExtPacket, layer int32) error {
 	}
 	var actBytes []byte
 	if extPkt.AbsCaptureTimeExt != nil && d.absCaptureTimeExtID != 0 {
-		// normalize capture time to SFU clock.
-		// NOTE: even if there is estimated offset populated, just re-map the
-		// absolute capture time stamp as it should be the same RTCP sender report
-		// clock domain of publisher. SFU is normalising sender reports of publisher
-		// to SFU clock before sending to subscribers. So, capture time should be
-		// normalized to the same clock. Clear out any offset.
-		_, _, refSenderReport := d.forwarder.GetSenderReportParams()
-		if refSenderReport != nil {
-			actExtCopy := *extPkt.AbsCaptureTimeExt
-			if err = actExtCopy.Rewrite(rtpstats.RTCPSenderReportPropagationDelay(refSenderReport, !d.params.DisableSenderReportPassThrough)); err == nil {
-				actBytes, err = actExtCopy.Marshal()
-				if err == nil {
-					extensions = append(
-						extensions,
-						pacer.ExtensionData{
-							ID:      uint8(d.absCaptureTimeExtID),
-							Payload: actBytes,
-						},
-					)
+		var actBuf [act.MaxSize]byte
+		n := 0
+		if !d.params.DisableSenderReportPassThrough {
+			// pass through the original publisher capture time verbatim, consistent
+			// with sender reports also being passed through unchanged.
+			n, _ = extPkt.AbsCaptureTimeExt.MarshalTo(actBuf[:])
+		} else {
+			// normalize capture time to SFU clock.
+			// NOTE: even if there is estimated offset populated, just re-map the
+			// absolute capture time stamp as it should be the same RTCP sender report
+			// clock domain of publisher. SFU is normalising sender reports of publisher
+			// to SFU clock before sending to subscribers. So, capture time should be
+			// normalized to the same clock. Clear out any offset.
+			_, _, _, refSenderReport := d.forwarder.GetSenderReportParams()
+			if refSenderReport != nil {
+				actExtCopy := *extPkt.AbsCaptureTimeExt
+				if err = actExtCopy.Rewrite(
+					rtpstats.RTCPSenderReportPropagationDelay(refSenderReport),
+				); err == nil {
+					n, _ = actExtCopy.MarshalTo(actBuf[:])
 				}
 			}
 		}
+		if n != 0 {
+			actBytes = actBuf[:n]
+			if actExt := pacerPacket.HoldExtension(actBytes); actExt != nil {
+				hdr.SetExtension(uint8(d.absCaptureTimeExtID), actExt)
+			}
+		}
 	}
+	d.addDummyExtensions(hdr)
 
+	// the sequencer copies from the translation params and the incoming packet, not from the pacer packet that Enqueue frees
 	if d.sequencer != nil {
 		d.sequencer.push(
 			extPkt.Arrival,
 			extPkt.ExtSequenceNumber,
 			tp.rtp.extSequenceNumber,
 			tp.rtp.extTimestamp,
-			hdr.Marker,
+			tp.marker,
 			int8(layer),
-			payload[:len(tp.codecBytes)],
+			codecBytes,
 			tp.incomingHeaderSize,
-			tp.ddBytes,
+			ddBytes,
 			actBytes,
+			trailerStripped,
+			extPkt.StreamGeneration,
 		)
 	}
 
-	d.sendingPacket(
-		hdr,
+	headerSize := hdr.MarshalSize()
+	pacerPacket.HeaderSize = headerSize
+	d.rtxBudget.onMediaSent(headerSize + len(payload))
+	d.rtpStats.Update(
+		extPkt.Arrival,
+		tp.rtp.extSequenceNumber,
+		tp.rtp.extTimestamp,
+		hdr.Marker,
+		headerSize,
 		len(payload),
-		&sendPacketMetadata{
-			layer:             layer,
-			packetTime:        extPkt.Arrival,
-			extSequenceNumber: tp.rtp.extSequenceNumber,
-			extTimestamp:      tp.rtp.extTimestamp,
-			isKeyFrame:        extPkt.KeyFrame,
-			isOutOfOrder:      extPkt.IsOutOfOrder,
-			tp:                &tp,
-		},
+		0,
+		extPkt.IsOutOfOrder,
 	)
-	d.pacer.Enqueue(pacer.Packet{
+	d.pacer.Enqueue(pacerPacket)
+
+	if extPkt.IsKeyFrame {
+		d.isNACKThrottled.Store(false)
+		d.rtpStats.UpdateKeyFrame(1)
+		prometheus.IncrementKeyFrames(prometheus.Outgoing)
+		d.params.Logger.Debugw(
+			"forwarded key frame",
+			"layer", layer,
+			"rtpsn", tp.rtp.extSequenceNumber,
+			"rtpts", tp.rtp.extTimestamp,
+		)
+	}
+
+	if tp.isSwitching || tp.isStarting || tp.isResuming {
+		d.setFECMeasurementLayer()
+	}
+
+	if tp.isSwitching {
+		d.postMaxLayerNotifierEvent("switching")
+		// the current layer moved on the packet path, so the layer lock may have changed
+		d.postKeyFrameRequestEvent()
+	}
+
+	if tp.isResuming {
+		if sal := d.getStreamAllocatorListener(); sal != nil {
+			sal.OnResume(d)
+		}
+	}
+
+	if tp.isStarting {
+		writableAt := d.writableAt.Load()
+		lastUnmutedAt := d.lastUnmutedAt.Load()
+		anchorTo := lastUnmutedAt
+		if !writableAt.IsZero() && !lastUnmutedAt.IsZero() {
+			if writableAt.After(lastUnmutedAt) {
+				anchorTo = writableAt
+			}
+			d.params.Listener.OnStreamStarted(time.Since(anchorTo))
+			if time.Since(anchorTo) > time.Second {
+				d.params.Logger.Debugw(
+					"stream start high latency",
+					"latency", time.Since(anchorTo),
+					"createdAt", time.Unix(0, d.createdAt),
+					"sinceCreate", time.Since(time.Unix(0, d.createdAt)),
+					"writableAt", writableAt,
+					"sinceWritable", time.Since(writableAt),
+					"lastUnmutedAt", lastUnmutedAt,
+					"sinceLastUnmute", time.Since(lastUnmutedAt),
+					"rtpStats", d.rtpStats,
+				)
+			}
+		}
+	}
+	return 1
+}
+
+// writeDroppedSlotPadding sends a padding only packet in the outgoing slot of a dropped
+// packet that is out of order or follows a gap. The receiver takes it as padding for that sequence number and
+// does not NACK it. The sequencer has no entry for the slot, so a NACK that still comes
+// finds nothing to retransmit.
+func (d *DownTrack) writeDroppedSlotPadding(extSequenceNumber uint64, extTimestamp uint64, isOutOfOrder bool) {
+	hdr := RTPHeaderFactory.Get().(*rtp.Header)
+	initPooledRTPHeader(hdr, rtp.Header{
+		Version:        2,
+		Padding:        true,
+		PaddingSize:    droppedSlotPaddingSize,
+		Marker:         false,
+		PayloadType:    uint8(d.payloadType.Load()),
+		SequenceNumber: uint16(extSequenceNumber),
+		Timestamp:      uint32(extTimestamp),
+		SSRC:           d.ssrc,
+	})
+	d.addDummyExtensions(hdr)
+
+	hdrSize := hdr.MarshalSize()
+	d.rtpStats.Update(
+		mono.UnixNano(),
+		extSequenceNumber,
+		extTimestamp,
+		hdr.Marker,
+		hdrSize,
+		0,
+		droppedSlotPaddingSize,
+		isOutOfOrder,
+	)
+
+	pacerPacket := pacer.PacketFactory.Get().(*pacer.Packet)
+	*pacerPacket = pacer.Packet{
 		Header:             hdr,
-		Extensions:         extensions,
-		Payload:            payload,
+		HeaderPool:         RTPHeaderFactory,
+		HeaderSize:         hdrSize,
+		ProbeClusterId:     ccutils.ProbeClusterIdInvalid, // not probe traffic
 		AbsSendTimeExtID:   uint8(d.absSendTimeExtID),
 		TransportWideExtID: uint8(d.transportWideExtID),
 		WriteStream:        d.writeStream,
-		Pool:               PacketFactory,
-		PoolEntity:         poolEntity,
-	})
-	return nil
+	}
+	d.pacer.Enqueue(pacerPacket)
 }
 
 // WritePaddingRTP tries to write as many padding only RTP packets as necessary
@@ -975,32 +1342,34 @@ func (d *DownTrack) WritePaddingRTP(bytesToSend int, paddingOnMute bool, forceMa
 		return 0
 	}
 
-	if !d.rtpStats.IsActive() && !paddingOnMute {
-		return 0
-	}
+	if !paddingOnMute {
+		if !d.rtpStats.IsActive() {
+			return 0
+		}
 
-	// Ideally should look at header extensions negotiated for
-	// track and decide if padding can be sent. But, browsers behave
-	// in unexpected ways when using audio for bandwidth estimation and
-	// padding is mainly used to probe for excess available bandwidth.
-	// So, to be safe, limit to video tracks
-	if d.kind == webrtc.RTPCodecTypeAudio {
-		return 0
-	}
+		// Ideally should look at header extensions negotiated for
+		// track and decide if padding can be sent. But, browsers behave
+		// in unexpected ways when using audio for bandwidth estimation and
+		// padding is mainly used to probe for excess available bandwidth.
+		// So, to be safe, limit to video tracks
+		if d.kind == webrtc.RTPCodecTypeAudio {
+			return 0
+		}
 
-	// LK-TODO-START
-	// Potentially write padding even if muted. Given that padding
-	// can be sent only on frame boundaries, writing on disabled tracks
-	// will give more options.
-	// LK-TODO-END
-	if d.forwarder.IsMuted() && !paddingOnMute {
-		return 0
-	}
+		// LK-TODO-START
+		// Potentially write padding even if muted. Given that padding
+		// can be sent only on frame boundaries, writing on disabled tracks
+		// will give more options.
+		// LK-TODO-END
+		if d.forwarder.IsMuted() {
+			return 0
+		}
 
-	// Hold sending padding packets till first RTCP-RR is received for this RTP stream.
-	// That is definitive proof that the remote side knows about this RTP stream.
-	if d.rtpStats.LastReceiverReportTime().IsZero() && !paddingOnMute {
-		return 0
+		// Hold sending padding packets till first RTCP-RR is received for this RTP stream.
+		// That is definitive proof that the remote side knows about this RTP stream.
+		if d.rtpStats.LastReceiverReportTime() == 0 {
+			return 0
+		}
 	}
 
 	// RTP padding maximum is 255 bytes. Break it up.
@@ -1010,7 +1379,14 @@ func (d *DownTrack) WritePaddingRTP(bytesToSend int, paddingOnMute bool, forceMa
 		return 0
 	}
 
-	snts, err := d.forwarder.GetSnTsForPadding(num, forceMarker)
+	frameRate := uint32(0)
+	if paddingOnMute {
+		// advance timestamps when sending dummy padding packets to start a stream
+		// to ensure receiver sees proper timestamp and starts the stream
+		frameRate = uint32(time.Second / paddingOnMuteInterval)
+	}
+
+	snts, err := d.forwarder.GetSnTsForPadding(num, frameRate, forceMarker)
 	if err != nil {
 		return 0
 	}
@@ -1025,45 +1401,48 @@ func (d *DownTrack) WritePaddingRTP(bytesToSend int, paddingOnMute bool, forceMa
 	}
 
 	bytesSent := 0
-	for i := 0; i < len(snts); i++ {
-		hdr := rtp.Header{
+	for i := range snts {
+		hdr := RTPHeaderFactory.Get().(*rtp.Header)
+		initPooledRTPHeader(hdr, rtp.Header{
 			Version:        2,
 			Padding:        true,
+			PaddingSize:    byte(RTPPaddingMaxPayloadSize),
 			Marker:         false,
-			PayloadType:    d.payloadType,
+			PayloadType:    uint8(d.payloadType.Load()),
 			SequenceNumber: uint16(snts[i].extSequenceNumber),
 			Timestamp:      uint32(snts[i].extTimestamp),
 			SSRC:           d.ssrc,
-			CSRC:           []uint32{},
-		}
+		})
+		d.addDummyExtensions(hdr)
 
-		payload := make([]byte, RTPPaddingMaxPayloadSize)
-		// last byte of padding has padding size including that byte
-		payload[RTPPaddingMaxPayloadSize-1] = byte(RTPPaddingMaxPayloadSize)
-
-		d.sendingPacket(
-			&hdr,
-			len(payload),
-			&sendPacketMetadata{
-				packetTime:           mono.UnixNano(),
-				extSequenceNumber:    snts[i].extSequenceNumber,
-				extTimestamp:         snts[i].extTimestamp,
-				isPadding:            true,
-				shouldDisableCounter: true,
-			},
+		hdrSize := hdr.MarshalSize()
+		d.rtpStats.Update(
+			mono.UnixNano(),
+			snts[i].extSequenceNumber,
+			snts[i].extTimestamp,
+			hdr.Marker,
+			hdrSize,
+			0,
+			RTPPaddingMaxPayloadSize,
+			false,
 		)
-		d.pacer.Enqueue(pacer.Packet{
-			Header:             &hdr,
-			Payload:            payload,
+
+		pacerPacket := pacer.PacketFactory.Get().(*pacer.Packet)
+		*pacerPacket = pacer.Packet{
+			Header:             hdr,
+			HeaderPool:         RTPHeaderFactory,
+			HeaderSize:         hdrSize,
+			ProbeClusterId:     ccutils.ProbeClusterId(d.probeClusterId.Load()),
+			IsProbe:            true,
 			AbsSendTimeExtID:   uint8(d.absSendTimeExtID),
 			TransportWideExtID: uint8(d.transportWideExtID),
 			WriteStream:        d.writeStream,
-		})
+		}
+		d.pacer.Enqueue(pacerPacket)
 
-		bytesSent += hdr.MarshalSize() + len(payload)
+		bytesSent += hdrSize + RTPPaddingMaxPayloadSize
 	}
 
-	// STREAM_ALLOCATOR-TODO: change this to pull this counter from stream allocator so that counter can be updated in pacer callback
 	return bytesSent
 }
 
@@ -1089,6 +1468,11 @@ func (d *DownTrack) handleMute(muted bool, changed bool) {
 	}
 
 	d.connectionStats.UpdateMute(d.forwarder.IsAnyMuted())
+	if muted {
+		d.lastUnmutedAt.Store(time.Time{})
+	} else {
+		d.lastUnmutedAt.Store(time.Now())
+	}
 
 	//
 	// Subscriber mute changes trigger a max layer notification.
@@ -1100,8 +1484,8 @@ func (d *DownTrack) handleMute(muted bool, changed bool) {
 	// no layers required due to publisher mute (bit of circular dependency),
 	// there will be a delay in layers turning back on when unmute happens.
 	// Unmute path will require
-	//   1. unmute signalling out-of-band from publisher received by down track(s)
-	//   2. down track(s) notifying max layer
+	//   1. unmute signalling out-of-band from publisher received by downtrack(s)
+	//   2. downtrack(s) notifying max layer
 	//   3. out-of-band notification about max layer sent back to the publisher
 	//   4. publisher starts layer(s)
 	// Ideally, on publisher mute, whatever layers were active remain active and
@@ -1111,6 +1495,8 @@ func (d *DownTrack) handleMute(muted bool, changed bool) {
 	// and that could turn on/off layers on publisher side.
 	//
 	d.postMaxLayerNotifierEvent("mute")
+	// mute resyncs the forwarder, so the layer lock has to be re-acquired on unmute
+	d.postKeyFrameRequestEvent()
 
 	if sal := d.getStreamAllocatorListener(); sal != nil {
 		sal.OnSubscriptionChanged(d)
@@ -1138,23 +1524,24 @@ func (d *DownTrack) IsClosed() bool {
 }
 
 func (d *DownTrack) Close() {
-	d.CloseWithFlush(true)
+	d.CloseWithFlush(true, true)
 }
 
-// CloseWithFlush - flush used to indicate whether send blank frame to flush
+// CloseWithFlush - `flush` used to indicate whether send blank frame to flush
 // decoder of client.
-//  1. When transceiver is reused by other participant's video track,
+//  1. When transceiver of this track is reused by some other participant's video track,
 //     set flush=true to avoid previous video shows before new stream is displayed.
 //  2. in case of session migration, participant migrate from other node, video track should
 //     be resumed with same participant, set flush=false since we don't need to flush decoder.
-func (d *DownTrack) CloseWithFlush(flush bool) {
+func (d *DownTrack) CloseWithFlush(flush bool, isEnding bool) {
+	d.bindLock.Lock()
 	if d.isClosed.Swap(true) {
 		// already closed
+		d.bindLock.Unlock()
 		return
 	}
 
-	d.bindLock.Lock()
-	d.params.Logger.Debugw("close down track", "flushBlankFrame", flush)
+	d.params.Logger.Debugw("close downtrack", "flushBlankFrame", flush, "isEnding", isEnding)
 	if d.bindState.Load() == bindStateBound {
 		d.forwarder.Mute(true, true)
 
@@ -1165,37 +1552,56 @@ func (d *DownTrack) CloseWithFlush(flush bool) {
 		if flush {
 			doneFlushing := d.writeBlankFrameRTP(RTPBlankFramesCloseSeconds, d.blankFramesGeneration.Inc())
 
+			// The flush runs in its own goroutine (writeBlankFrameRTP) and is
+			// cancelled via blankFramesGeneration, so bindLock guards nothing
+			// during the wait. Release it: bindLock is a control-plane lock
+			// (Bind/SetConnected/ReceiverRestart), and holding it across the
+			// up-to-flushTimeout wait serializes all of those behind every
+			// close. isClosed is already set, so no other close can enter.
+			d.bindLock.Unlock()
+
 			// wait a limited time to flush
 			timer := time.NewTimer(flushTimeout)
-			defer timer.Stop()
-
 			select {
 			case <-doneFlushing:
 			case <-timer.C:
 				d.blankFramesGeneration.Inc() // in case flush is still running
 			}
+			timer.Stop()
+
+			d.bindLock.Lock()
 		}
 
 		d.params.Logger.Debugw("closing sender", "kind", d.kind)
 	}
-	d.setBindStateLocked(bindStateUnbound)
-	d.params.Receiver.DeleteDownTrack(d.SubscriberID())
 
-	if d.rtcpReader != nil && flush {
+	d.setBindStateLocked(bindStateUnbound)
+	d.Receiver().DeleteDownTrack(d.SubscriberID())
+	d.closeFEC()
+
+	if d.rtcpReader != nil && isEnding {
 		d.params.Logger.Debugw("downtrack close rtcp reader")
 		d.rtcpReader.Close()
 		d.rtcpReader.OnPacket(nil)
+	}
+	if d.rtcpReaderRTX != nil && isEnding {
+		d.params.Logger.Debugw("downtrack close rtcp rtx reader")
+		d.rtcpReaderRTX.Close()
+		d.rtcpReaderRTX.OnPacket(nil)
 	}
 	d.bindLock.Unlock()
 
 	d.connectionStats.Close()
 
 	d.rtpStats.Stop()
-	d.params.Logger.Debugw("rtp stats",
+	d.rtpStatsRTX.Stop()
+	d.params.Logger.Debugw(
+		"rtp stats",
 		"direction", "downstream",
-		"mime", d.mime,
+		"mime", d.Mime().String(),
 		"ssrc", d.ssrc,
 		"stats", d.rtpStats,
+		"statsRTX", d.rtpStatsRTX,
 	)
 
 	d.maxLayerNotifierChMu.Lock()
@@ -1208,11 +1614,12 @@ func (d *DownTrack) CloseWithFlush(flush bool) {
 	close(d.keyFrameRequesterCh)
 	d.keyFrameRequesterChMu.Unlock()
 
-	if onCloseHandler := d.getOnCloseHandler(); onCloseHandler != nil {
-		onCloseHandler(!flush)
-	}
+	d.retransmitChMu.Lock()
+	d.retransmitChClosed = true
+	close(d.retransmitCh)
+	d.retransmitChMu.Unlock()
 
-	d.ClearStreamAllocatorReportInterval()
+	d.params.Listener.OnDownTrackClose(!flush)
 }
 
 func (d *DownTrack) SetMaxSpatialLayer(spatialLayer int32) {
@@ -1222,6 +1629,7 @@ func (d *DownTrack) SetMaxSpatialLayer(spatialLayer int32) {
 	}
 
 	d.postMaxLayerNotifierEvent("max-subscribed")
+	d.postKeyFrameRequestEvent()
 
 	if sal := d.getStreamAllocatorListener(); sal != nil {
 		sal.OnSubscribedLayerChanged(d, maxLayer)
@@ -1244,22 +1652,63 @@ func (d *DownTrack) MaxLayer() buffer.VideoLayer {
 }
 
 func (d *DownTrack) GetState() DownTrackState {
-	return DownTrackState{
-		RTPStats:                   d.rtpStats,
-		DeltaStatsSenderSnapshotId: d.deltaStatsSenderSnapshotId,
-		ForwarderState:             d.forwarder.GetState(),
+	dts := DownTrackState{
+		SubscriberID:                  d.SubscriberID(),
+		RTPStats:                      d.rtpStats,
+		DeltaStatsSenderSnapshotId:    d.deltaStatsSenderSnapshotId,
+		RTPStatsRTX:                   d.rtpStatsRTX,
+		DeltaStatsRTXSenderSnapshotId: d.deltaStatsRTXSenderSnapshotId,
+		ForwarderState:                d.forwarder.GetState(),
+		FECState:                      d.getFECState(),
 	}
+
+	if d.playoutDelay != nil {
+		dts.PlayoutDelayControllerState = d.playoutDelay.GetState()
+	}
+	if dts.statsAheadOfForwarder() {
+		d.params.Logger.Warnw("sender stats ahead of forwarder state", nil, "state", dts)
+	}
+	return dts
 }
 
 func (d *DownTrack) SeedState(state DownTrackState) {
-	if state.RTPStats != nil || state.ForwarderState != nil {
-		d.params.Logger.Debugw("seeding down track state", "state", state)
+	if d.writable.Load() {
+		if state.RTPStats != nil || state.ForwarderState != nil {
+			d.params.Logger.Warnw("not seeding writable downtrack", nil, "from", state.SubscriberID)
+		}
+		return
+	}
+
+	if state.statsAheadOfForwarder() {
+		d.params.Logger.Warnw("seeding sender stats ahead of forwarder state", nil, "state", state)
+	} else if state.RTPStats != nil || state.ForwarderState != nil {
+		var extHighestSN uint64
+		if state.RTPStats != nil {
+			extHighestSN = state.RTPStats.ExtHighestSequenceNumber()
+		}
+		d.params.Logger.Infow(
+			"seeding downtrack state",
+			"from", state.SubscriberID,
+			"extHighestSN", extHighestSN,
+			"forwarderStarted", state.ForwarderState.GetStarted(),
+			"forwarderExtLastSN", state.ForwarderState.GetRtpMunger().GetExtLastSequenceNumber(),
+		)
 	}
 	if state.RTPStats != nil {
 		d.rtpStats.Seed(state.RTPStats)
 		d.deltaStatsSenderSnapshotId = state.DeltaStatsSenderSnapshotId
+		if d.playoutDelay != nil {
+			d.playoutDelay.SeedState(state.PlayoutDelayControllerState)
+		}
+	}
+	if state.RTPStatsRTX != nil {
+		d.rtpStatsRTX.Seed(state.RTPStatsRTX)
+		d.deltaStatsRTXSenderSnapshotId = state.DeltaStatsRTXSenderSnapshotId
+
+		d.rtxSequenceNumber.Store(d.rtpStatsRTX.ExtHighestSequenceNumber())
 	}
 	d.forwarder.SeedState(state.ForwarderState)
+	d.seedFECState(state.FECState)
 }
 
 func (d *DownTrack) StopWriteAndGetState() DownTrackState {
@@ -1267,6 +1716,7 @@ func (d *DownTrack) StopWriteAndGetState() DownTrackState {
 	d.bindLock.Lock()
 	d.writable.Store(false)
 	d.writeStopped.Store(true)
+	d.closeFEC()
 	d.bindLock.Unlock()
 
 	return d.GetState()
@@ -1286,6 +1736,8 @@ func (d *DownTrack) UpTrackBitrateAvailabilityChange() {
 
 func (d *DownTrack) UpTrackMaxPublishedLayerChange(maxPublishedLayer int32) {
 	if d.forwarder.SetMaxPublishedLayer(maxPublishedLayer) {
+		// may arm the acquisition grace, which the key frame requester has to expire
+		d.postKeyFrameRequestEvent()
 		if sal := d.getStreamAllocatorListener(); sal != nil {
 			sal.OnMaxPublishedSpatialChanged(d)
 		}
@@ -1322,21 +1774,6 @@ func (d *DownTrack) UpTrackBitrateReport(availableLayers []int32, bitrates Bitra
 	)
 }
 
-// OnCloseHandler method to be called on remote tracked removed
-func (d *DownTrack) OnCloseHandler(fn func(isExpectedToResume bool)) {
-	d.cbMu.Lock()
-	defer d.cbMu.Unlock()
-
-	d.onCloseHandler = fn
-}
-
-func (d *DownTrack) getOnCloseHandler() func(isExpectedToResume bool) {
-	d.cbMu.RLock()
-	defer d.cbMu.RUnlock()
-
-	return d.onCloseHandler
-}
-
 func (d *DownTrack) OnBinding(fn func(error)) {
 	d.bindLock.Lock()
 	defer d.bindLock.Unlock()
@@ -1351,72 +1788,30 @@ func (d *DownTrack) AddReceiverReportListener(listener ReceiverReportListener) {
 	d.receiverReportListeners = append(d.receiverReportListeners, listener)
 }
 
-func (d *DownTrack) OnStatsUpdate(fn func(dt *DownTrack, stat *livekit.AnalyticsStat)) {
-	d.cbMu.Lock()
-	defer d.cbMu.Unlock()
-
-	d.onStatsUpdate = fn
-}
-
-func (d *DownTrack) getOnStatsUpdate() func(dt *DownTrack, stat *livekit.AnalyticsStat) {
-	d.cbMu.RLock()
-	defer d.cbMu.RUnlock()
-
-	return d.onStatsUpdate
-}
-
-func (d *DownTrack) OnRttUpdate(fn func(dt *DownTrack, rtt uint32)) {
-	d.cbMu.Lock()
-	defer d.cbMu.Unlock()
-
-	d.onRttUpdate = fn
-}
-
-func (d *DownTrack) getOnRttUpdate() func(dt *DownTrack, rtt uint32) {
-	d.cbMu.RLock()
-	defer d.cbMu.RUnlock()
-
-	return d.onRttUpdate
-}
-
-func (d *DownTrack) OnMaxLayerChanged(fn func(dt *DownTrack, layer int32)) {
-	d.cbMu.Lock()
-	defer d.cbMu.Unlock()
-
-	d.onMaxSubscribedLayerChanged = fn
-}
-
-func (d *DownTrack) getOnMaxLayerChanged() func(dt *DownTrack, layer int32) {
-	d.cbMu.RLock()
-	defer d.cbMu.RUnlock()
-
-	return d.onMaxSubscribedLayerChanged
-}
-
 func (d *DownTrack) IsDeficient() bool {
 	return d.forwarder.IsDeficient()
 }
 
 func (d *DownTrack) BandwidthRequested() int64 {
-	_, brs := d.params.Receiver.GetLayeredBitrate()
+	_, brs := d.getLayeredBitrateWithFEC()
 	return d.forwarder.BandwidthRequested(brs)
 }
 
 func (d *DownTrack) DistanceToDesired() float64 {
-	al, brs := d.params.Receiver.GetLayeredBitrate()
+	al, brs := d.getLayeredBitrateWithFEC()
 	return d.forwarder.DistanceToDesired(al, brs)
 }
 
-func (d *DownTrack) AllocateOptimal(allowOvershoot bool) VideoAllocation {
-	al, brs := d.params.Receiver.GetLayeredBitrate()
-	allocation := d.forwarder.AllocateOptimal(al, brs, allowOvershoot)
+func (d *DownTrack) AllocateOptimal(allowOvershoot bool, hold bool) VideoAllocation {
+	al, brs := d.getLayeredBitrateWithFEC()
+	allocation := d.forwarder.AllocateOptimal(al, brs, allowOvershoot, hold)
 	d.postKeyFrameRequestEvent()
 	d.maybeAddTransition(allocation.BandwidthNeeded, allocation.DistanceToDesired, allocation.PauseReason)
 	return allocation
 }
 
 func (d *DownTrack) ProvisionalAllocatePrepare() {
-	al, brs := d.params.Receiver.GetLayeredBitrate()
+	al, brs := d.getLayeredBitrateWithFEC()
 	d.forwarder.ProvisionalAllocatePrepare(al, brs)
 }
 
@@ -1458,7 +1853,7 @@ func (d *DownTrack) ProvisionalAllocateCommit() VideoAllocation {
 }
 
 func (d *DownTrack) AllocateNextHigher(availableChannelCapacity int64, allowOvershoot bool) (VideoAllocation, bool) {
-	al, brs := d.params.Receiver.GetLayeredBitrate()
+	al, brs := d.getLayeredBitrateWithFEC()
 	allocation, available := d.forwarder.AllocateNextHigher(availableChannelCapacity, al, brs, allowOvershoot)
 	d.postKeyFrameRequestEvent()
 	d.maybeAddTransition(allocation.BandwidthNeeded, allocation.DistanceToDesired, allocation.PauseReason)
@@ -1466,7 +1861,7 @@ func (d *DownTrack) AllocateNextHigher(availableChannelCapacity int64, allowOver
 }
 
 func (d *DownTrack) GetNextHigherTransition(allowOvershoot bool) (VideoTransition, bool) {
-	availableLayers, brs := d.params.Receiver.GetLayeredBitrate()
+	availableLayers, brs := d.getLayeredBitrateWithFEC()
 	transition, available := d.forwarder.GetNextHigherTransition(brs, allowOvershoot)
 	d.params.Logger.Debugw(
 		"stream: get next higher layer",
@@ -1479,7 +1874,7 @@ func (d *DownTrack) GetNextHigherTransition(allowOvershoot bool) (VideoTransitio
 }
 
 func (d *DownTrack) Pause() VideoAllocation {
-	al, brs := d.params.Receiver.GetLayeredBitrate()
+	al, brs := d.getLayeredBitrateWithFEC()
 	allocation := d.forwarder.Pause(al, brs)
 	d.maybeAddTransition(allocation.BandwidthNeeded, allocation.DistanceToDesired, allocation.PauseReason)
 	return allocation
@@ -1487,6 +1882,38 @@ func (d *DownTrack) Pause() VideoAllocation {
 
 func (d *DownTrack) Resync() {
 	d.forwarder.Resync()
+	d.flushSequencer()
+	d.postKeyFrameRequestEvent()
+}
+
+// flushSequencer discards recorded packet metadata on a stream restart so that NACK
+// retransmissions cannot use metadata that describes packets no longer in the receiver's
+// (resynced) bucket.
+func (d *DownTrack) flushSequencer() {
+	if d.sequencer != nil {
+		d.sequencer.flush()
+	}
+}
+
+func (d *DownTrack) ReceiverRestart(rcvr TrackReceiver) {
+	if rcvr.Mime() != d.Receiver().Mime() {
+		d.params.Logger.Infow("upstream receiver restart - skipped", "mime", d.Receiver().Mime().String(), "newMime", rcvr.Mime().String())
+		return
+	}
+
+	d.bindLock.Lock()
+	if d.isClosed.Load() {
+		d.bindLock.Unlock()
+		return
+	}
+	codec := d.codec.Load().(webrtc.RTPCodecCapability)
+	d.bindLock.Unlock()
+
+	receiver := d.Receiver()
+	d.params.Logger.Infow("upstream receiver restart", "mime", receiver.Mime().String())
+	d.forwarder.Restart()
+	d.flushSequencer()
+	d.forwarder.DetermineCodec(codec, receiver.HeaderExtensions(), receiver.VideoLayerMode())
 }
 
 func (d *DownTrack) CreateSourceDescriptionChunks() []rtcp.SourceDescriptionChunk {
@@ -1516,8 +1943,10 @@ func (d *DownTrack) CreateSenderReport() *rtcp.SenderReport {
 		return nil
 	}
 
-	_, tsOffset, refSenderReport := d.forwarder.GetSenderReportParams()
+	_, _, tsOffset, refSenderReport := d.forwarder.GetSenderReportParams()
 	return d.rtpStats.GetRtcpSenderReport(d.ssrc, refSenderReport, tsOffset, !d.params.DisableSenderReportPassThrough)
+
+	// not sending RTCP Sender Report for RTX
 }
 
 func (d *DownTrack) writeBlankFrameRTP(duration float32, generation uint32) chan struct{} {
@@ -1529,15 +1958,25 @@ func (d *DownTrack) writeBlankFrameRTP(duration float32, generation uint32) chan
 			return
 		}
 
+		if d.kind == webrtc.RTPCodecTypeVideo && d.params.DisableBlankVideoFrames {
+			close(done)
+			return
+		}
+
+		mimeType := d.Mime()
 		var getBlankFrame func(bool) ([]byte, error)
-		switch d.mime {
-		case strings.ToLower(webrtc.MimeTypeOpus):
-			getBlankFrame = d.getOpusBlankFrame
-		case strings.ToLower(MimeTypeAudioRed):
+		switch mimeType {
+		case mime.MimeTypeOpus:
+			getBlankFrame = d.getAudioBlankFrameFunc(OpusSilenceFrame)
+		case mime.MimeTypeRED:
 			getBlankFrame = d.getOpusRedBlankFrame
-		case strings.ToLower(webrtc.MimeTypeVP8):
+		case mime.MimeTypePCMU:
+			getBlankFrame = d.getAudioBlankFrameFunc(PCMUSilenceFrame)
+		case mime.MimeTypePCMA:
+			getBlankFrame = d.getAudioBlankFrameFunc(PCMASilenceFrame)
+		case mime.MimeTypeVP8:
 			getBlankFrame = d.getVP8BlankFrame
-		case strings.ToLower(webrtc.MimeTypeH264):
+		case mime.MimeTypeH264:
 			getBlankFrame = d.getH264BlankFrame
 		default:
 			close(done)
@@ -1545,7 +1984,8 @@ func (d *DownTrack) writeBlankFrameRTP(duration float32, generation uint32) chan
 		}
 
 		frameRate := uint32(30)
-		if d.mime == strings.ToLower(webrtc.MimeTypeOpus) || d.mime == strings.ToLower(MimeTypeAudioRed) {
+		if mimeType == mime.MimeTypeOpus || mimeType == mime.MimeTypeRED ||
+			mimeType == mime.MimeTypePCMU || mimeType == mime.MimeTypePCMA {
 			frameRate = 50
 		}
 
@@ -1571,17 +2011,17 @@ func (d *DownTrack) writeBlankFrameRTP(duration float32, generation uint32) chan
 				return
 			}
 
-			for i := 0; i < len(snts); i++ {
-				hdr := rtp.Header{
+			for i := range snts {
+				hdr := &rtp.Header{
 					Version:        2,
 					Padding:        false,
 					Marker:         true,
-					PayloadType:    d.payloadType,
+					PayloadType:    uint8(d.payloadType.Load()),
 					SequenceNumber: uint16(snts[i].extSequenceNumber),
 					Timestamp:      uint32(snts[i].extTimestamp),
 					SSRC:           d.ssrc,
-					CSRC:           []uint32{},
 				}
+				d.addDummyExtensions(hdr)
 
 				payload, err := getBlankFrame(frameEndNeeded)
 				if err != nil {
@@ -1590,18 +2030,28 @@ func (d *DownTrack) writeBlankFrameRTP(duration float32, generation uint32) chan
 					return
 				}
 
-				d.sendingPacket(&hdr, len(payload), &sendPacketMetadata{
-					packetTime:        mono.UnixNano(),
-					extSequenceNumber: snts[i].extSequenceNumber,
-					extTimestamp:      snts[i].extTimestamp,
-				})
-				d.pacer.Enqueue(pacer.Packet{
-					Header:             &hdr,
+				headerSize := hdr.MarshalSize()
+				d.rtpStats.Update(
+					mono.UnixNano(),
+					snts[i].extSequenceNumber,
+					snts[i].extTimestamp,
+					hdr.Marker,
+					headerSize,
+					len(payload),
+					0,
+					false,
+				)
+				pacerPacket := pacer.PacketFactory.Get().(*pacer.Packet)
+				*pacerPacket = pacer.Packet{
+					Header:             hdr,
+					HeaderSize:         headerSize,
 					Payload:            payload,
+					ProbeClusterId:     ccutils.ProbeClusterId(d.probeClusterId.Load()),
 					AbsSendTimeExtID:   uint8(d.absSendTimeExtID),
 					TransportWideExtID: uint8(d.transportWideExtID),
 					WriteStream:        d.writeStream,
-				})
+				}
+				d.pacer.Enqueue(pacerPacket)
 
 				// only the first frame will need frameEndNeeded to close out the
 				// previous picture, rest are small key frames (for the video case)
@@ -1626,15 +2076,17 @@ func (d *DownTrack) maybeAddTrailer(buf []byte) int {
 	return len(d.params.Trailer)
 }
 
-func (d *DownTrack) getOpusBlankFrame(_frameEndNeeded bool) ([]byte, error) {
+func (d *DownTrack) getAudioBlankFrameFunc(silentPayload []byte) func(_frameEndNeeded bool) ([]byte, error) {
 	// silence frame
 	// Used shortly after muting to ensure residual noise does not keep
 	// generating noise at the decoder after the stream is stopped
 	// i. e. comfort noise generation actually not producing something comfortable.
-	payload := make([]byte, 1000)
-	copy(payload[0:], OpusSilenceFrame)
-	trailerLen := d.maybeAddTrailer(payload[len(OpusSilenceFrame):])
-	return payload[:len(OpusSilenceFrame)+trailerLen], nil
+	return func(_frameEndNeeded bool) ([]byte, error) {
+		payload := make([]byte, 1000)
+		copy(payload[0:], silentPayload)
+		trailerLen := d.maybeAddTrailer(payload[len(silentPayload):])
+		return payload[:len(silentPayload)+trailerLen], nil
+	}
 }
 
 func (d *DownTrack) getOpusRedBlankFrame(_frameEndNeeded bool) ([]byte, error) {
@@ -1690,7 +2142,7 @@ func (d *DownTrack) getH264BlankFrame(_frameEndNeeded bool) ([]byte, error) {
 func (d *DownTrack) handleRTCP(bytes []byte) {
 	pkts, err := rtcp.Unmarshal(bytes)
 	if err != nil {
-		d.params.Logger.Errorw("could not unmarshal rtcp receiver packets", err)
+		d.params.Logger.Errorw("could not unmarshal rtcp receiver packet", err)
 		return
 	}
 
@@ -1700,7 +2152,7 @@ func (d *DownTrack) handleRTCP(bytes []byte) {
 		if pliOnce {
 			if layer != buffer.InvalidLayerSpatial {
 				d.params.Logger.Debugw("sending PLI RTCP", "layer", layer)
-				d.params.Receiver.SendPLI(layer, false)
+				d.Receiver().SendPLI(layer, false)
 				d.isNACKThrottled.Store(true)
 				d.rtpStats.UpdatePliTime()
 				pliOnce = false
@@ -1748,12 +2200,9 @@ func (d *DownTrack) handleRTCP(bytes []byte) {
 				if isRttChanged {
 					rttToReport = rtt
 				}
-
-				/* STREAM-ALLOCATOR-DATA
-				if sal := d.getStreamAllocatorListener(); sal != nil {
-					sal.OnRTCPReceiverReport(d, r)
+				if fractionLost, ok := d.fecLoss.Update(r.LastSequenceNumber, r.TotalLost); ok {
+					d.onFECReceiverReport(fractionLost, d.rtpStats.GetRtt())
 				}
-				*/
 
 				if d.playoutDelay != nil {
 					d.playoutDelay.OnSeqAcked(uint16(r.LastSequenceNumber))
@@ -1764,6 +2213,14 @@ func (d *DownTrack) handleRTCP(bytes []byte) {
 					}
 				}
 			}
+			// RTX-TODO: This is used for media loss proxying only as of 2024-12-15.
+			// Ideally, this should keep deltas between previous RTCP Receiver Report
+			// and current report, calculate the loss in the window and reconcile it with
+			// data in a similar window from RTX stream (to ensure losses are discounted
+			// for NACKs), but keeping this simple for several reasons
+			//   - media loss proxying is a configurable setting and could be disabled
+			//   - media loss proxying is used for audio only and audio may not have NACKing
+			//   - to keep it simple
 			if len(rr.Reports) > 0 {
 				d.listenerLock.RLock()
 				rrListeners := d.receiverReportListeners
@@ -1781,7 +2238,7 @@ func (d *DownTrack) handleRTCP(bytes []byte) {
 					numNACKs += uint32(len(packetList))
 					nacks = append(nacks, packetList...)
 				}
-				go d.retransmitPackets(nacks)
+				d.postRetransmitPackets(nacks)
 			}
 
 		case *rtcp.TransportLayerCC:
@@ -1830,14 +2287,49 @@ func (d *DownTrack) handleRTCP(bytes []byte) {
 			d.sequencer.setRTT(rttToReport)
 		}
 
-		if onRttUpdate := d.getOnRttUpdate(); onRttUpdate != nil {
-			onRttUpdate(d, rttToReport)
+		d.params.Listener.OnRttUpdate(rttToReport)
+	}
+}
+
+func (d *DownTrack) handleRTCPRTX(bytes []byte) {
+	pkts, err := rtcp.Unmarshal(bytes)
+	if err != nil {
+		d.params.Logger.Errorw("could not unmarshal rtcp rtx receiver packet", err)
+		return
+	}
+
+	for _, pkt := range pkts {
+		switch p := pkt.(type) {
+		case *rtcp.ReceiverReport:
+			for _, r := range p.Reports {
+				if r.SSRC != d.ssrcRTX {
+					continue
+				}
+
+				d.rtpStatsRTX.UpdateFromReceiverReport(r)
+			}
+
+		case *rtcp.ReceiverEstimatedMaximumBitrate:
+			if sal := d.getStreamAllocatorListener(); sal != nil {
+				sal.OnREMB(d, p)
+			}
+
+		case *rtcp.TransportLayerCC:
+			if p.MediaSSRC == d.ssrcRTX {
+				if sal := d.getStreamAllocatorListener(); sal != nil {
+					sal.OnTransportCCFeedback(d, p)
+				}
+			}
 		}
 	}
 }
 
 func (d *DownTrack) SetConnected() {
 	d.bindLock.Lock()
+	if d.isClosed.Load() {
+		d.bindLock.Unlock()
+		return
+	}
 	if !d.connected.Swap(true) {
 		d.onBindAndConnectedChange()
 	}
@@ -1850,6 +2342,194 @@ func (d *DownTrack) SetConnected() {
 // so we send padding packets to help pion client (go-sdk) to fire the event.
 func (d *DownTrack) SetActivePaddingOnMuteUpTrack() {
 	d.activePaddingOnMuteUpTrack.Store(true)
+}
+
+func (d *DownTrack) retransmitPacket(epm *extPacketMeta, sourcePkt []byte, isProbe bool) (int, error) {
+	var pkt rtp.Packet
+	if err := pkt.Unmarshal(sourcePkt); err != nil {
+		d.params.Logger.Errorw("could not unmarshal rtp packet to send via RTX", err)
+		return 0, err
+	}
+	// Defensive panic-safety net: the codec header size was recorded when the packet was first
+	// forwarded and is re-read here against a bucket packet. A stream restart flushes the
+	// sequencer (see flushSequencer), so metadata and payload should always agree; guard
+	// against a slice overflow regardless.
+	if int(epm.numCodecBytesIn) > len(pkt.Payload) {
+		d.params.Logger.Warnw(
+			"recorded codec header size overflows payload", errPayloadOverflow,
+			"numCodecBytesIn", epm.numCodecBytesIn,
+			"payloadSize", len(pkt.Payload),
+		)
+		return 0, errPayloadOverflow
+	}
+	hdr := RTPHeaderFactory.Get().(*rtp.Header)
+	initPooledRTPHeader(hdr, rtp.Header{
+		Version:        pkt.Header.Version,
+		Padding:        false,
+		Marker:         epm.marker,
+		PayloadType:    d.getTranslatedPayloadType(pkt.Header.PayloadType),
+		SequenceNumber: epm.targetSeqNo,
+		Timestamp:      epm.timestamp,
+		SSRC:           d.ssrc,
+	})
+	rtxOffset := 0
+	var rtxExtSequenceNumber uint64
+	if rtxPT := d.payloadTypeRTX.Load(); rtxPT != 0 && d.ssrcRTX != 0 {
+		rtxExtSequenceNumber = d.rtxSequenceNumber.Inc()
+		rtxOffset = 2
+
+		hdr.PayloadType = uint8(rtxPT)
+		hdr.SequenceNumber = uint16(rtxExtSequenceNumber)
+		hdr.SSRC = d.ssrcRTX
+	}
+
+	if d.dependencyDescriptorExtID != 0 {
+		var ddBytes []byte
+		if len(epm.ddBytesSlice) != 0 {
+			ddBytes = epm.ddBytesSlice
+		} else {
+			ddBytes = epm.ddBytes[:epm.ddBytesSize]
+		}
+		if len(ddBytes) != 0 {
+			hdr.SetExtension(uint8(d.dependencyDescriptorExtID), ddBytes)
+		}
+	}
+	if d.absCaptureTimeExtID != 0 && epm.actBytesSize != 0 {
+		hdr.SetExtension(uint8(d.absCaptureTimeExtID), epm.actBytes[:epm.actBytesSize])
+	}
+	d.addDummyExtensions(hdr)
+
+	poolEntity := PacketFactory.Get().(*[]byte)
+	payload := *poolEntity
+	if rtxOffset != 0 {
+		// write OSN (Original Sequence Number)
+		binary.BigEndian.PutUint16(payload[0:2], epm.targetSeqNo)
+	}
+	if len(epm.codecBytesSlice) != 0 {
+		n := copy(payload[rtxOffset:], epm.codecBytesSlice)
+		m := copy(payload[rtxOffset+n:], pkt.Payload[epm.numCodecBytesIn:])
+		payload = payload[:rtxOffset+n+m]
+	} else {
+		copy(payload[rtxOffset:], epm.codecBytes[:epm.numCodecBytesOut])
+		copy(payload[rtxOffset+int(epm.numCodecBytesOut):], pkt.Payload[epm.numCodecBytesIn:])
+		payload = payload[:rtxOffset+int(epm.numCodecBytesOut)+len(pkt.Payload)-int(epm.numCodecBytesIn)]
+	}
+
+	// replay the strip done on the original transmission to keep the retransmitted
+	// payload byte identical to it
+	if epm.trailerStripped != 0 {
+		if int(epm.trailerStripped) > len(payload)-rtxOffset {
+			d.params.Logger.Warnw(
+				"recorded packet trailer size overflows payload", errPayloadOverflow,
+				"trailerStripped", epm.trailerStripped,
+				"payloadSize", len(payload)-rtxOffset,
+			)
+		} else if !packettrailer.ShrinkLastAggregatedNALU(payload[rtxOffset:], d.Mime(), int(epm.trailerStripped)) {
+			d.params.Logger.Warnw(
+				"could not shrink aggregated NAL unit for packet trailer", nil,
+				"trailerStripped", epm.trailerStripped,
+				"payloadSize", len(payload)-rtxOffset,
+			)
+		} else {
+			payload = payload[:len(payload)-int(epm.trailerStripped)]
+		}
+	}
+
+	headerSize := hdr.MarshalSize()
+	var (
+		payloadSize, paddingSize int
+		isOutOfOrder             bool
+	)
+	if isProbe {
+		// although not padding only packets, marking it as padding for accounting as padding is used to signify probing,
+		// also not marking them as out-of-order although sequence numbers in packets are out-of-order because of re-sending packets
+		payloadSize, paddingSize, isOutOfOrder = 0, len(payload), false
+	} else {
+		payloadSize, paddingSize, isOutOfOrder = len(payload), 0, true
+	}
+	if hdr.SSRC == d.ssrcRTX {
+		d.rtpStatsRTX.Update(
+			mono.UnixNano(),
+			rtxExtSequenceNumber,
+			0,
+			hdr.Marker,
+			headerSize,
+			payloadSize,
+			paddingSize,
+			isOutOfOrder,
+		)
+	} else {
+		d.rtpStats.Update(
+			mono.UnixNano(),
+			epm.extSequenceNumber,
+			epm.extTimestamp,
+			hdr.Marker,
+			headerSize,
+			payloadSize,
+			paddingSize,
+			isOutOfOrder,
+		)
+	}
+	pacerPacket := pacer.PacketFactory.Get().(*pacer.Packet)
+	*pacerPacket = pacer.Packet{
+		Header:             hdr,
+		HeaderPool:         RTPHeaderFactory,
+		HeaderSize:         headerSize,
+		Payload:            payload,
+		ProbeClusterId:     ccutils.ProbeClusterId(d.probeClusterId.Load()),
+		IsProbe:            isProbe,
+		IsRTX:              !isProbe,
+		AbsSendTimeExtID:   uint8(d.absSendTimeExtID),
+		TransportWideExtID: uint8(d.transportWideExtID),
+		WriteStream:        d.writeStream,
+		Pool:               PacketFactory,
+		PoolEntity:         poolEntity,
+	}
+	d.pacer.Enqueue(pacerPacket)
+	return headerSize + len(payload), nil
+}
+
+// postRetransmitPackets buffers the NACKed sequence numbers, capped at
+// maxPendingNACKs, and signals the retransmit worker without blocking.
+func (d *DownTrack) postRetransmitPackets(nacks []uint16) {
+	if d.sequencer == nil || len(nacks) == 0 {
+		return
+	}
+
+	d.pendingNACKsMu.Lock()
+	d.pendingNACKs = append(d.pendingNACKs, nacks...)
+	if len(d.pendingNACKs) > maxPendingNACKs {
+		// drop the oldest NACKs under a NACK flood
+		d.pendingNACKs = d.pendingNACKs[len(d.pendingNACKs)-maxPendingNACKs:]
+	}
+	d.pendingNACKsMu.Unlock()
+
+	d.retransmitChMu.RLock()
+	if !d.retransmitChClosed {
+		select {
+		case d.retransmitCh <- struct{}{}:
+		default:
+		}
+	}
+	d.retransmitChMu.RUnlock()
+}
+
+func (d *DownTrack) retransmitWorker() {
+	for {
+		_, more := <-d.retransmitCh
+		if !more {
+			return
+		}
+
+		d.pendingNACKsMu.Lock()
+		nacks := d.pendingNACKs
+		d.pendingNACKs = nil
+		d.pendingNACKsMu.Unlock()
+
+		if len(nacks) > 0 {
+			d.retransmitPackets(nacks)
+		}
+	}
 }
 
 func (d *DownTrack) retransmitPackets(nacks []uint16) {
@@ -1869,26 +2549,37 @@ func (d *DownTrack) retransmitPackets(nacks []uint16) {
 	src := PacketFactory.Get().(*[]byte)
 	defer PacketFactory.Put(src)
 
+	receiver := d.Receiver()
+
 	nackAcks := uint32(0)
 	nackMisses := uint32(0)
 	numRepeatedNACKs := uint32(0)
-	// STREAM-ALLOCATOR-DATA nackInfos := make([]NackInfo, 0, len(filtered))
-	for _, epm := range d.sequencer.getExtPacketMetas(filtered) {
+	var capped []extPacketMeta
+	epms := d.sequencer.getExtPacketMetas(filtered)
+	if d.rtxBudget != nil {
+		// newest first: when the budget runs short, the oldest packets are the least likely
+		// to still arrive in time for the receiver's jitter buffer. A batch can hold several
+		// NACK messages, so sort instead of relying on their order.
+		slices.SortFunc(epms, func(a, b extPacketMeta) int {
+			return cmp.Compare(b.extSequenceNumber, a.extSequenceNumber)
+		})
+	}
+	for i := range epms {
+		epm := &epms[i]
 		if disallowedLayers[epm.layer] {
 			continue
 		}
 
+		// over budget: skip without reading the publisher's buffer
+		if len(capped) != 0 || !d.rtxBudget.allow() {
+			capped = append(capped, *epm)
+			continue
+		}
+
 		nackAcks++
-		/* STREAM-ALLOCATOR-DATA
-		nackInfos = append(nackInfos, NackInfo{
-			SequenceNumber: epm.targetSeqNo,
-			Timestamp:      epm.timestamp,
-			Attempts:       epm.nacked,
-		})
-		*/
 
 		pktBuff := *src
-		n, err := d.params.Receiver.ReadRTP(pktBuff, uint8(epm.layer), epm.sourceSeqNo)
+		n, err := receiver.ReadRTP(pktBuff, uint8(epm.layer), epm.sourceSeqNo, epm.sourceStreamGeneration)
 		if err != nil {
 			if err == io.EOF {
 				break
@@ -1901,125 +2592,146 @@ func (d *DownTrack) retransmitPackets(nacks []uint16) {
 			numRepeatedNACKs++
 		}
 
-		var pkt rtp.Packet
-		if err = pkt.Unmarshal(pktBuff[:n]); err != nil {
-			d.params.Logger.Errorw("could not unmarshal rtp packet in retransmit", err)
-			continue
+		if sent, err := d.retransmitPacket(epm, pktBuff[:n], false); err == nil {
+			d.rtxBudget.spend(sent)
 		}
-		pkt.Header.Marker = epm.marker
-		pkt.Header.SequenceNumber = epm.targetSeqNo
-		pkt.Header.Timestamp = epm.timestamp
-		pkt.Header.SSRC = d.ssrc
-		pkt.Header.PayloadType = d.getTranslatedPayloadType(pkt.Header.PayloadType)
-
-		poolEntity := PacketFactory.Get().(*[]byte)
-		payload := *poolEntity
-		if len(epm.codecBytesSlice) != 0 {
-			n := copy(payload, epm.codecBytesSlice)
-			m := copy(payload[n:], pkt.Payload[epm.numCodecBytesIn:])
-			payload = payload[:n+m]
-		} else {
-			copy(payload, epm.codecBytes[:epm.numCodecBytesOut])
-			copy(payload[epm.numCodecBytesOut:], pkt.Payload[epm.numCodecBytesIn:])
-			payload = payload[:int(epm.numCodecBytesOut)+len(pkt.Payload)-int(epm.numCodecBytesIn)]
-		}
-
-		var extensions []pacer.ExtensionData
-		if d.dependencyDescriptorExtID != 0 {
-			var ddBytes []byte
-			if len(epm.ddBytesSlice) != 0 {
-				ddBytes = epm.ddBytesSlice
-			} else {
-				ddBytes = epm.ddBytes[:epm.ddBytesSize]
-			}
-			extensions = append(
-				extensions,
-				pacer.ExtensionData{
-					ID:      uint8(d.dependencyDescriptorExtID),
-					Payload: ddBytes,
-				},
-			)
-		}
-		if d.absCaptureTimeExtID != 0 && len(epm.actBytes) != 0 {
-			extensions = append(
-				extensions,
-				pacer.ExtensionData{
-					ID:      uint8(d.absCaptureTimeExtID),
-					Payload: epm.actBytes,
-				},
-			)
-		}
-
-		d.sendingPacket(
-			&pkt.Header,
-			len(payload),
-			&sendPacketMetadata{
-				layer:             int32(epm.layer),
-				packetTime:        mono.UnixNano(),
-				extSequenceNumber: epm.extSequenceNumber,
-				extTimestamp:      epm.extTimestamp,
-				isRTX:             true,
-				isOutOfOrder:      true,
-			},
-		)
-		d.pacer.Enqueue(pacer.Packet{
-			Header:             &pkt.Header,
-			Extensions:         extensions,
-			Payload:            payload,
-			AbsSendTimeExtID:   uint8(d.absSendTimeExtID),
-			TransportWideExtID: uint8(d.transportWideExtID),
-			WriteStream:        d.writeStream,
-			Pool:               PacketFactory,
-			PoolEntity:         poolEntity,
-		})
+	}
+	if len(capped) != 0 {
+		// a capped packet was not sent, so it does not count toward the sequencer's NACK limit
+		d.sequencer.unmarkNacked(capped)
+		d.rtxBudget.numCapped.Add(uint64(len(capped)))
+		prometheus.RecordRTXCapped(d.kind.String(), uint32(len(capped)))
 	}
 
 	d.totalRepeatedNACKs.Add(numRepeatedNACKs)
 
 	d.rtpStats.UpdateNackProcessed(nackAcks, nackMisses, numRepeatedNACKs)
-	/* STREAM-ALLOCATOR-DATA
-	// STREAM-ALLOCATOR-EXPERIMENTAL-TODO-START
-	// Need to check on the following
-	//   - get all NACKs from sequencer even if SFU is not acknowledging,
-	//     i. e. SFU does not acknowledge even same sequence number is NACKed too closely,
-	//     but if sequencer return those also (even if not actually retransmitting),
-	//     will that provide a signal?
-	//   - get padding NACKs also? Maybe only look at them when their NACK count is 2?
-	//     because padding runs in a separate path, it could get out of order with
-	//     primary packets. So, it could be NACKed once. But, a repeat NACK means they
-	//     were probably lost. But, as we do not retransmit padding packets, more than
-	//     the second try does not provide any useful signal.
-	// STREAM-ALLOCATOR-EXPERIMENTAL-TODO-END
-	if sal := d.getStreamAllocatorListener(); sal != nil && len(nackInfos) != 0 {
-		sal.OnNACK(d, nackInfos)
-	}
-	*/
 }
 
-func (d *DownTrack) getTranslatedRTPHeader(extPkt *buffer.ExtPacket, tp *TranslationParams) (*rtp.Header, error) {
-	hdr := extPkt.Packet.Header
-	hdr.PayloadType = d.getTranslatedPayloadType(hdr.PayloadType)
-	hdr.Timestamp = uint32(tp.rtp.extTimestamp)
-	hdr.SequenceNumber = uint16(tp.rtp.extSequenceNumber)
-	hdr.SSRC = d.ssrc
-	if tp.marker {
-		hdr.Marker = tp.marker
+func (d *DownTrack) WriteProbePackets(bytesToSend int, usePadding bool) int {
+	rtxPT := uint8(d.payloadTypeRTX.Load())
+	if rtxPT == 0 || d.ssrcRTX == 0 {
+		return d.WritePaddingRTP(bytesToSend, false, false)
 	}
 
-	return &hdr, nil
+	if !d.writable.Load() ||
+		!d.rtpStats.IsActive() ||
+		(d.absSendTimeExtID == 0 && d.transportWideExtID == 0) ||
+		d.rtpStats.LastReceiverReportTime() == 0 ||
+		d.sequencer == nil {
+		return 0
+	}
+
+	bytesSent := 0
+
+	if usePadding {
+		num := (bytesToSend + RTPPaddingMaxPayloadSize + RTPPaddingEstimatedHeaderSize - 1) / (RTPPaddingMaxPayloadSize + RTPPaddingEstimatedHeaderSize)
+		if num == 0 {
+			return 0
+		}
+
+		for range num {
+			rtxExtSequenceNumber := d.rtxSequenceNumber.Inc()
+			hdr := RTPHeaderFactory.Get().(*rtp.Header)
+			initPooledRTPHeader(hdr, rtp.Header{
+				Version:        2,
+				Padding:        true,
+				PaddingSize:    byte(RTPPaddingMaxPayloadSize),
+				Marker:         false,
+				PayloadType:    rtxPT,
+				SequenceNumber: uint16(rtxExtSequenceNumber),
+				Timestamp:      0,
+				SSRC:           d.ssrcRTX,
+			})
+			d.addDummyExtensions(hdr)
+
+			hdrSize := hdr.MarshalSize()
+			d.rtpStatsRTX.Update(
+				mono.UnixNano(),
+				rtxExtSequenceNumber,
+				0,
+				hdr.Marker,
+				hdrSize,
+				0,
+				RTPPaddingMaxPayloadSize,
+				false,
+			)
+			pacerPacket := pacer.PacketFactory.Get().(*pacer.Packet)
+			*pacerPacket = pacer.Packet{
+				Header:             hdr,
+				HeaderPool:         RTPHeaderFactory,
+				HeaderSize:         hdrSize,
+				ProbeClusterId:     ccutils.ProbeClusterId(d.probeClusterId.Load()),
+				IsProbe:            true,
+				AbsSendTimeExtID:   uint8(d.absSendTimeExtID),
+				TransportWideExtID: uint8(d.transportWideExtID),
+				WriteStream:        d.writeStream,
+			}
+			d.pacer.Enqueue(pacerPacket)
+
+			bytesSent += hdrSize + RTPPaddingMaxPayloadSize
+		}
+	} else {
+		src := PacketFactory.Get().(*[]byte)
+		defer PacketFactory.Put(src)
+
+		receiver := d.Receiver()
+
+		endExtHighestSequenceNumber := d.rtpStats.ExtHighestSequenceNumber()
+		startExtHighestSequenceNumber := endExtHighestSequenceNumber - 5
+		for esn := startExtHighestSequenceNumber; esn <= endExtHighestSequenceNumber; esn++ {
+			epm := d.sequencer.lookupExtPacketMeta(esn)
+			if epm == nil {
+				continue
+			}
+
+			pktBuff := *src
+			n, err := receiver.ReadRTP(pktBuff, uint8(epm.layer), epm.sourceSeqNo, epm.sourceStreamGeneration)
+			if err != nil {
+				if err == io.EOF {
+					break
+				}
+				continue
+			}
+
+			sent, _ := d.retransmitPacket(epm, pktBuff[:n], true)
+			bytesSent += sent
+			if bytesSent >= bytesToSend {
+				break
+			}
+		}
+
+		// recent packets may be gone from the publisher buffer, for example while
+		// paused, so probe with padding to keep the probe cluster progressing
+		if bytesSent == 0 {
+			return d.WriteProbePackets(bytesToSend, true)
+		}
+	}
+
+	return bytesSent
 }
 
-func (d *DownTrack) getTranslatedPayloadType(src uint8) uint8 {
-	// send primary codec to subscriber if the publisher send primary codec to us when red is negotiated,
+func (d *DownTrack) addDummyExtensions(hdr *rtp.Header) {
+	// add dummy extensions (actual ones will be filed by pacer) to get header size
+	if d.absSendTimeExtID != 0 {
+		hdr.SetExtension(uint8(d.absSendTimeExtID), dummyAbsSendTimeExt)
+	}
+	if d.transportWideExtID != 0 {
+		hdr.SetExtension(uint8(d.transportWideExtID), dummyTransportCCExt)
+	}
+}
+
+func (d *DownTrack) getTranslatedPayloadType(srcPT uint8) uint8 {
+	// send primary codec to subscriber if the publisher sent primary codec when red is negotiated,
 	// this will happen when the payload is too large to encode into red payload (exceeds mtu).
-	if d.isRED && src == d.upstreamPrimaryPT && d.primaryPT != 0 {
+	if d.isRED && srcPT == d.upstreamPrimaryPT && d.primaryPT != 0 {
 		return d.primaryPT
 	}
-	return d.payloadType
+	return uint8(d.payloadType.Load())
 }
 
-func (d *DownTrack) DebugInfo() map[string]interface{} {
-	stats := map[string]interface{}{
+func (d *DownTrack) DebugInfo() map[string]any {
+	stats := map[string]any{
 		"LastPli": d.rtpStats.LastPli(),
 	}
 	stats["RTPMunger"] = d.forwarder.RTPMungerDebugInfo()
@@ -2031,12 +2743,12 @@ func (d *DownTrack) DebugInfo() map[string]interface{} {
 		stats["PacketCount"] = senderReport.PacketCount
 	}
 
-	return map[string]interface{}{
+	return map[string]any{
 		"SubscriberID":        d.params.SubID,
 		"TrackID":             d.id,
 		"StreamID":            d.params.StreamID,
 		"SSRC":                d.ssrc,
-		"MimeType":            d.codec.MimeType,
+		"MimeType":            d.Mime().String(),
 		"BindState":           d.bindState.Load().(bindState),
 		"Muted":               d.forwarder.IsMuted(),
 		"PubMuted":            d.forwarder.IsPubMuted(),
@@ -2045,26 +2757,30 @@ func (d *DownTrack) DebugInfo() map[string]interface{} {
 	}
 }
 
-func (d *DownTrack) getExpectedRTPTimestamp(at time.Time) (uint64, error) {
-	return d.rtpStats.GetExpectedRTPTimestamp(at)
-}
-
 func (d *DownTrack) GetConnectionScoreAndQuality() (float32, livekit.ConnectionQuality) {
 	return d.connectionStats.GetScoreAndQuality()
 }
 
-func (d *DownTrack) GetTrackStats() *livekit.RTPStats {
-	return d.rtpStats.ToProto()
+// OnStatsUpdate registers an additional callback that fires alongside the
+// configured DownTrackListener whenever connection-quality stats are produced.
+// Intended for tests and observers; the production listener path is unaffected.
+func (d *DownTrack) OnStatsUpdate(fn func(d *DownTrack, stat *livekit.AnalyticsStat)) {
+	d.onStatsUpdate.Store(fn)
 }
 
-func (d *DownTrack) deltaStats(ds *rtpstats.RTPDeltaInfo) map[uint32]*buffer.StreamStatsWithLayers {
-	if ds == nil {
+func (d *DownTrack) GetTrackStats() *livekit.RTPStats {
+	return rtpstats.ReconcileRTPStatsWithRTX(d.rtpStats.ToProto(), d.rtpStatsRTX.ToProto())
+}
+
+func (d *DownTrack) deltaStats(ds *rtpstats.RTPDeltaInfo, dsrv *rtpstats.RTPDeltaInfo) map[uint32]*buffer.StreamStatsWithLayers {
+	if ds == nil && dsrv == nil {
 		return nil
 	}
 
 	streamStats := make(map[uint32]*buffer.StreamStatsWithLayers, 1)
 	streamStats[d.ssrc] = &buffer.StreamStatsWithLayers{
-		RTPStats: ds,
+		RTPStats:           ds,
+		RTPStatsRemoteView: dsrv,
 		Layers: map[int32]*rtpstats.RTPDeltaInfo{
 			0: ds,
 		},
@@ -2074,14 +2790,25 @@ func (d *DownTrack) deltaStats(ds *rtpstats.RTPDeltaInfo) map[uint32]*buffer.Str
 }
 
 func (d *DownTrack) GetDeltaStatsSender() map[uint32]*buffer.StreamStatsWithLayers {
-	return d.deltaStats(d.rtpStats.DeltaInfoSender(d.deltaStatsSenderSnapshotId))
+	ds, dsrv := d.rtpStats.DeltaInfoSender(d.deltaStatsSenderSnapshotId)
+	dsRTX, dsrvRTX := d.rtpStatsRTX.DeltaInfoSender(d.deltaStatsRTXSenderSnapshotId)
+	return d.deltaStats(
+		rtpstats.ReconcileRTPDeltaInfoWithRTX(ds, dsRTX),
+		rtpstats.ReconcileRTPDeltaInfoWithRTX(dsrv, dsrvRTX),
+	)
 }
 
-func (d *DownTrack) GetLastReceiverReportTime() time.Time {
-	return d.rtpStats.LastReceiverReportTime()
+func (d *DownTrack) GetPrimaryStreamLastReceiverReportTime() time.Time {
+	at := d.rtpStats.LastReceiverReportTime()
+	if at == 0 {
+		return time.Time{}
+	}
+
+	// at is a mono timestamp, convert to wall time for comparison with time.Now()
+	return time.Now().Add(-time.Duration(mono.UnixNano() - at))
 }
 
-func (d *DownTrack) GetTotalPacketsSent() uint64 {
+func (d *DownTrack) GetPrimaryStreamPacketsSent() uint64 {
 	return d.rtpStats.GetPacketsSeenMinusPadding()
 }
 
@@ -2091,18 +2818,18 @@ func (d *DownTrack) GetNackStats() (totalPackets uint32, totalRepeatedNACKs uint
 	return
 }
 
-/* STREAM-ALLOCATOR-DATA
-func (d *DownTrack) GetAndResetBytesSent() (uint32, uint32) {
-	return d.bytesSent.Swap(0), d.bytesRetransmitted.Swap(0)
-}
-*/
-
 func (d *DownTrack) onBindAndConnectedChange() {
 	if d.writeStopped.Load() {
 		return
 	}
-	d.writable.Store(d.connected.Load() && d.bindState.Load() == bindStateBound)
-	if d.connected.Load() && d.bindState.Load() == bindStateBound && !d.bindAndConnectedOnce.Swap(true) {
+	writable := d.connected.Load() && d.bindState.Load() == bindStateBound
+	if writable && !d.writable.Load() {
+		d.writableAt.Store(time.Now())
+	}
+	d.writable.Store(writable)
+	if writable && !d.bindAndConnectedOnce.Swap(true) {
+		go d.params.Listener.OnBindAndConnected()
+
 		if d.activePaddingOnMuteUpTrack.Load() {
 			go d.sendPaddingOnMute()
 		}
@@ -2118,15 +2845,14 @@ func (d *DownTrack) sendPaddingOnMute() {
 
 	if d.kind == webrtc.RTPCodecTypeVideo {
 		d.sendPaddingOnMuteForVideo()
-	} else if d.mime == strings.ToLower(webrtc.MimeTypeOpus) {
-		d.sendSilentFrameOnMuteForOpus()
+	} else {
+		d.sendSilentFrameOnMuteForAudio()
 	}
 }
 
 func (d *DownTrack) sendPaddingOnMuteForVideo() {
-	paddingOnMuteInterval := 100 * time.Millisecond
 	numPackets := maxPaddingOnMuteDuration / paddingOnMuteInterval
-	for i := 0; i < int(numPackets); i++ {
+	for i := range int(numPackets) {
 		if d.rtpStats.IsActive() || d.IsClosed() {
 			return
 		}
@@ -2138,7 +2864,29 @@ func (d *DownTrack) sendPaddingOnMuteForVideo() {
 	}
 }
 
-func (d *DownTrack) sendSilentFrameOnMuteForOpus() {
+func (d *DownTrack) sendSilentFrameOnMuteForAudio() {
+	var (
+		payload []byte
+		err     error
+	)
+	switch d.Mime() {
+	case mime.MimeTypeOpus:
+		payload, err = d.getAudioBlankFrameFunc(OpusSilenceFrame)(false)
+	case mime.MimeTypeRED:
+		payload, err = d.getOpusRedBlankFrame(false)
+	case mime.MimeTypePCMU:
+		payload, err = d.getAudioBlankFrameFunc(PCMUSilenceFrame)(false)
+	case mime.MimeTypePCMA:
+		payload, err = d.getAudioBlankFrameFunc(PCMASilenceFrame)(false)
+	default:
+		d.params.Logger.Infow("unsupported mime type for silent frame on mute", "mimeType", d.Mime())
+		return
+	}
+	if err != nil {
+		d.params.Logger.Warnw("could not get blank frame", err)
+		return
+	}
+
 	frameRate := uint32(50)
 	frameDuration := time.Duration(1000/frameRate) * time.Millisecond
 	numFrames := frameRate * uint32(maxPaddingOnMuteDuration/time.Second)
@@ -2156,42 +2904,39 @@ func (d *DownTrack) sendSilentFrameOnMuteForOpus() {
 			d.params.Logger.Warnw("could not get SN/TS for blank frame", err)
 			return
 		}
-		for i := 0; i < len(snts); i++ {
-			hdr := rtp.Header{
+		for i := range len(snts) {
+			hdr := &rtp.Header{
 				Version:        2,
 				Padding:        false,
 				Marker:         true,
-				PayloadType:    d.payloadType,
+				PayloadType:    uint8(d.payloadType.Load()),
 				SequenceNumber: uint16(snts[i].extSequenceNumber),
 				Timestamp:      uint32(snts[i].extTimestamp),
 				SSRC:           d.ssrc,
-				CSRC:           []uint32{},
 			}
-
-			payload, err := d.getOpusBlankFrame(false)
-			if err != nil {
-				d.params.Logger.Warnw("could not get blank frame", err)
-				return
-			}
-
-			d.sendingPacket(
-				&hdr,
-				len(payload),
-				&sendPacketMetadata{
-					packetTime:        mono.UnixNano(),
-					extSequenceNumber: snts[i].extSequenceNumber,
-					extTimestamp:      snts[i].extTimestamp,
-					// although this is using empty frames, mark as padding as these are used to trigger Pion OnTrack only
-					isPadding: true,
-				},
+			d.addDummyExtensions(hdr)
+			headerSize := hdr.MarshalSize()
+			d.rtpStats.Update(
+				mono.UnixNano(),
+				snts[i].extSequenceNumber,
+				snts[i].extTimestamp,
+				hdr.Marker,
+				headerSize,
+				0,
+				len(payload), // although this is using empty frames, mark as padding as these are used to trigger Pion OnTrack only
+				false,
 			)
-			d.pacer.Enqueue(pacer.Packet{
-				Header:             &hdr,
+			pacerPacket := pacer.PacketFactory.Get().(*pacer.Packet)
+			*pacerPacket = pacer.Packet{
+				Header:             hdr,
+				HeaderSize:         headerSize,
 				Payload:            payload,
+				ProbeClusterId:     ccutils.ProbeClusterId(d.probeClusterId.Load()),
 				AbsSendTimeExtID:   uint8(d.absSendTimeExtID),
 				TransportWideExtID: uint8(d.transportWideExtID),
 				WriteStream:        d.writeStream,
-			})
+			}
+			d.pacer.Enqueue(pacerPacket)
 		}
 
 		numFrames--
@@ -2201,14 +2946,13 @@ func (d *DownTrack) sendSilentFrameOnMuteForOpus() {
 
 func (d *DownTrack) HandleRTCPSenderReportData(
 	_payloadType webrtc.PayloadType,
-	isSVC bool,
 	layer int32,
 	publisherSRData *livekit.RTCPSenderReportState,
 ) error {
-	d.forwarder.SetRefSenderReport(isSVC, layer, publisherSRData)
+	d.forwarder.SetRefSenderReport(layer, publisherSRData)
 
-	currentLayer, tsOffset, refSenderReport := d.forwarder.GetSenderReportParams()
-	if layer == currentLayer || (layer == 0 && isSVC) {
+	currentLayer, isSingleStream, tsOffset, refSenderReport := d.forwarder.GetSenderReportParams()
+	if layer == currentLayer || (layer == 0 && isSingleStream) {
 		d.handleRTCPSenderReportData(refSenderReport, tsOffset)
 	}
 	return nil
@@ -2216,67 +2960,6 @@ func (d *DownTrack) HandleRTCPSenderReportData(
 
 func (d *DownTrack) handleRTCPSenderReportData(publisherSRData *livekit.RTCPSenderReportState, tsOffset uint64) {
 	d.rtpStats.MaybeAdjustFirstPacketTime(publisherSRData, tsOffset)
-}
-
-type sendPacketMetadata struct {
-	layer                int32
-	packetTime           int64
-	extSequenceNumber    uint64
-	extTimestamp         uint64
-	isKeyFrame           bool
-	isRTX                bool
-	isOutOfOrder         bool
-	isPadding            bool
-	shouldDisableCounter bool
-	tp                   *TranslationParams
-}
-
-func (d *DownTrack) sendingPacket(hdr *rtp.Header, payloadSize int, spmd *sendPacketMetadata) {
-	hdrSize := hdr.MarshalSize()
-	if !spmd.shouldDisableCounter {
-		// STREAM-ALLOCATOR-TODO: remove this stream allocator bytes counter once stream allocator changes fully to pull bytes counter
-		size := uint32(hdrSize + payloadSize)
-		d.streamAllocatorBytesCounter.Add(size)
-		/* STREAM-ALLOCATOR-DATA
-		if spmd.isRTX {
-			d.bytesRetransmitted.Add(size)
-		} else {
-			d.bytesSent.Add(size)
-		}
-		*/
-	}
-
-	// update RTPStats
-	paddingSize := payloadSize
-	if spmd.isPadding {
-		payloadSize = 0
-	} else {
-		paddingSize = 0
-	}
-	d.rtpStats.Update(spmd.packetTime, spmd.extSequenceNumber, spmd.extTimestamp, hdr.Marker, hdrSize, payloadSize, paddingSize, spmd.isOutOfOrder)
-
-	if spmd.isKeyFrame {
-		d.isNACKThrottled.Store(false)
-		d.rtpStats.UpdateKeyFrame(1)
-		d.params.Logger.Debugw(
-			"forwarded key frame",
-			"layer", spmd.layer,
-			"rtpsn", spmd.extSequenceNumber,
-			"rtpts", spmd.extTimestamp,
-		)
-	}
-
-	if spmd.tp != nil {
-		if spmd.tp.isSwitching {
-			d.postMaxLayerNotifierEvent("switching")
-		}
-
-		if spmd.tp.isResuming {
-			if sal := d.getStreamAllocatorListener(); sal != nil {
-				sal.OnResume(d)
-			}
-		}
-	}
 }
 
 // -------------------------------------------------------------------------------

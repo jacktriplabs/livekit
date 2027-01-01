@@ -19,6 +19,9 @@ import (
 	"errors"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
+	"github.com/livekit/protocol/egress"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/utils"
@@ -51,16 +54,16 @@ func NewRoomAllocator(conf *config.Config, router routing.Router, rs ObjectStore
 	}, nil
 }
 
-func (r *StandardRoomAllocator) CreateRoomEnabled() bool {
-	return r.config.Room.CreateRoomEnabled
+func (r *StandardRoomAllocator) AutoCreateEnabled(context.Context) bool {
+	return r.config.Room.AutoCreate
 }
 
 // CreateRoom creates a new room from a request and allocates it to a node to handle
 // it'll also monitor its state, and cleans it up when appropriate
-func (r *StandardRoomAllocator) CreateRoom(ctx context.Context, req *livekit.CreateRoomRequest, isExplicit bool) (*livekit.Room, *livekit.RoomInternal, bool, error) {
+func (r *StandardRoomAllocator) CreateRoom(ctx context.Context, req *livekit.CreateRoomRequest, isExplicit bool) (*livekit.Room, *livekit.RoomInternal, *livekit.CreateRoomRequest, bool, error) {
 	token, err := r.roomStore.LockRoom(ctx, livekit.RoomName(req.Name), 5*time.Second)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, nil, false, err
 	}
 	defer func() {
 		_ = r.roomStore.UnlockRoom(ctx, livekit.RoomName(req.Name), token)
@@ -71,21 +74,30 @@ func (r *StandardRoomAllocator) CreateRoom(ctx context.Context, req *livekit.Cre
 	rm, internal, err := r.roomStore.LoadRoom(ctx, livekit.RoomName(req.Name), true)
 	if errors.Is(err, ErrRoomNotFound) {
 		created = true
+		now := time.Now()
 		rm = &livekit.Room{
-			Sid:          guid.New(utils.RoomPrefix),
-			Name:         req.Name,
-			CreationTime: time.Now().Unix(),
-			TurnPassword: utils.RandomSecret(),
+			Sid:            guid.New(utils.RoomPrefix),
+			Name:           req.Name,
+			CreationTime:   now.Unix(),
+			CreationTimeMs: now.UnixMilli(),
+			TurnPassword:   utils.RandomSecret(),
 		}
 		internal = &livekit.RoomInternal{}
 		applyDefaultRoomConfig(rm, internal, &r.config.Room)
 	} else if err != nil {
-		return nil, nil, false, err
+		return nil, nil, nil, false, err
+	} else if internal == nil {
+		// a stored room can lack its internal record, for example after a delete races a store
+		internal = &livekit.RoomInternal{}
+		applyDefaultRoomInternalConfig(internal, &r.config.Room)
 	}
 
 	req, err = r.applyNamedRoomConfiguration(req)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, nil, false, err
+	}
+	if err = egress.ValidateRoomEgress(req.Egress); err != nil {
+		return nil, nil, nil, false, err
 	}
 
 	if req.EmptyTimeout > 0 {
@@ -101,15 +113,20 @@ func (r *StandardRoomAllocator) CreateRoom(ctx context.Context, req *livekit.Cre
 		rm.Metadata = req.Metadata
 	}
 	if req.Egress != nil {
+		// the egress builders prefer v2 config, so a stored config of the other shape must not outlive a new one
 		if req.Egress.Participant != nil {
-			internal.ParticipantEgress = req.Egress.Participant
+			internal.ParticipantEgress, internal.ParticipantEgressConfig = req.Egress.Participant, nil
+		} else if req.Egress.ParticipantEgress != nil {
+			internal.ParticipantEgress, internal.ParticipantEgressConfig = nil, req.Egress.ParticipantEgress
 		}
 		if req.Egress.Tracks != nil {
-			internal.TrackEgress = req.Egress.Tracks
+			internal.TrackEgress, internal.TrackEgressConfig = req.Egress.Tracks, nil
+		} else if req.Egress.TrackEgress != nil {
+			internal.TrackEgress, internal.TrackEgressConfig = nil, req.Egress.TrackEgress
 		}
 	}
-	if req.Agent != nil {
-		internal.AgentDispatches = req.Agent.Dispatches
+	if req.Agents != nil {
+		internal.AgentDispatches = req.Agents
 	}
 	if req.MinPlayoutDelay > 0 || req.MaxPlayoutDelay > 0 {
 		internal.PlayoutDelay = &livekit.PlayoutDelay{
@@ -123,10 +140,10 @@ func (r *StandardRoomAllocator) CreateRoom(ctx context.Context, req *livekit.Cre
 	}
 
 	if err = r.roomStore.StoreRoom(ctx, rm, internal); err != nil {
-		return nil, nil, false, err
+		return nil, nil, nil, false, err
 	}
 
-	return rm, internal, created, nil
+	return rm, internal, req, created, nil
 }
 
 func (r *StandardRoomAllocator) SelectRoomNode(ctx context.Context, roomName livekit.RoomName, nodeID livekit.NodeID) error {
@@ -172,7 +189,7 @@ func (r *StandardRoomAllocator) SelectRoomNode(ctx context.Context, roomName liv
 
 func (r *StandardRoomAllocator) ValidateCreateRoom(ctx context.Context, roomName livekit.RoomName) error {
 	// when auto create is disabled, we'll check to ensure it's already created
-	if !r.config.Room.AutoCreate {
+	if !r.config.Room.AutoCreate && EnsureCreatePermission(ctx) != nil {
 		_, _, err := r.roomStore.LoadRoom(ctx, roomName, false)
 		if err != nil {
 			return err
@@ -191,6 +208,10 @@ func applyDefaultRoomConfig(room *livekit.Room, internal *livekit.RoomInternal, 
 			FmtpLine: codec.FmtpLine,
 		})
 	}
+	applyDefaultRoomInternalConfig(internal, conf)
+}
+
+func applyDefaultRoomInternalConfig(internal *livekit.RoomInternal, conf *config.RoomConfig) {
 	internal.PlayoutDelay = &livekit.PlayoutDelay{
 		Enabled: conf.PlayoutDelay.Enabled,
 		Min:     uint32(conf.PlayoutDelay.Min),
@@ -200,32 +221,34 @@ func applyDefaultRoomConfig(room *livekit.Room, internal *livekit.RoomInternal, 
 }
 
 func (r *StandardRoomAllocator) applyNamedRoomConfiguration(req *livekit.CreateRoomRequest) (*livekit.CreateRoomRequest, error) {
-	if req.ConfigName == "" {
+	if req.RoomPreset == "" {
 		return req, nil
 	}
 
-	conf, ok := r.config.Room.RoomConfigurations[req.ConfigName]
+	conf, ok := r.config.Room.RoomConfigurations[req.RoomPreset]
 	if !ok {
-		return req, psrpc.NewErrorf(psrpc.InvalidArgument, "unknown room confguration in create room request")
+		return req, psrpc.NewErrorf(psrpc.InvalidArgument, "unknown room configuration in create room request")
 	}
 
-	clone := utils.CloneProto(req)
+	clone := proto.CloneOf(req)
 
-	// Request overwrites conf
 	if clone.EmptyTimeout == 0 {
 		clone.EmptyTimeout = conf.EmptyTimeout
 	}
 	if clone.DepartureTimeout == 0 {
-		clone.DepartureTimeout = req.DepartureTimeout
+		clone.DepartureTimeout = conf.DepartureTimeout
 	}
 	if clone.MaxParticipants == 0 {
 		clone.MaxParticipants = conf.MaxParticipants
 	}
 	if clone.Egress == nil {
-		clone.Egress = utils.CloneProto(conf.Egress)
+		clone.Egress = proto.CloneOf(conf.Egress)
 	}
-	if clone.Agent == nil {
-		clone.Agent = utils.CloneProto(conf.Agent)
+	if clone.Agents == nil {
+		clone.Agents = make([]*livekit.RoomAgentDispatch, 0, len(conf.Agents))
+		for _, agent := range conf.Agents {
+			clone.Agents = append(clone.Agents, proto.CloneOf(agent))
+		}
 	}
 	if clone.MinPlayoutDelay == 0 {
 		clone.MinPlayoutDelay = conf.MinPlayoutDelay
@@ -235,6 +258,9 @@ func (r *StandardRoomAllocator) applyNamedRoomConfiguration(req *livekit.CreateR
 	}
 	if !clone.SyncStreams {
 		clone.SyncStreams = conf.SyncStreams
+	}
+	if clone.Metadata == "" {
+		clone.Metadata = conf.Metadata
 	}
 
 	return clone, nil

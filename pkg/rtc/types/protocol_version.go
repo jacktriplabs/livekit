@@ -14,9 +14,24 @@
 
 package types
 
+import "strconv"
+
 type ProtocolVersion int
 
-const CurrentProtocol = 15
+// 20: DataPacket.DataStreamOnBehalfOfIdentity and DataStreamActualSenderIdentity are set
+// whenever an agent sends a packet on behalf of another participant.
+const CurrentProtocol = 20
+
+// MaxProtocolVersion bounds client-sent protocol versions in metric labels.
+// Versions below it pass through, including ones newer than this server.
+const MaxProtocolVersion = CurrentProtocol + 32
+
+func (v ProtocolVersion) MetricLabel() string {
+	if v < 0 || v >= MaxProtocolVersion {
+		return "unknown"
+	}
+	return strconv.Itoa(int(v))
+}
 
 func (v ProtocolVersion) SupportsPackedStreamId() bool {
 	return v > 0
@@ -68,11 +83,11 @@ func (v ProtocolVersion) SupportFastStart() bool {
 	return v > 7
 }
 
-func (v ProtocolVersion) SupportHandlesDisconnectedUpdate() bool {
+func (v ProtocolVersion) SupportsDisconnectedUpdate() bool {
 	return v > 8
 }
 
-func (v ProtocolVersion) SupportSyncStreamID() bool {
+func (v ProtocolVersion) SupportsSyncStreamID() bool {
 	return v > 9
 }
 
@@ -94,4 +109,16 @@ func (v ProtocolVersion) SupportsRegionsInLeaveRequest() bool {
 
 func (v ProtocolVersion) SupportsNonErrorSignalResponse() bool {
 	return v > 14
+}
+
+func (v ProtocolVersion) SupportsMoving() bool {
+	return v > 15
+}
+
+func (v ProtocolVersion) SupportsPacketTrailer() bool {
+	return v > 16
+}
+
+func (v ProtocolVersion) SupportsNegotiatedDataChannels() bool {
+	return v > 17
 }

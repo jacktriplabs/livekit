@@ -15,11 +15,13 @@
 package codecmunger
 
 import (
+	"math"
 	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/livekit/mediatransportutil/pkg/codec"
 	"github.com/livekit/protocol/logger"
 
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
@@ -52,7 +54,7 @@ func TestSetLast(t *testing.T) {
 		Timestamp:      0xabcdef,
 		SSRC:           0x12345678,
 	}
-	vp8 := &buffer.VP8{
+	vp8 := &codec.VP8{
 		FirstByte:  25,
 		I:          true,
 		M:          true,
@@ -102,7 +104,7 @@ func TestUpdateOffsets(t *testing.T) {
 		Timestamp:      0xabcdef,
 		SSRC:           0x12345678,
 	}
-	vp8 := &buffer.VP8{
+	vp8 := &codec.VP8{
 		FirstByte:  25,
 		I:          true,
 		M:          true,
@@ -125,7 +127,7 @@ func TestUpdateOffsets(t *testing.T) {
 		Timestamp:      0xabcdef,
 		SSRC:           0x87654321,
 	}
-	vp8 = &buffer.VP8{
+	vp8 = &codec.VP8{
 		FirstByte:  25,
 		I:          true,
 		M:          true,
@@ -172,7 +174,7 @@ func TestOutOfOrderPictureId(t *testing.T) {
 		Timestamp:      0xabcdef,
 		SSRC:           0x12345678,
 	}
-	vp8 := &buffer.VP8{
+	vp8 := &codec.VP8{
 		FirstByte:  25,
 		I:          true,
 		M:          true,
@@ -195,17 +197,17 @@ func TestOutOfOrderPictureId(t *testing.T) {
 	vp8.PictureID = 13466
 	extPkt, _ = testutils.GetTestExtPacketVP8(params, vp8)
 
-	nIn, buf, err := v.UpdateAndGet(extPkt, true, false, 2)
+	nIn, hdr, nOut, err := v.UpdateAndGet(extPkt, true, false, 2)
 	require.Error(t, err)
 	require.ErrorIs(t, err, ErrOutOfOrderVP8PictureIdCacheMiss)
 	require.Equal(t, 0, nIn)
-	require.Nil(t, buf)
+	require.Equal(t, 0, nOut)
 
 	// create a hole in picture id
 	vp8.PictureID = 13469
 	extPkt, _ = testutils.GetTestExtPacketVP8(params, vp8)
 
-	expectedVP8 := &buffer.VP8{
+	expectedVP8 := &codec.VP8{
 		FirstByte:  25,
 		I:          true,
 		M:          true,
@@ -222,10 +224,10 @@ func TestOutOfOrderPictureId(t *testing.T) {
 	}
 	marshalledVP8, err := expectedVP8.Marshal()
 	require.NoError(t, err)
-	nIn, buf, err = v.UpdateAndGet(extPkt, false, true, 2)
+	nIn, hdr, nOut, err = v.UpdateAndGet(extPkt, false, true, 2)
 	require.NoError(t, err)
 	require.Equal(t, 6, nIn)
-	require.Equal(t, marshalledVP8, buf)
+	require.Equal(t, marshalledVP8, hdr[:nOut])
 
 	// all three, the last, the current and the in-between should have been added to missing picture id cache
 	value, ok := v.PictureIdOffset(13467)
@@ -244,7 +246,7 @@ func TestOutOfOrderPictureId(t *testing.T) {
 	vp8.PictureID = 13468
 	extPkt, _ = testutils.GetTestExtPacketVP8(params, vp8)
 
-	expectedVP8 = &buffer.VP8{
+	expectedVP8 = &codec.VP8{
 		FirstByte:  25,
 		I:          true,
 		M:          true,
@@ -261,10 +263,10 @@ func TestOutOfOrderPictureId(t *testing.T) {
 	}
 	marshalledVP8, err = expectedVP8.Marshal()
 	require.NoError(t, err)
-	nIn, buf, err = v.UpdateAndGet(extPkt, true, false, 2)
+	nIn, hdr, nOut, err = v.UpdateAndGet(extPkt, true, false, 2)
 	require.NoError(t, err)
 	require.Equal(t, 6, nIn)
-	require.Equal(t, marshalledVP8, buf)
+	require.Equal(t, marshalledVP8, hdr[:nOut])
 }
 
 func TestTemporalLayerFiltering(t *testing.T) {
@@ -275,7 +277,7 @@ func TestTemporalLayerFiltering(t *testing.T) {
 		Timestamp:      0xabcdef,
 		SSRC:           0x12345678,
 	}
-	vp8 := &buffer.VP8{
+	vp8 := &codec.VP8{
 		FirstByte:  25,
 		I:          true,
 		M:          true,
@@ -294,11 +296,11 @@ func TestTemporalLayerFiltering(t *testing.T) {
 	v.SetLast(extPkt)
 
 	// translate
-	nIn, buf, err := v.UpdateAndGet(extPkt, false, false, 0)
+	nIn, _, nOut, err := v.UpdateAndGet(extPkt, false, false, 0)
 	require.Error(t, err)
-	require.ErrorIs(t, err, ErrFilteredVP8TemporalLayer)
+	require.ErrorIs(t, err, ErrFilteredTemporalLayer)
 	require.Equal(t, 0, nIn)
-	require.Nil(t, buf)
+	require.Equal(t, 0, nOut)
 	dropped, _ := v.droppedPictureIds.Get(13467)
 	require.True(t, dropped)
 	require.EqualValues(t, 1, v.pictureIdOffset)
@@ -308,11 +310,11 @@ func TestTemporalLayerFiltering(t *testing.T) {
 	params.SequenceNumber = 23334
 	extPkt, _ = testutils.GetTestExtPacketVP8(params, vp8)
 
-	nIn, buf, err = v.UpdateAndGet(extPkt, false, false, 0)
+	nIn, _, nOut, err = v.UpdateAndGet(extPkt, false, false, 0)
 	require.Error(t, err)
-	require.ErrorIs(t, err, ErrFilteredVP8TemporalLayer)
+	require.ErrorIs(t, err, ErrFilteredTemporalLayer)
 	require.Equal(t, 0, nIn)
-	require.Nil(t, buf)
+	require.Equal(t, 0, nOut)
 	dropped, _ = v.droppedPictureIds.Get(13467)
 	require.True(t, dropped)
 	require.EqualValues(t, 1, v.pictureIdOffset)
@@ -322,11 +324,11 @@ func TestTemporalLayerFiltering(t *testing.T) {
 	params.SequenceNumber = 23337
 	extPkt, _ = testutils.GetTestExtPacketVP8(params, vp8)
 
-	nIn, buf, err = v.UpdateAndGet(extPkt, false, false, 0)
+	nIn, _, nOut, err = v.UpdateAndGet(extPkt, false, false, 0)
 	require.Error(t, err)
-	require.ErrorIs(t, err, ErrFilteredVP8TemporalLayer)
+	require.ErrorIs(t, err, ErrFilteredTemporalLayer)
 	require.Equal(t, 0, nIn)
-	require.Nil(t, buf)
+	require.Equal(t, 0, nOut)
 	dropped, _ = v.droppedPictureIds.Get(13467)
 	require.True(t, dropped)
 	require.EqualValues(t, 1, v.pictureIdOffset)
@@ -341,7 +343,7 @@ func TestGapInSequenceNumberSamePicture(t *testing.T) {
 		SSRC:           0x12345678,
 		PayloadSize:    33,
 	}
-	vp8 := &buffer.VP8{
+	vp8 := &codec.VP8{
 		FirstByte:  25,
 		I:          true,
 		M:          true,
@@ -359,7 +361,7 @@ func TestGapInSequenceNumberSamePicture(t *testing.T) {
 	extPkt, _ := testutils.GetTestExtPacketVP8(params, vp8)
 	v.SetLast(extPkt)
 
-	expectedVP8 := &buffer.VP8{
+	expectedVP8 := &codec.VP8{
 		FirstByte:  25,
 		I:          true,
 		M:          true,
@@ -376,13 +378,13 @@ func TestGapInSequenceNumberSamePicture(t *testing.T) {
 	}
 	marshalledVP8, err := expectedVP8.Marshal()
 	require.NoError(t, err)
-	nIn, buf, err := v.UpdateAndGet(extPkt, false, false, 2)
+	nIn, hdr, nOut, err := v.UpdateAndGet(extPkt, false, false, 2)
 	require.NoError(t, err)
 	require.Equal(t, 6, nIn)
-	require.Equal(t, marshalledVP8, buf)
+	require.Equal(t, marshalledVP8, hdr[:nOut])
 
 	// telling there is a gap in sequence number will add pictures to missing picture cache
-	expectedVP8 = &buffer.VP8{
+	expectedVP8 = &codec.VP8{
 		FirstByte:  25,
 		I:          true,
 		M:          true,
@@ -399,10 +401,10 @@ func TestGapInSequenceNumberSamePicture(t *testing.T) {
 	}
 	marshalledVP8, err = expectedVP8.Marshal()
 	require.NoError(t, err)
-	nIn, buf, err = v.UpdateAndGet(extPkt, false, true, 2)
+	nIn, hdr, nOut, err = v.UpdateAndGet(extPkt, false, true, 2)
 	require.NoError(t, err)
 	require.Equal(t, 6, nIn)
-	require.Equal(t, marshalledVP8, buf)
+	require.Equal(t, marshalledVP8, hdr[:nOut])
 
 	value, ok := v.PictureIdOffset(13467)
 	require.True(t, ok)
@@ -418,7 +420,7 @@ func TestUpdateAndGetPadding(t *testing.T) {
 		SSRC:           0x12345678,
 		PayloadSize:    20,
 	}
-	vp8 := &buffer.VP8{
+	vp8 := &codec.VP8{
 		FirstByte:  25,
 		I:          true,
 		M:          true,
@@ -440,7 +442,7 @@ func TestUpdateAndGetPadding(t *testing.T) {
 	// getting padding with repeat of last picture
 	buf, err := v.UpdateAndGetPadding(false)
 	require.NoError(t, err)
-	expectedVP8 := buffer.VP8{
+	expectedVP8 := codec.VP8{
 		FirstByte:  16,
 		I:          true,
 		M:          true,
@@ -462,7 +464,7 @@ func TestUpdateAndGetPadding(t *testing.T) {
 	// getting padding with new picture
 	buf, err = v.UpdateAndGetPadding(true)
 	require.NoError(t, err)
-	expectedVP8 = buffer.VP8{
+	expectedVP8 = codec.VP8{
 		FirstByte:  16,
 		I:          true,
 		M:          true,
@@ -529,4 +531,15 @@ func TestVP8PictureIdWrapHandler(t *testing.T) {
 	v.lastWrap = int32(32768)
 	extPictureId = v.Unwrap(73, false)
 	require.Equal(t, int32(32969), extPictureId) // 15-bit wrap at 32768 + 7-bit wrap at 128 + 73 =  32969
+}
+
+func TestVP8MissingPicturesBoundedAtInt32Limit(t *testing.T) {
+	v := newVP8()
+	v.pictureIdWrapHandler = VP8PictureIdWrapHandler{maxPictureId: math.MaxInt32 - 100, maxMBit: true, totalWrap: math.MaxInt32 - 32767}
+	ep := &buffer.ExtPacket{VP8: &codec.VP8{I: true, M: true, PictureID: 32767, HeaderSize: 4}}
+	_, _, _, err := v.UpdateAndGet(ep, false, true, 3)
+	require.NoError(t, err)
+	require.Equal(t, missingPictureIdsThreshold, v.missingPictureIds.Len())
+	require.Equal(t, int32(math.MaxInt32), v.missingPictureIds.Back().Key)
+	require.Equal(t, int32(math.MaxInt32-missingPictureIdsThreshold+1), v.missingPictureIds.Front().Key)
 }

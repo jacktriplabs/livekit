@@ -23,23 +23,15 @@ import (
 type SystemLoadSelector struct {
 	SysloadLimit float32
 	SortBy       string
+	Algorithm    string
 }
 
 func (s *SystemLoadSelector) filterNodes(nodes []*livekit.Node) ([]*livekit.Node, error) {
-	nodes = GetAvailableNodes(nodes)
-	if len(nodes) == 0 {
-		return nil, ErrNoAvailableNodes
+	nodes, err := FilterNodesByCriteria(nodes, s.SysloadLimit, GetNodeSysload)
+	if err != nil {
+		return nil, err
 	}
 
-	nodesLowLoad := make([]*livekit.Node, 0)
-	for _, node := range nodes {
-		if GetNodeSysload(node) < s.SysloadLimit {
-			nodesLowLoad = append(nodesLowLoad, node)
-		}
-	}
-	if len(nodesLowLoad) > 0 {
-		nodes = nodesLowLoad
-	}
 	return nodes, nil
 }
 
@@ -49,5 +41,5 @@ func (s *SystemLoadSelector) SelectNode(nodes []*livekit.Node) (*livekit.Node, e
 		return nil, err
 	}
 
-	return SelectSortedNode(nodes, s.SortBy)
+	return SelectSortedNode(nodes, s.SortBy, s.Algorithm)
 }

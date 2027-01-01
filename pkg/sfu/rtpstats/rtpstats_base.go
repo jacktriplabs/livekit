@@ -19,18 +19,19 @@ import (
 	"time"
 
 	"go.uber.org/zap/zapcore"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/livekit/mediatransportutil"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/utils"
+	"github.com/livekit/protocol/utils/mono"
+	"github.com/livekit/protocol/utils/rtputil"
 )
 
 const (
 	cFirstPacketTimeAdjustWindow    = 2 * time.Minute
 	cFirstPacketTimeAdjustThreshold = 15 * 1e9
-
-	cSequenceNumberLargeJumpThreshold = 100
 )
 
 // -------------------------------------------------------
@@ -47,6 +48,10 @@ type RTPDeltaInfo struct {
 	PacketsPadding       uint32
 	BytesPadding         uint64
 	HeaderBytesPadding   uint64
+	FecPackets           uint32
+	FecBytes             uint64
+	FecPacketsDiscarded  uint32
+	FecPacketsRecovered  uint32
 	PacketsLost          uint32
 	PacketsMissing       uint32
 	PacketsOutOfOrder    uint32
@@ -54,9 +59,45 @@ type RTPDeltaInfo struct {
 	RttMax               uint32
 	JitterMax            float64
 	Nacks                uint32
+	NackRepeated         uint32
 	Plis                 uint32
 	Firs                 uint32
 }
+
+func (r *RTPDeltaInfo) MarshalLogObject(e zapcore.ObjectEncoder) error {
+	if r == nil {
+		return nil
+	}
+
+	e.AddTime("StartTime", r.StartTime)
+	e.AddTime("EndTime", r.EndTime)
+	e.AddUint32("Packets", r.Packets)
+	e.AddUint64("Bytes", r.Bytes)
+	e.AddUint64("HeaderBytes", r.HeaderBytes)
+	e.AddUint32("PacketsDuplicate", r.PacketsDuplicate)
+	e.AddUint64("BytesDuplicate", r.BytesDuplicate)
+	e.AddUint64("HeaderBytesDuplicate", r.HeaderBytesDuplicate)
+	e.AddUint32("PacketsPadding", r.PacketsPadding)
+	e.AddUint64("BytesPadding", r.BytesPadding)
+	e.AddUint64("HeaderBytesPadding", r.HeaderBytesPadding)
+	e.AddUint32("FecPackets", r.FecPackets)
+	e.AddUint64("FecBytes", r.FecBytes)
+	e.AddUint32("FecPacketsDiscarded", r.FecPacketsDiscarded)
+	e.AddUint32("FecPacketsRecovered", r.FecPacketsRecovered)
+	e.AddUint32("PacketsLost", r.PacketsLost)
+	e.AddUint32("PacketsMissing", r.PacketsMissing)
+	e.AddUint32("PacketsOutOfOrder", r.PacketsOutOfOrder)
+	e.AddUint32("Frames", r.Frames)
+	e.AddUint32("RttMax", r.RttMax)
+	e.AddFloat64("JitterMax", r.JitterMax)
+	e.AddUint32("Nacks", r.Nacks)
+	e.AddUint32("NackRepeated", r.NackRepeated)
+	e.AddUint32("Plis", r.Plis)
+	e.AddUint32("Firs", r.Firs)
+	return nil
+}
+
+// -------------------------------------------------------
 
 type snapshot struct {
 	snapshotLite
@@ -71,6 +112,14 @@ type snapshot struct {
 	bytesPadding       uint64
 	headerBytesPadding uint64
 
+	fecPackets          uint64
+	fecBytes            uint64
+	fecPacketsDiscarded uint64
+	fecPacketsRecovered uint64
+
+	// lost packets filled by a repair (RTX or FEC recovery), see RTPStatsReceiver.UpdateRepaired
+	packetsRepaired uint64
+
 	frames uint32
 
 	plis uint32
@@ -78,6 +127,44 @@ type snapshot struct {
 
 	maxRtt    uint32
 	maxJitter float64
+}
+
+func (s *snapshot) MarshalLogObject(e zapcore.ObjectEncoder) error {
+	if s == nil {
+		return nil
+	}
+
+	e.AddObject("snapshotLite", &s.snapshotLite)
+	e.AddUint64("headerBytes", s.headerBytes)
+	e.AddUint64("packetsDuplicate", s.packetsDuplicate)
+	e.AddUint64("bytesDuplicate", s.bytesDuplicate)
+	e.AddUint64("headerBytesDuplicate", s.headerBytesDuplicate)
+	e.AddUint64("packetsPadding", s.packetsPadding)
+	e.AddUint64("bytesPadding", s.bytesPadding)
+	e.AddUint64("headerBytesPadding", s.headerBytesPadding)
+	e.AddUint64("fecPackets", s.fecPackets)
+	e.AddUint64("fecBytes", s.fecBytes)
+	e.AddUint64("fecPacketsDiscarded", s.fecPacketsDiscarded)
+	e.AddUint64("fecPacketsRecovered", s.fecPacketsRecovered)
+	e.AddUint64("packetsRepaired", s.packetsRepaired)
+	e.AddUint32("frames", s.frames)
+	e.AddUint32("plis", s.plis)
+	e.AddUint32("firs", s.firs)
+	e.AddUint32("maxRtt", s.maxRtt)
+	e.AddFloat64("maxJitter", s.maxJitter)
+	return nil
+}
+
+func (s *snapshot) maybeUpdateMaxRTT(rtt uint32) {
+	if rtt > s.maxRtt {
+		s.maxRtt = rtt
+	}
+}
+
+func (s *snapshot) maybeUpdateMaxJitter(jitter float64) {
+	if jitter > s.maxJitter {
+		s.maxJitter = jitter
+	}
 }
 
 // ------------------------------------------------------------------
@@ -126,27 +213,37 @@ func (w WrappedRTCPSenderReportStateLogger) MarshalLogObject(e zapcore.ObjectEnc
 	return nil
 }
 
-func RTCPSenderReportPropagationDelay(rsrs *livekit.RTCPSenderReportState, passThrough bool) time.Duration {
-	if passThrough {
-		return 0
-	}
+// ------------------------------------------------------------------
 
+func RTCPSenderReportPropagationDelay(rsrs *livekit.RTCPSenderReportState) time.Duration {
 	return time.Unix(0, rsrs.AtAdjusted).Sub(mediatransportutil.NtpTime(rsrs.NtpTimestamp).Time())
 }
 
 // ------------------------------------------------------------------
 
 type rtpStatsBase struct {
-	*rtpStatsBaseLite
+	rtpStatsBaseLite
 
-	firstTime           int64
-	firstTimeAdjustment time.Duration
-	highestTime         int64
+	// fields that every packet updates are together
+	rtpConverter rtputil.RTPConverter
+
+	firstTime   int64
+	highestTime int64
 
 	lastTransit            uint64
 	lastJitterExtTimestamp uint64
 
 	headerBytes uint64
+
+	jitter    float64
+	maxJitter float64
+
+	frames uint32
+
+	nextSnapshotID uint32
+	snapshots      []snapshot
+
+	firstTimeAdjustment time.Duration
 
 	packetsDuplicate     uint64
 	bytesDuplicate       uint64
@@ -156,10 +253,13 @@ type rtpStatsBase struct {
 	bytesPadding       uint64
 	headerBytesPadding uint64
 
-	frames uint32
+	fecPackets          uint64
+	fecBytes            uint64
+	fecPacketsDiscarded uint64
+	fecPacketsRecovered uint64
 
-	jitter    float64
-	maxJitter float64
+	// lost packets filled by a repair (RTX or FEC recovery), see RTPStatsReceiver.UpdateRepaired
+	packetsRepaired uint64
 
 	firs    uint32
 	lastFir time.Time
@@ -172,29 +272,33 @@ type rtpStatsBase struct {
 
 	srFirst  *livekit.RTCPSenderReportState
 	srNewest *livekit.RTCPSenderReportState
-
-	nextSnapshotID uint32
-	snapshots      []snapshot
 }
 
-func newRTPStatsBase(params RTPStatsParams) *rtpStatsBase {
-	return &rtpStatsBase{
-		rtpStatsBaseLite: newRTPStatsBaseLite(params),
-		nextSnapshotID:   cFirstSnapshotID,
-		snapshots:        make([]snapshot, 2),
-	}
+func (r *rtpStatsBase) init(params RTPStatsParams) {
+	r.rtpStatsBaseLite.init(params)
+	r.nextSnapshotID = cFirstSnapshotID
+	r.snapshots = make([]snapshot, 2)
+}
+
+func (r *rtpStatsBase) SetClockRate(clockRate uint32) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+
+	r.setClockRateLocked(clockRate)
+}
+
+func (r *rtpStatsBase) setClockRateLocked(clockRate uint32) {
+	r.rtpConverter = *rtputil.NewRTPConverter(int64(clockRate))
+	r.rtpStatsBaseLite.setClockRateLocked(clockRate)
 }
 
 func (r *rtpStatsBase) seed(from *rtpStatsBase) bool {
-	if from == nil || !from.initialized {
-		return false
-	}
-
-	if !r.rtpStatsBaseLite.seed(from.rtpStatsBaseLite) {
+	if !r.rtpStatsBaseLite.seed(&from.rtpStatsBaseLite) {
 		return false
 	}
 
 	r.firstTime = from.firstTime
+	r.firstTimeAdjustment = from.firstTimeAdjustment
 	r.highestTime = from.highestTime
 
 	r.lastTransit = from.lastTransit
@@ -202,23 +306,24 @@ func (r *rtpStatsBase) seed(from *rtpStatsBase) bool {
 
 	r.headerBytes = from.headerBytes
 
+	r.packetsDuplicate = from.packetsDuplicate
+	r.bytesDuplicate = from.bytesDuplicate
 	r.headerBytesDuplicate = from.headerBytesDuplicate
 
 	r.packetsPadding = from.packetsPadding
 	r.bytesPadding = from.bytesPadding
 	r.headerBytesPadding = from.headerBytesPadding
 
+	r.fecPackets = from.fecPackets
+	r.fecBytes = from.fecBytes
+	r.fecPacketsDiscarded = from.fecPacketsDiscarded
+	r.fecPacketsRecovered = from.fecPacketsRecovered
+	r.packetsRepaired = from.packetsRepaired
+
 	r.frames = from.frames
 
 	r.jitter = from.jitter
 	r.maxJitter = from.maxJitter
-
-	r.nackAcks = from.nackAcks
-	r.nackMisses = from.nackMisses
-	r.nackRepeated = from.nackRepeated
-
-	r.plis = from.plis
-	r.lastPli = from.lastPli
 
 	r.firs = from.firs
 	r.lastFir = from.lastFir
@@ -229,8 +334,8 @@ func (r *rtpStatsBase) seed(from *rtpStatsBase) bool {
 	r.rtt = from.rtt
 	r.maxRtt = from.maxRtt
 
-	r.srFirst = utils.CloneProto(from.srFirst)
-	r.srNewest = utils.CloneProto(from.srNewest)
+	r.srFirst = proto.CloneOf(from.srFirst)
+	r.srNewest = proto.CloneOf(from.srNewest)
 
 	r.nextSnapshotID = from.nextSnapshotID
 	r.snapshots = make([]snapshot, cap(from.snapshots))
@@ -249,16 +354,35 @@ func (r *rtpStatsBase) newSnapshotID(extStartSN uint64) uint32 {
 	}
 
 	if r.initialized {
-		r.snapshots[id-cFirstSnapshotID] = initSnapshot(time.Now(), extStartSN)
+		r.snapshots[id-cFirstSnapshotID] = initSnapshot(mono.UnixNano(), extStartSN)
 	}
 	return id
+}
+
+func (r *rtpStatsBase) UpdateFEC(
+	fecPackets uint64,
+	fecBytes uint64,
+	fecPacketsDiscarded uint64,
+	fecPacketsRecovered uint64,
+) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+
+	if r.endTime != 0 {
+		return
+	}
+
+	r.fecPackets += fecPackets
+	r.fecBytes += fecBytes
+	r.fecPacketsDiscarded += fecPacketsDiscarded
+	r.fecPacketsRecovered += fecPacketsRecovered
 }
 
 func (r *rtpStatsBase) UpdateFir(firCount uint32) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
-	if !r.endTime.IsZero() {
+	if r.endTime != 0 {
 		return
 	}
 
@@ -269,7 +393,7 @@ func (r *rtpStatsBase) UpdateFirTime() {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
-	if !r.endTime.IsZero() {
+	if r.endTime != 0 {
 		return
 	}
 
@@ -280,7 +404,7 @@ func (r *rtpStatsBase) UpdateKeyFrame(kfCount uint32) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
-	if !r.endTime.IsZero() {
+	if r.endTime != 0 {
 		return
 	}
 
@@ -288,11 +412,18 @@ func (r *rtpStatsBase) UpdateKeyFrame(kfCount uint32) {
 	r.lastKeyFrame = time.Now()
 }
 
+func (r *rtpStatsBase) KeyFrame() (uint32, time.Time) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+
+	return r.keyFrames, r.lastKeyFrame
+}
+
 func (r *rtpStatsBase) UpdateRtt(rtt uint32) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
-	if !r.endTime.IsZero() {
+	if r.endTime != 0 {
 		return
 	}
 
@@ -310,14 +441,19 @@ func (r *rtpStatsBase) UpdateRtt(rtt uint32) {
 }
 
 func (r *rtpStatsBase) GetRtt() uint32 {
-	r.lock.RLock()
-	defer r.lock.RUnlock()
+	r.lock.Lock()
+	defer r.lock.Unlock()
 
 	return r.rtt
 }
 
-func (r *rtpStatsBase) maybeAdjustFirstPacketTime(srData *livekit.RTCPSenderReportState, tsOffset uint64, extStartTS uint64) (err error, loggingFields []interface{}) {
-	if time.Since(r.startTime) > cFirstPacketTimeAdjustWindow {
+func (r *rtpStatsBase) maybeAdjustFirstPacketTime(
+	srData *livekit.RTCPSenderReportState,
+	tsOffset uint64,
+	extStartTS uint64,
+) (adjustment int64, loggingFields []any, err error) {
+	nowNano := mono.UnixNano()
+	if time.Duration(nowNano-r.startTime) > cFirstPacketTimeAdjustWindow {
 		return
 	}
 
@@ -327,48 +463,51 @@ func (r *rtpStatsBase) maybeAdjustFirstPacketTime(srData *livekit.RTCPSenderRepo
 	// abnormal delay (maybe due to pacing or maybe due to queuing
 	// in some network element along the way), push back first time
 	// to an earlier instance.
-	timeSinceReceive := time.Since(time.Unix(0, srData.AtAdjusted))
-	extNowTS := srData.RtpTimestampExt - tsOffset + uint64(timeSinceReceive.Nanoseconds()*int64(r.params.ClockRate)/1e9)
+	timeSinceReceive := time.Duration(nowNano - srData.AtAdjusted)
+	extNowTS := srData.RtpTimestampExt - tsOffset + r.rtpConverter.ToRTPExt(timeSinceReceive)
 	samplesDiff := int64(extNowTS - extStartTS)
 	if samplesDiff < 0 {
 		// out-of-order, skip
 		return
 	}
 
-	samplesDuration := time.Duration(float64(samplesDiff) / float64(r.params.ClockRate) * float64(time.Second))
-	timeSinceFirst := time.Since(time.Unix(0, r.firstTime))
+	samplesDuration := r.rtpConverter.ToDurationExt(uint64(samplesDiff))
+	timeSinceFirst := time.Duration(nowNano - r.firstTime)
 	now := r.firstTime + timeSinceFirst.Nanoseconds()
 	firstTime := now - samplesDuration.Nanoseconds()
-
-	getFields := func() []interface{} {
-		return []interface{}{
-			"startTime", r.startTime,
-			"nowTime", time.Unix(0, now),
-			"before", time.Unix(0, r.firstTime),
-			"after", time.Unix(0, firstTime),
-			"adjustment", time.Duration(r.firstTime - firstTime),
-			"extNowTS", extNowTS,
-			"extStartTS", extStartTS,
-			"srData", WrappedRTCPSenderReportStateLogger{srData},
-			"tsOffset", tsOffset,
-			"timeSinceReceive", timeSinceReceive,
-			"timeSinceFirst", timeSinceFirst,
-			"samplesDiff", samplesDiff,
-			"samplesDuration", samplesDuration,
-		}
-	}
+	adjustment = r.firstTime - firstTime
 
 	if firstTime < r.firstTime {
-		if r.firstTime-firstTime > cFirstPacketTimeAdjustThreshold {
+		if adjustment > cFirstPacketTimeAdjustThreshold {
 			err = errors.New("adjusting first packet time, too big, ignoring")
-			loggingFields = getFields()
+			loggingFields = r.firstPacketTimeAdjustLogFields(now, firstTime, adjustment, extNowTS, extStartTS, srData, tsOffset, timeSinceReceive, timeSinceFirst, samplesDuration, samplesDiff)
 		} else {
-			r.logger.Debugw("adjusting first packet time", getFields()...)
-			r.firstTimeAdjustment += time.Duration(r.firstTime - firstTime)
+			r.firstTimeAdjustment += time.Duration(adjustment)
+			r.logger.Debugw("adjusting first packet time", r.firstPacketTimeAdjustLogFields(now, firstTime, adjustment, extNowTS, extStartTS, srData, tsOffset, timeSinceReceive, timeSinceFirst, samplesDuration, samplesDiff)...)
 			r.firstTime = firstTime
 		}
 	}
+
 	return
+}
+
+func (r *rtpStatsBase) firstPacketTimeAdjustLogFields(now, firstTime int64, adjustment int64, extNowTS, extStartTS uint64, srData *livekit.RTCPSenderReportState, tsOffset uint64, timeSinceReceive, timeSinceFirst, samplesDuration time.Duration, samplesDiff int64) []any {
+	return []any{
+		"startTime", time.Unix(0, r.startTime),
+		"nowTime", time.Unix(0, now),
+		"before", time.Unix(0, r.firstTime),
+		"after", time.Unix(0, firstTime),
+		"adjustment", time.Duration(adjustment),
+		"firstTimeAdjustment", r.firstTimeAdjustment,
+		"extNowTS", extNowTS,
+		"extStartTS", extStartTS,
+		"srData", WrappedRTCPSenderReportStateLogger{srData},
+		"tsOffset", tsOffset,
+		"timeSinceReceive", timeSinceReceive,
+		"timeSinceFirst", timeSinceFirst,
+		"samplesDiff", samplesDiff,
+		"samplesDuration", samplesDuration,
+	}
 }
 
 func (r *rtpStatsBase) getPacketsSeenMinusPadding(extStartSN, extHighestSN uint64) uint64 {
@@ -388,9 +527,13 @@ func (r *rtpStatsBase) deltaInfo(
 	snapshotID uint32,
 	extStartSN uint64,
 	extHighestSN uint64,
-) (deltaInfo *RTPDeltaInfo, err error, loggingFields []interface{}) {
-	then, now := r.getAndResetSnapshot(snapshotID, extStartSN, extHighestSN)
-	if now == nil || then == nil {
+) (deltaInfo *RTPDeltaInfo, loggingFields []any, err error) {
+	if r.clockRate == 0 {
+		return
+	}
+
+	then, now, ok := r.getAndResetSnapshot(snapshotID, extStartSN, extHighestSN)
+	if !ok {
 		return
 	}
 
@@ -402,21 +545,24 @@ func (r *rtpStatsBase) deltaInfo(
 		packetsExpected = 0
 	}
 	if packetsExpected > cNumSequenceNumbers {
-		loggingFields = []interface{}{
-			"startSN", then.extStartSN,
-			"endSN", now.extStartSN,
+		loggingFields = []any{
+			"snapshotID", snapshotID,
+			"snapshotNow", now,
+			"snapshotThen", then,
+			"duration", time.Duration(endTime - startTime),
 			"packetsExpected", packetsExpected,
-			"startTime", startTime,
-			"endTime", endTime,
-			"duration", endTime.Sub(startTime),
 		}
 		err = errors.New("too many packets expected in delta")
 		return
 	}
 	if packetsExpected == 0 {
 		deltaInfo = &RTPDeltaInfo{
-			StartTime: startTime,
-			EndTime:   endTime,
+			StartTime:           time.Unix(0, startTime),
+			EndTime:             time.Unix(0, endTime),
+			FecPackets:          uint32(now.fecPackets - then.fecPackets),
+			FecBytes:            now.fecBytes - then.fecBytes,
+			FecPacketsDiscarded: uint32(now.fecPacketsDiscarded - then.fecPacketsDiscarded),
+			FecPacketsRecovered: uint32(now.fecPacketsRecovered - then.fecPacketsRecovered),
 		}
 		return
 	}
@@ -429,12 +575,14 @@ func (r *rtpStatsBase) deltaInfo(
 	// padding packets delta could be higher than expected due to out-of-order padding packets
 	packetsPadding := now.packetsPadding - then.packetsPadding
 	if packetsExpected < packetsPadding {
-		loggingFields = []interface{}{
+		loggingFields = []any{
+			"snapshotID", snapshotID,
+			"snapshotNow", now,
+			"snapshotThen", then,
+			"duration", time.Duration(endTime - startTime),
 			"packetsExpected", packetsExpected,
 			"packetsPadding", packetsPadding,
 			"packetsLost", packetsLost,
-			"startSequenceNumber", then.extStartSN,
-			"endSequenceNumber", now.extStartSN - 1,
 		}
 		err = errors.New("padding packets more than expected")
 		packetsExpected = 0
@@ -443,8 +591,8 @@ func (r *rtpStatsBase) deltaInfo(
 	}
 
 	deltaInfo = &RTPDeltaInfo{
-		StartTime:            startTime,
-		EndTime:              endTime,
+		StartTime:            time.Unix(0, startTime),
+		EndTime:              time.Unix(0, endTime),
 		Packets:              uint32(packetsExpected),
 		Bytes:                now.bytes - then.bytes,
 		HeaderBytes:          now.headerBytes - then.headerBytes,
@@ -454,11 +602,15 @@ func (r *rtpStatsBase) deltaInfo(
 		PacketsPadding:       uint32(packetsPadding),
 		BytesPadding:         now.bytesPadding - then.bytesPadding,
 		HeaderBytesPadding:   now.headerBytesPadding - then.headerBytesPadding,
+		FecPackets:           uint32(now.fecPackets - then.fecPackets),
+		FecBytes:             now.fecBytes - then.fecBytes,
+		FecPacketsDiscarded:  uint32(now.fecPacketsDiscarded - then.fecPacketsDiscarded),
+		FecPacketsRecovered:  uint32(now.fecPacketsRecovered - then.fecPacketsRecovered),
 		PacketsLost:          packetsLost,
 		PacketsOutOfOrder:    uint32(now.packetsOutOfOrder - then.packetsOutOfOrder),
 		Frames:               now.frames - then.frames,
 		RttMax:               then.maxRtt,
-		JitterMax:            then.maxJitter / float64(r.params.ClockRate) * 1e6,
+		JitterMax:            then.maxJitter / float64(r.clockRate) * 1e6,
 		Nacks:                now.nacks - then.nacks,
 		Plis:                 now.plis - then.plis,
 		Firs:                 now.firs - then.firs,
@@ -497,6 +649,12 @@ func (r *rtpStatsBase) marshalLogObject(
 	e.AddUint64("bytesPadding", r.bytesPadding)
 	e.AddFloat64("bitratePadding", float64(r.bytesPadding)*8.0/elapsedSeconds)
 	e.AddUint64("headerBytesPadding", r.headerBytesPadding)
+
+	e.AddUint64("fecPackets", r.fecPackets)
+	e.AddUint64("fecBytes", r.fecBytes)
+	e.AddUint64("fecPacketsDiscarded", r.fecPacketsDiscarded)
+	e.AddUint64("fecPacketsRecovered", r.fecPacketsRecovered)
+	e.AddUint64("packetsRepaired", r.packetsRepaired)
 
 	e.AddUint32("frames", r.frames)
 	e.AddFloat64("frameRate", float64(r.frames)/elapsedSeconds)
@@ -548,14 +706,24 @@ func (r *rtpStatsBase) toProto(
 	p.BitratePadding = float64(r.bytesPadding) * 8.0 / p.Duration
 	p.HeaderBytesPadding = r.headerBytesPadding
 
+	p.FecPackets = uint32(r.fecPackets)
+	p.FecBytes = r.fecBytes
+	p.FecPacketsDiscarded = uint32(r.fecPacketsDiscarded)
+	p.FecPacketsRecovered = uint32(r.fecPacketsRecovered)
+
+	p.FecPackets = uint32(r.fecPackets)
+	p.FecBytes = r.fecBytes
+	p.FecPacketsDiscarded = uint32(r.fecPacketsDiscarded)
+	p.FecPacketsRecovered = uint32(r.fecPacketsRecovered)
+
 	p.Frames = r.frames
 	p.FrameRate = float64(r.frames) / p.Duration
 
 	p.KeyFrames = r.keyFrames
 	p.LastKeyFrame = timestamppb.New(r.lastKeyFrame)
 
-	p.JitterCurrent = jitter / float64(r.params.ClockRate) * 1e6
-	p.JitterMax = maxJitter / float64(r.params.ClockRate) * 1e6
+	p.JitterCurrent = jitter / float64(r.clockRate) * 1e6
+	p.JitterMax = maxJitter / float64(r.clockRate) * 1e6
 
 	p.Firs = r.firs
 	p.LastFir = timestamppb.New(r.lastFir)
@@ -575,9 +743,9 @@ func (r *rtpStatsBase) updateJitter(ets uint64, packetTime int64) float64 {
 	//          p1f1 -> p1f2 -> p2f1
 	//       In this case, p2f1 (packet 2, frame 1) will still be used in jitter calculation
 	//       although it is the second packet of a frame because of out-of-order receival.
-	if r.lastJitterExtTimestamp != ets {
+	if r.lastJitterExtTimestamp != ets && r.clockRate != 0 {
 		timeSinceFirst := packetTime - r.firstTime
-		packetTimeRTP := uint64(timeSinceFirst * int64(r.params.ClockRate) / 1e9)
+		packetTimeRTP := r.rtpConverter.ToRTPExt(time.Duration(timeSinceFirst))
 		transit := packetTimeRTP - ets
 
 		if r.lastTransit != 0 {
@@ -591,10 +759,7 @@ func (r *rtpStatsBase) updateJitter(ets uint64, packetTime int64) float64 {
 			}
 
 			for i := uint32(0); i < r.nextSnapshotID-cFirstSnapshotID; i++ {
-				s := &r.snapshots[i]
-				if r.jitter > s.maxJitter {
-					s.maxJitter = r.jitter
-				}
+				r.snapshots[i].maybeUpdateMaxJitter(r.jitter)
 			}
 		}
 
@@ -604,9 +769,9 @@ func (r *rtpStatsBase) updateJitter(ets uint64, packetTime int64) float64 {
 	return r.jitter
 }
 
-func (r *rtpStatsBase) getAndResetSnapshot(snapshotID uint32, extStartSN uint64, extHighestSN uint64) (*snapshot, *snapshot) {
-	if !r.initialized {
-		return nil, nil
+func (r *rtpStatsBase) getAndResetSnapshot(snapshotID uint32, extStartSN uint64, extHighestSN uint64) (snapshot, snapshot, bool) {
+	if !r.initialized || snapshotID < cFirstSnapshotID {
+		return snapshot{}, snapshot{}, false
 	}
 
 	idx := snapshotID - cFirstSnapshotID
@@ -617,9 +782,9 @@ func (r *rtpStatsBase) getAndResetSnapshot(snapshotID uint32, extStartSN uint64,
 	}
 
 	// snapshot now
-	now := r.getSnapshot(time.Now(), extHighestSN+1)
+	now := r.getSnapshot(mono.UnixNano(), extHighestSN+1)
 	r.snapshots[idx] = now
-	return &then, &now
+	return then, now, true
 }
 
 func (r *rtpStatsBase) getDrift(extStartTS, extHighestTS uint64) (
@@ -629,21 +794,20 @@ func (r *rtpStatsBase) getDrift(extStartTS, extHighestTS uint64) (
 	rebasedReportDrift *livekit.RTPDrift,
 ) {
 	if r.firstTime != 0 {
-		elapsed := r.highestTime - r.firstTime
+		elapsed := time.Duration(r.highestTime - r.firstTime)
 		rtpClockTicks := extHighestTS - extStartTS
-		driftSamples := int64(rtpClockTicks - uint64(elapsed*int64(r.params.ClockRate)/1e9))
+		driftSamples := int64(rtpClockTicks - r.rtpConverter.ToRTPExt(elapsed))
 		if elapsed > 0 {
-			elapsedSeconds := time.Duration(elapsed).Seconds()
 			packetDrift = &livekit.RTPDrift{
 				StartTime:      timestamppb.New(time.Unix(0, r.firstTime)),
 				EndTime:        timestamppb.New(time.Unix(0, r.highestTime)),
-				Duration:       elapsedSeconds,
+				Duration:       elapsed.Seconds(),
 				StartTimestamp: extStartTS,
 				EndTimestamp:   extHighestTS,
 				RtpClockTicks:  rtpClockTicks,
 				DriftSamples:   driftSamples,
-				DriftMs:        (float64(driftSamples) * 1000) / float64(r.params.ClockRate),
-				ClockRate:      float64(rtpClockTicks) / elapsedSeconds,
+				DriftMs:        (float64(driftSamples) * 1000) / float64(r.clockRate),
+				ClockRate:      float64(rtpClockTicks) / elapsed.Seconds(),
 			}
 		}
 	}
@@ -651,25 +815,27 @@ func (r *rtpStatsBase) getDrift(extStartTS, extHighestTS uint64) (
 	if r.srFirst != nil && r.srNewest != nil && r.srFirst.RtpTimestamp != r.srNewest.RtpTimestamp {
 		rtpClockTicks := r.srNewest.RtpTimestampExt - r.srFirst.RtpTimestampExt
 
-		elapsed := mediatransportutil.NtpTime(r.srNewest.NtpTimestamp).Time().Sub(mediatransportutil.NtpTime(r.srFirst.NtpTimestamp).Time())
+		srFirstTime := mediatransportutil.NtpTime(r.srFirst.NtpTimestamp).Time()
+		srNewestTime := mediatransportutil.NtpTime(r.srNewest.NtpTimestamp).Time()
+		elapsed := srNewestTime.Sub(srFirstTime)
 		if elapsed.Seconds() > 0.0 {
-			driftSamples := int64(rtpClockTicks - uint64(elapsed.Nanoseconds()*int64(r.params.ClockRate)/1e9))
+			driftSamples := int64(rtpClockTicks - r.rtpConverter.ToRTPExt(elapsed))
 			ntpReportDrift = &livekit.RTPDrift{
-				StartTime:      timestamppb.New(mediatransportutil.NtpTime(r.srFirst.NtpTimestamp).Time()),
-				EndTime:        timestamppb.New(mediatransportutil.NtpTime(r.srNewest.NtpTimestamp).Time()),
+				StartTime:      timestamppb.New(srFirstTime),
+				EndTime:        timestamppb.New(srNewestTime),
 				Duration:       elapsed.Seconds(),
 				StartTimestamp: r.srFirst.RtpTimestampExt,
 				EndTimestamp:   r.srNewest.RtpTimestampExt,
 				RtpClockTicks:  rtpClockTicks,
 				DriftSamples:   driftSamples,
-				DriftMs:        (float64(driftSamples) * 1000) / float64(r.params.ClockRate),
+				DriftMs:        (float64(driftSamples) * 1000) / float64(r.clockRate),
 				ClockRate:      float64(rtpClockTicks) / elapsed.Seconds(),
 			}
 		}
 
 		elapsed = time.Duration(r.srNewest.At - r.srFirst.At)
 		if elapsed.Seconds() > 0.0 {
-			driftSamples := int64(rtpClockTicks - uint64(elapsed.Nanoseconds()*int64(r.params.ClockRate)/1e9))
+			driftSamples := int64(rtpClockTicks - r.rtpConverter.ToRTPExt(elapsed))
 			receivedReportDrift = &livekit.RTPDrift{
 				StartTime:      timestamppb.New(time.Unix(0, r.srFirst.At)),
 				EndTime:        timestamppb.New(time.Unix(0, r.srNewest.At)),
@@ -678,14 +844,14 @@ func (r *rtpStatsBase) getDrift(extStartTS, extHighestTS uint64) (
 				EndTimestamp:   r.srNewest.RtpTimestampExt,
 				RtpClockTicks:  rtpClockTicks,
 				DriftSamples:   driftSamples,
-				DriftMs:        (float64(driftSamples) * 1000) / float64(r.params.ClockRate),
+				DriftMs:        (float64(driftSamples) * 1000) / float64(r.clockRate),
 				ClockRate:      float64(rtpClockTicks) / elapsed.Seconds(),
 			}
 		}
 
 		elapsed = time.Duration(r.srNewest.AtAdjusted - r.srFirst.AtAdjusted)
 		if elapsed.Seconds() > 0.0 {
-			driftSamples := int64(rtpClockTicks - uint64(elapsed.Nanoseconds()*int64(r.params.ClockRate)/1e9))
+			driftSamples := int64(rtpClockTicks - r.rtpConverter.ToRTPExt(elapsed))
 			rebasedReportDrift = &livekit.RTPDrift{
 				StartTime:      timestamppb.New(time.Unix(0, r.srFirst.AtAdjusted)),
 				EndTime:        timestamppb.New(time.Unix(0, r.srNewest.AtAdjusted)),
@@ -694,7 +860,7 @@ func (r *rtpStatsBase) getDrift(extStartTS, extHighestTS uint64) (
 				EndTimestamp:   r.srNewest.RtpTimestampExt,
 				RtpClockTicks:  rtpClockTicks,
 				DriftSamples:   driftSamples,
-				DriftMs:        (float64(driftSamples) * 1000) / float64(r.params.ClockRate),
+				DriftMs:        (float64(driftSamples) * 1000) / float64(r.clockRate),
 				ClockRate:      float64(rtpClockTicks) / elapsed.Seconds(),
 			}
 		}
@@ -715,7 +881,7 @@ func (r *rtpStatsBase) updateGapHistogram(gap int) {
 	}
 }
 
-func (r *rtpStatsBase) getSnapshot(startTime time.Time, extStartSN uint64) snapshot {
+func (r *rtpStatsBase) getSnapshot(startTime int64, extStartSN uint64) snapshot {
 	return snapshot{
 		snapshotLite:         r.getSnapshotLite(startTime, extStartSN),
 		headerBytes:          r.headerBytes,
@@ -725,6 +891,11 @@ func (r *rtpStatsBase) getSnapshot(startTime time.Time, extStartSN uint64) snaps
 		packetsPadding:       r.packetsPadding,
 		bytesPadding:         r.bytesPadding,
 		headerBytesPadding:   r.headerBytesPadding,
+		fecPackets:           r.fecPackets,
+		fecBytes:             r.fecBytes,
+		fecPacketsDiscarded:  r.fecPacketsDiscarded,
+		fecPacketsRecovered:  r.fecPacketsRecovered,
+		packetsRepaired:      r.packetsRepaired,
 		frames:               r.frames,
 		plis:                 r.plis,
 		firs:                 r.firs,
@@ -735,7 +906,7 @@ func (r *rtpStatsBase) getSnapshot(startTime time.Time, extStartSN uint64) snaps
 
 // ----------------------------------
 
-func initSnapshot(startTime time.Time, extStartSN uint64) snapshot {
+func initSnapshot(startTime int64, extStartSN uint64) snapshot {
 	return snapshot{
 		snapshotLite: initSnapshotLite(startTime, extStartSN),
 	}
@@ -750,8 +921,8 @@ func AggregateRTPDeltaInfo(deltaInfoList []*RTPDeltaInfo) *RTPDeltaInfo {
 		return nil
 	}
 
-	startTime := time.Time{}
-	endTime := time.Time{}
+	startTime := int64(0)
+	endTime := int64(0)
 
 	packets := uint32(0)
 	bytes := uint64(0)
@@ -764,6 +935,11 @@ func AggregateRTPDeltaInfo(deltaInfoList []*RTPDeltaInfo) *RTPDeltaInfo {
 	packetsPadding := uint32(0)
 	bytesPadding := uint64(0)
 	headerBytesPadding := uint64(0)
+
+	fecPackets := uint32(0)
+	fecBytes := uint64(0)
+	fecPacketsDiscarded := uint32(0)
+	fecPacketsRecovered := uint32(0)
 
 	packetsLost := uint32(0)
 	packetsMissing := uint32(0)
@@ -783,12 +959,12 @@ func AggregateRTPDeltaInfo(deltaInfoList []*RTPDeltaInfo) *RTPDeltaInfo {
 			continue
 		}
 
-		if startTime.IsZero() || startTime.After(deltaInfo.StartTime) {
-			startTime = deltaInfo.StartTime
+		if startTime == 0 || startTime > deltaInfo.StartTime.UnixNano() {
+			startTime = deltaInfo.StartTime.UnixNano()
 		}
 
-		if endTime.IsZero() || endTime.Before(deltaInfo.EndTime) {
-			endTime = deltaInfo.EndTime
+		if endTime == 0 || endTime < deltaInfo.EndTime.UnixNano() {
+			endTime = deltaInfo.EndTime.UnixNano()
 		}
 
 		packets += deltaInfo.Packets
@@ -802,6 +978,11 @@ func AggregateRTPDeltaInfo(deltaInfoList []*RTPDeltaInfo) *RTPDeltaInfo {
 		packetsPadding += deltaInfo.PacketsPadding
 		bytesPadding += deltaInfo.BytesPadding
 		headerBytesPadding += deltaInfo.HeaderBytesPadding
+
+		fecPackets += deltaInfo.FecPackets
+		fecBytes += deltaInfo.FecBytes
+		fecPacketsDiscarded += deltaInfo.FecPacketsDiscarded
+		fecPacketsRecovered += deltaInfo.FecPacketsRecovered
 
 		packetsLost += deltaInfo.PacketsLost
 		packetsMissing += deltaInfo.PacketsMissing
@@ -821,13 +1002,13 @@ func AggregateRTPDeltaInfo(deltaInfoList []*RTPDeltaInfo) *RTPDeltaInfo {
 		plis += deltaInfo.Plis
 		firs += deltaInfo.Firs
 	}
-	if startTime.IsZero() || endTime.IsZero() {
+	if startTime == 0 || endTime == 0 {
 		return nil
 	}
 
 	return &RTPDeltaInfo{
-		StartTime:            startTime,
-		EndTime:              endTime,
+		StartTime:            time.Unix(0, startTime),
+		EndTime:              time.Unix(0, endTime),
 		Packets:              packets,
 		Bytes:                bytes,
 		HeaderBytes:          headerBytes,
@@ -837,6 +1018,10 @@ func AggregateRTPDeltaInfo(deltaInfoList []*RTPDeltaInfo) *RTPDeltaInfo {
 		PacketsPadding:       packetsPadding,
 		BytesPadding:         bytesPadding,
 		HeaderBytesPadding:   headerBytesPadding,
+		FecPackets:           fecPackets,
+		FecBytes:             fecBytes,
+		FecPacketsDiscarded:  fecPacketsDiscarded,
+		FecPacketsRecovered:  fecPacketsRecovered,
 		PacketsLost:          packetsLost,
 		PacketsMissing:       packetsMissing,
 		PacketsOutOfOrder:    packetsOutOfOrder,
@@ -847,6 +1032,68 @@ func AggregateRTPDeltaInfo(deltaInfoList []*RTPDeltaInfo) *RTPDeltaInfo {
 		Plis:                 plis,
 		Firs:                 firs,
 	}
+}
+
+func ReconcileRTPStatsWithRTX(primaryStats *livekit.RTPStats, rtxStats *livekit.RTPStats) *livekit.RTPStats {
+	if primaryStats == nil || rtxStats == nil {
+		return primaryStats
+	}
+
+	primaryStats.PacketsDuplicate += rtxStats.Packets
+	primaryStats.PacketDuplicateRate = float64(primaryStats.PacketsDuplicate) / primaryStats.Duration
+
+	primaryStats.BytesDuplicate += rtxStats.Bytes
+	primaryStats.HeaderBytesDuplicate += rtxStats.HeaderBytes
+	primaryStats.BitrateDuplicate = float64(primaryStats.BytesDuplicate) * 8.0 / primaryStats.Duration
+
+	primaryStats.PacketsPadding += rtxStats.PacketsPadding
+	primaryStats.PacketPaddingRate = float64(primaryStats.PacketsPadding) / primaryStats.Duration
+
+	primaryStats.BytesPadding += rtxStats.BytesPadding
+	primaryStats.HeaderBytesPadding += rtxStats.HeaderBytesPadding
+	primaryStats.BitratePadding = float64(primaryStats.BytesPadding) * 8.0 / primaryStats.Duration
+
+	// RTX non-padding packets are responses to NACKs, that should discount packets lost,
+	lossAdjustment := rtxStats.Packets - rtxStats.PacketsLost - primaryStats.NackRepeated
+	if int32(lossAdjustment) < 0 {
+		lossAdjustment = 0
+	}
+	if lossAdjustment >= primaryStats.PacketsLost {
+		primaryStats.PacketsLost = 0
+	} else {
+		primaryStats.PacketsLost -= lossAdjustment
+	}
+	primaryStats.PacketLossRate = float64(primaryStats.PacketsLost) / primaryStats.Duration
+	primaryStats.PacketLossPercentage = float32(primaryStats.PacketsLost) / float32(primaryStats.Packets+primaryStats.PacketsPadding+primaryStats.PacketsLost) * 100.0
+	return primaryStats
+}
+
+func ReconcileRTPDeltaInfoWithRTX(primaryDeltaInfo *RTPDeltaInfo, rtxDeltaInfo *RTPDeltaInfo) *RTPDeltaInfo {
+	if primaryDeltaInfo == nil || rtxDeltaInfo == nil {
+		return primaryDeltaInfo
+	}
+
+	primaryDeltaInfo.PacketsDuplicate += rtxDeltaInfo.Packets
+
+	primaryDeltaInfo.BytesDuplicate += rtxDeltaInfo.Bytes
+	primaryDeltaInfo.HeaderBytesDuplicate += rtxDeltaInfo.HeaderBytes
+
+	primaryDeltaInfo.PacketsPadding += rtxDeltaInfo.PacketsPadding
+
+	primaryDeltaInfo.BytesPadding += rtxDeltaInfo.BytesPadding
+	primaryDeltaInfo.HeaderBytesPadding += rtxDeltaInfo.HeaderBytesPadding
+
+	// RTX non-padding packets are responses to NACKs, that should discount packets lost
+	lossAdjustment := rtxDeltaInfo.Packets - rtxDeltaInfo.PacketsLost - primaryDeltaInfo.NackRepeated
+	if int32(lossAdjustment) < 0 {
+		lossAdjustment = 0
+	}
+	if lossAdjustment >= primaryDeltaInfo.PacketsLost {
+		primaryDeltaInfo.PacketsLost = 0
+	} else {
+		primaryDeltaInfo.PacketsLost -= lossAdjustment
+	}
+	return primaryDeltaInfo
 }
 
 // -------------------------------------------------------------------

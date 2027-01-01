@@ -19,8 +19,10 @@ import (
 	"sync"
 	"time"
 
+	act "github.com/livekit/livekit-server/pkg/sfu/rtpextension/abscapturetime"
 	"github.com/livekit/livekit-server/pkg/sfu/utils"
 	"github.com/livekit/protocol/logger"
+	"go.uber.org/zap/zapcore"
 )
 
 const (
@@ -29,33 +31,23 @@ const (
 	maxAck               = 3
 )
 
-func btoi(b bool) int {
-	if b {
-		return 1
-	}
-
-	return 0
-}
-
-func itob(i int) bool {
-	return i != 0
-}
-
 type packetMeta struct {
 	// Original extended sequence number from stream.
 	// The original extended sequence number is used to find the original
 	// packet from publisher
 	sourceSeqNo uint64
+	// Cache identity must survive metadata snapshots held across a restart.
+	sourceStreamGeneration uint64
 	// Modified sequence number after offset.
 	// This sequence number is used for the associated
 	// down track, is modified according the offsets, and
 	// must not be shared
 	targetSeqNo uint16
+	// Modified marker
+	marker bool
 	// Modified timestamp for current associated
 	// down track.
 	timestamp uint32
-	// Modified marker
-	marker bool
 	// The last time this packet was nack requested.
 	// Sometimes clients request the same packet more than once, so keep
 	// track of the requested packets helps to avoid writing multiple times
@@ -76,13 +68,50 @@ type packetMeta struct {
 	ddBytesSize  uint8
 	ddBytesSlice []byte
 	// abs-capture-time of packet
-	actBytes []byte
+	actBytes     [act.MaxSize]byte
+	actBytesSize uint8
+	// number of packet trailer bytes stripped when the packet was forwarded
+	trailerStripped uint8
+}
+
+func (pm packetMeta) MarshalLogObject(e zapcore.ObjectEncoder) error {
+	e.AddUint64("sourceSeqNo", pm.sourceSeqNo)
+	e.AddUint64("sourceStreamGeneration", pm.sourceStreamGeneration)
+	e.AddUint16("targetSeqNo", pm.targetSeqNo)
+	e.AddInt8("layer", pm.layer)
+	e.AddUint8("nacked", pm.nacked)
+	e.AddUint8("numCodecBytesIn", pm.numCodecBytesIn)
+	if len(pm.codecBytesSlice) != 0 {
+		e.AddInt("codecBytesSlice", len(pm.codecBytesSlice))
+	} else {
+		e.AddUint8("numCodecBytesOut", pm.numCodecBytesOut)
+	}
+	if len(pm.ddBytesSlice) != 0 {
+		e.AddInt("ddBytesSlice", len(pm.ddBytesSlice))
+	} else {
+		e.AddUint8("ddBytesSize", pm.ddBytesSize)
+	}
+	if pm.actBytesSize != 0 {
+		e.AddUint8("actBytes", pm.actBytesSize)
+	}
+	if pm.trailerStripped != 0 {
+		e.AddUint8("trailerStripped", pm.trailerStripped)
+	}
+	return nil
 }
 
 type extPacketMeta struct {
 	packetMeta
 	extSequenceNumber uint64
 	extTimestamp      uint64
+	slot              int
+}
+
+func (epm extPacketMeta) MarshalLogObject(e zapcore.ObjectEncoder) error {
+	e.AddObject("packetMeta", epm.packetMeta)
+	e.AddUint64("extSequenceNumber", epm.extSequenceNumber)
+	e.AddUint64("extTimestamp", epm.extTimestamp)
+	return nil
 }
 
 // Sequencer stores the packet sequence received by the down track
@@ -102,6 +131,10 @@ type sequencer struct {
 }
 
 func newSequencer(size int, maybeSparse bool, logger logger.Logger) *sequencer {
+	if size == 0 {
+		return nil
+	}
+
 	s := &sequencer{
 		size:      size,
 		startTime: time.Now().UnixNano(),
@@ -127,6 +160,26 @@ func (s *sequencer) setRTT(rtt uint32) {
 	}
 }
 
+// flush discards all recorded packet metadata. It must be called on a stream restart: the
+// metadata maps outgoing sequence numbers to source packets in the receiver's bucket, and a
+// restart resyncs that bucket, so retransmitting against stale metadata would send the wrong
+// packet (or read past the re-read payload). After flush, NACKs for pre-restart packets are
+// ignored until the sequencer is re-initialized by the next push.
+func (s *sequencer) flush() {
+	s.Lock()
+	defer s.Unlock()
+
+	s.initialized = false
+	s.extStartSN = 0
+	s.extHighestSN = 0
+	s.extHighestTS = 0
+	s.snOffset = 0
+	clear(s.meta)
+	if s.snRangeMap != nil {
+		s.snRangeMap = utils.NewRangeMap[uint64, uint64]((s.size + 1) / 2)
+	}
+}
+
 func (s *sequencer) push(
 	packetTime int64,
 	extIncomingSN, extModifiedSN uint64,
@@ -137,6 +190,8 @@ func (s *sequencer) push(
 	numCodecBytesIn int,
 	ddBytes []byte,
 	actBytes []byte,
+	trailerStripped int,
+	sourceStreamGeneration uint64,
 ) {
 	s.Lock()
 	defer s.Unlock()
@@ -199,13 +254,15 @@ func (s *sequencer) push(
 
 	slot := extModifiedSNAdjusted % uint64(s.size)
 	s.meta[slot] = packetMeta{
-		sourceSeqNo:     extIncomingSN,
-		targetSeqNo:     uint16(extModifiedSN),
-		timestamp:       uint32(extModifiedTS),
-		marker:          marker,
-		layer:           layer,
-		numCodecBytesIn: uint8(numCodecBytesIn),
-		lastNack:        s.getRefTime(packetTime), // delay retransmissions after the original transmission
+		sourceSeqNo:            extIncomingSN,
+		sourceStreamGeneration: sourceStreamGeneration,
+		targetSeqNo:            uint16(extModifiedSN),
+		timestamp:              uint32(extModifiedTS),
+		marker:                 marker,
+		layer:                  layer,
+		numCodecBytesIn:        uint8(numCodecBytesIn),
+		trailerStripped:        uint8(trailerStripped),
+		lastNack:               s.getRefTime(packetTime), // delay retransmissions after the original transmission
 	}
 	pm := &s.meta[slot]
 
@@ -223,7 +280,7 @@ func (s *sequencer) push(
 		copy(pm.ddBytes[:pm.ddBytesSize], ddBytes)
 	}
 
-	pm.actBytes = append([]byte{}, actBytes...)
+	pm.actBytesSize = uint8(copy(pm.actBytes[:], actBytes))
 
 	if extModifiedSN > s.extHighestSN {
 		s.extHighestSN = extModifiedSN
@@ -257,20 +314,20 @@ func (s *sequencer) pushPadding(extStartSNInclusive uint64, extEndSNInclusive ui
 		}
 
 		// if exclusion range is before what has already been sequenced, invalidate exclusion range slots
-		for sn := extStartSNInclusive; sn != extEndSNInclusive+1; sn++ {
-			diff := int64(sn - s.extHighestSN)
+		for esn := extStartSNInclusive; esn != extEndSNInclusive+1; esn++ {
+			diff := int64(esn - s.extHighestSN)
 			if diff >= 0 || diff < -int64(s.size) {
 				// too old OR too new (too new should not happen, just be safe)
 				continue
 			}
 
-			snOffset, err := s.snRangeMap.GetValue(sn)
+			snOffset, err := s.snRangeMap.GetValue(esn)
 			if err != nil {
-				s.logger.Errorw("could not get sequence number offset", err, "sn", sn)
+				s.logger.Errorw("could not get sequence number offset", err, "sn", esn)
 				continue
 			}
 
-			slot := (sn - snOffset) % uint64(s.size)
+			slot := (esn - snOffset) % uint64(s.size)
 			s.invalidateSlot(int(slot))
 		}
 		return
@@ -346,15 +403,77 @@ func (s *sequencer) getExtPacketMetas(seqNo []uint16) []extPacketMeta {
 				packetMeta:        *meta,
 				extSequenceNumber: extSN,
 				extTimestamp:      extTS,
+				slot:              int(slot),
 			}
 			epm.codecBytesSlice = append([]byte{}, meta.codecBytesSlice...)
 			epm.ddBytesSlice = append([]byte{}, meta.ddBytesSlice...)
-			epm.actBytes = append([]byte{}, meta.actBytes...)
 			extPacketMetas = append(extPacketMetas, epm)
 		}
 	}
 
 	return extPacketMetas
+}
+
+// unmarkNacked reverts the NACK count getExtPacketMetas added for packets that were not
+// retransmitted, so they do not run into maxAck. lastNack stays, so a repeat NACK inside the
+// duplicate window is still ignored.
+func (s *sequencer) unmarkNacked(epms []extPacketMeta) {
+	s.Lock()
+	defer s.Unlock()
+
+	for i := range epms {
+		meta := &s.meta[epms[i].slot]
+		// skip if the slot holds a newer packet, or a newer NACK marked it again
+		if meta.targetSeqNo != epms[i].targetSeqNo || meta.lastNack != epms[i].lastNack || meta.nacked == 0 {
+			continue
+		}
+		meta.nacked--
+	}
+}
+
+func (s *sequencer) lookupExtPacketMeta(extSN uint64) *extPacketMeta {
+	s.Lock()
+	defer s.Unlock()
+
+	if !s.initialized {
+		return nil
+	}
+
+	snOffset := uint64(0)
+	var err error
+	if s.snRangeMap != nil {
+		snOffset, err = s.snRangeMap.GetValue(extSN)
+		if err != nil {
+			return nil
+		}
+	}
+
+	extSNAdjusted := extSN - snOffset
+	extHighestSNAdjusted := s.extHighestSN - s.snOffset
+	if extHighestSNAdjusted-extSNAdjusted >= uint64(s.size) {
+		// too old
+		return nil
+	}
+
+	slot := extSNAdjusted % uint64(s.size)
+	meta := &s.meta[slot]
+	if s.isInvalidSlot(int(slot)) {
+		// invalid slot access could happen if padding packets exclusion range could not be recorded
+		return nil
+	}
+
+	extTS := uint64(meta.timestamp) + (s.extHighestTS & 0xFFFF_FFFF_0000_0000)
+	if meta.timestamp > uint32(s.extHighestTS) {
+		extTS -= (1 << 32)
+	}
+	epm := extPacketMeta{
+		packetMeta:        *meta,
+		extSequenceNumber: extSN,
+		extTimestamp:      extTS,
+	}
+	epm.codecBytesSlice = append([]byte{}, meta.codecBytesSlice...)
+	epm.ddBytesSlice = append([]byte{}, meta.ddBytesSlice...)
+	return &epm
 }
 
 func (s *sequencer) getRefTime(at int64) uint32 {

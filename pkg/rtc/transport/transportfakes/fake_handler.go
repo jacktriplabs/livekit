@@ -5,112 +5,184 @@ import (
 	"sync"
 
 	"github.com/livekit/livekit-server/pkg/rtc/transport"
+	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu/streamallocator"
 	"github.com/livekit/protocol/livekit"
-	webrtc "github.com/pion/webrtc/v3"
+	webrtc "github.com/pion/webrtc/v4"
 )
 
 type FakeHandler struct {
-	OnAnswerStub        func(webrtc.SessionDescription) error
+	OnAnswerStub        func(webrtc.SessionDescription, uint32, map[string]string) error
 	onAnswerMutex       sync.RWMutex
-	onAnswerArgsForCall []struct {
-		arg1 webrtc.SessionDescription
-	}
-	onAnswerReturns struct {
+	onAnswerArgsForCall []FakeHandlerOnAnswerArgs
+	onAnswerReturns     struct {
 		result1 error
 	}
 	onAnswerReturnsOnCall map[int]struct {
 		result1 error
 	}
-	OnDataPacketStub        func(livekit.DataPacket_Kind, []byte)
-	onDataPacketMutex       sync.RWMutex
-	onDataPacketArgsForCall []struct {
-		arg1 livekit.DataPacket_Kind
-		arg2 []byte
-	}
-	OnDataSendErrorStub        func(error)
-	onDataSendErrorMutex       sync.RWMutex
-	onDataSendErrorArgsForCall []struct {
-		arg1 error
-	}
-	OnFailedStub        func(bool)
-	onFailedMutex       sync.RWMutex
-	onFailedArgsForCall []struct {
-		arg1 bool
-	}
-	OnFullyEstablishedStub        func()
-	onFullyEstablishedMutex       sync.RWMutex
-	onFullyEstablishedArgsForCall []struct {
-	}
-	OnICECandidateStub        func(*webrtc.ICECandidate, livekit.SignalTarget) error
-	onICECandidateMutex       sync.RWMutex
-	onICECandidateArgsForCall []struct {
-		arg1 *webrtc.ICECandidate
-		arg2 livekit.SignalTarget
-	}
-	onICECandidateReturns struct {
+	OnDataMessageStub                 func(livekit.DataPacket_Kind, []byte)
+	onDataMessageMutex                sync.RWMutex
+	onDataMessageArgsForCall          []FakeHandlerOnDataMessageArgs
+	OnDataMessageUnlabeledStub        func([]byte)
+	onDataMessageUnlabeledMutex       sync.RWMutex
+	onDataMessageUnlabeledArgsForCall []FakeHandlerOnDataMessageUnlabeledArgs
+	OnDataSendErrorStub               func(error)
+	onDataSendErrorMutex              sync.RWMutex
+	onDataSendErrorArgsForCall        []FakeHandlerOnDataSendErrorArgs
+	OnDataTrackMessageStub            func([]byte, int64)
+	onDataTrackMessageMutex           sync.RWMutex
+	onDataTrackMessageArgsForCall     []FakeHandlerOnDataTrackMessageArgs
+	OnFailedStub                      func(bool, *types.ICEConnectionInfo)
+	onFailedMutex                     sync.RWMutex
+	onFailedArgsForCall               []FakeHandlerOnFailedArgs
+	OnFullyEstablishedStub            func()
+	onFullyEstablishedMutex           sync.RWMutex
+	onFullyEstablishedArgsForCall     []struct{}
+	OnICECandidateStub                func(*webrtc.ICECandidate, livekit.SignalTarget) error
+	onICECandidateMutex               sync.RWMutex
+	onICECandidateArgsForCall         []FakeHandlerOnICECandidateArgs
+	onICECandidateReturns             struct {
 		result1 error
 	}
 	onICECandidateReturnsOnCall map[int]struct {
 		result1 error
 	}
-	OnInitialConnectedStub        func()
-	onInitialConnectedMutex       sync.RWMutex
-	onInitialConnectedArgsForCall []struct {
-	}
-	OnNegotiationFailedStub        func()
-	onNegotiationFailedMutex       sync.RWMutex
-	onNegotiationFailedArgsForCall []struct {
-	}
+	OnInitialConnectedStub               func()
+	onInitialConnectedMutex              sync.RWMutex
+	onInitialConnectedArgsForCall        []struct{}
+	OnNegotiationFailedStub              func()
+	onNegotiationFailedMutex             sync.RWMutex
+	onNegotiationFailedArgsForCall       []struct{}
 	OnNegotiationStateChangedStub        func(transport.NegotiationState)
 	onNegotiationStateChangedMutex       sync.RWMutex
-	onNegotiationStateChangedArgsForCall []struct {
-		arg1 transport.NegotiationState
-	}
-	OnOfferStub        func(webrtc.SessionDescription) error
-	onOfferMutex       sync.RWMutex
-	onOfferArgsForCall []struct {
-		arg1 webrtc.SessionDescription
-	}
-	onOfferReturns struct {
+	onNegotiationStateChangedArgsForCall []FakeHandlerOnNegotiationStateChangedArgs
+	OnOfferStub                          func(webrtc.SessionDescription, uint32, map[string]string) error
+	onOfferMutex                         sync.RWMutex
+	onOfferArgsForCall                   []FakeHandlerOnOfferArgs
+	onOfferReturns                       struct {
 		result1 error
 	}
 	onOfferReturnsOnCall map[int]struct {
 		result1 error
 	}
-	OnStreamStateChangeStub        func(*streamallocator.StreamStateUpdate) error
-	onStreamStateChangeMutex       sync.RWMutex
-	onStreamStateChangeArgsForCall []struct {
-		arg1 *streamallocator.StreamStateUpdate
-	}
-	onStreamStateChangeReturns struct {
+	OnSetRemoteDescriptionOfferStub        func()
+	onSetRemoteDescriptionOfferMutex       sync.RWMutex
+	onSetRemoteDescriptionOfferArgsForCall []struct{}
+	OnStreamStateChangeStub                func(*streamallocator.StreamStateUpdate) error
+	onStreamStateChangeMutex               sync.RWMutex
+	onStreamStateChangeArgsForCall         []FakeHandlerOnStreamStateChangeArgs
+	onStreamStateChangeReturns             struct {
 		result1 error
 	}
 	onStreamStateChangeReturnsOnCall map[int]struct {
 		result1 error
 	}
-	OnTrackStub        func(*webrtc.TrackRemote, *webrtc.RTPReceiver)
-	onTrackMutex       sync.RWMutex
-	onTrackArgsForCall []struct {
-		arg1 *webrtc.TrackRemote
-		arg2 *webrtc.RTPReceiver
+	OnSubscribedTrackCodecUnmatchedStub        func(livekit.TrackID)
+	onSubscribedTrackCodecUnmatchedMutex       sync.RWMutex
+	onSubscribedTrackCodecUnmatchedArgsForCall []FakeHandlerOnSubscribedTrackCodecUnmatchedArgs
+	OnTrackStub                                func(*webrtc.TrackRemote, *webrtc.RTPReceiver)
+	onTrackMutex                               sync.RWMutex
+	onTrackArgsForCall                         []FakeHandlerOnTrackArgs
+	OnUnmatchedMediaStub                       func(uint32, uint32) error
+	onUnmatchedMediaMutex                      sync.RWMutex
+	onUnmatchedMediaArgsForCall                []FakeHandlerOnUnmatchedMediaArgs
+	onUnmatchedMediaReturns                    struct {
+		result1 error
+	}
+	onUnmatchedMediaReturnsOnCall map[int]struct {
+		result1 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
 }
 
-func (fake *FakeHandler) OnAnswer(arg1 webrtc.SessionDescription) error {
+// FakeHandlerOnAnswerArgs holds the arguments of one call to OnAnswer.
+type FakeHandlerOnAnswerArgs struct {
+	Arg1 webrtc.SessionDescription
+	Arg2 uint32
+	Arg3 map[string]string
+}
+
+// FakeHandlerOnDataMessageArgs holds the arguments of one call to OnDataMessage.
+type FakeHandlerOnDataMessageArgs struct {
+	Arg1 livekit.DataPacket_Kind
+	Arg2 []byte
+}
+
+// FakeHandlerOnDataMessageUnlabeledArgs holds the arguments of one call to OnDataMessageUnlabeled.
+type FakeHandlerOnDataMessageUnlabeledArgs struct {
+	Arg1 []byte
+}
+
+// FakeHandlerOnDataSendErrorArgs holds the arguments of one call to OnDataSendError.
+type FakeHandlerOnDataSendErrorArgs struct {
+	Arg1 error
+}
+
+// FakeHandlerOnDataTrackMessageArgs holds the arguments of one call to OnDataTrackMessage.
+type FakeHandlerOnDataTrackMessageArgs struct {
+	Arg1 []byte
+	Arg2 int64
+}
+
+// FakeHandlerOnFailedArgs holds the arguments of one call to OnFailed.
+type FakeHandlerOnFailedArgs struct {
+	Arg1 bool
+	Arg2 *types.ICEConnectionInfo
+}
+
+// FakeHandlerOnICECandidateArgs holds the arguments of one call to OnICECandidate.
+type FakeHandlerOnICECandidateArgs struct {
+	Arg1 *webrtc.ICECandidate
+	Arg2 livekit.SignalTarget
+}
+
+// FakeHandlerOnNegotiationStateChangedArgs holds the arguments of one call to OnNegotiationStateChanged.
+type FakeHandlerOnNegotiationStateChangedArgs struct {
+	Arg1 transport.NegotiationState
+}
+
+// FakeHandlerOnOfferArgs holds the arguments of one call to OnOffer.
+type FakeHandlerOnOfferArgs struct {
+	Arg1 webrtc.SessionDescription
+	Arg2 uint32
+	Arg3 map[string]string
+}
+
+// FakeHandlerOnStreamStateChangeArgs holds the arguments of one call to OnStreamStateChange.
+type FakeHandlerOnStreamStateChangeArgs struct {
+	Arg1 *streamallocator.StreamStateUpdate
+}
+
+// FakeHandlerOnSubscribedTrackCodecUnmatchedArgs holds the arguments of one call to OnSubscribedTrackCodecUnmatched.
+type FakeHandlerOnSubscribedTrackCodecUnmatchedArgs struct {
+	Arg1 livekit.TrackID
+}
+
+// FakeHandlerOnTrackArgs holds the arguments of one call to OnTrack.
+type FakeHandlerOnTrackArgs struct {
+	Arg1 *webrtc.TrackRemote
+	Arg2 *webrtc.RTPReceiver
+}
+
+// FakeHandlerOnUnmatchedMediaArgs holds the arguments of one call to OnUnmatchedMedia.
+type FakeHandlerOnUnmatchedMediaArgs struct {
+	Arg1 uint32
+	Arg2 uint32
+}
+
+func (fake *FakeHandler) OnAnswer(arg1 webrtc.SessionDescription, arg2 uint32, arg3 map[string]string) error {
 	fake.onAnswerMutex.Lock()
 	ret, specificReturn := fake.onAnswerReturnsOnCall[len(fake.onAnswerArgsForCall)]
-	fake.onAnswerArgsForCall = append(fake.onAnswerArgsForCall, struct {
-		arg1 webrtc.SessionDescription
-	}{arg1})
+	fake.onAnswerArgsForCall = append(fake.onAnswerArgsForCall, FakeHandlerOnAnswerArgs{arg1, arg2, arg3})
 	stub := fake.OnAnswerStub
 	fakeReturns := fake.onAnswerReturns
-	fake.recordInvocation("OnAnswer", []interface{}{arg1})
+	fake.recordInvocation("OnAnswer", []interface{}{arg1, arg2, arg3})
 	fake.onAnswerMutex.Unlock()
 	if stub != nil {
-		return stub(arg1)
+		return stub(arg1, arg2, arg3)
 	}
 	if specificReturn {
 		return ret.result1
@@ -124,17 +196,25 @@ func (fake *FakeHandler) OnAnswerCallCount() int {
 	return len(fake.onAnswerArgsForCall)
 }
 
-func (fake *FakeHandler) OnAnswerCalls(stub func(webrtc.SessionDescription) error) {
+func (fake *FakeHandler) OnAnswerCalls(stub func(webrtc.SessionDescription, uint32, map[string]string) error) {
 	fake.onAnswerMutex.Lock()
 	defer fake.onAnswerMutex.Unlock()
 	fake.OnAnswerStub = stub
 }
 
-func (fake *FakeHandler) OnAnswerArgsForCall(i int) webrtc.SessionDescription {
+func (fake *FakeHandler) OnAnswerArgsForCall(i int) (webrtc.SessionDescription, uint32, map[string]string) {
 	fake.onAnswerMutex.RLock()
 	defer fake.onAnswerMutex.RUnlock()
 	argsForCall := fake.onAnswerArgsForCall[i]
-	return argsForCall.arg1
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeHandler) OnAnswerArgs() []FakeHandlerOnAnswerArgs {
+	fake.onAnswerMutex.RLock()
+	defer fake.onAnswerMutex.RUnlock()
+	args := make([]FakeHandlerOnAnswerArgs, len(fake.onAnswerArgsForCall))
+	copy(args, fake.onAnswerArgsForCall)
+	return args
 }
 
 func (fake *FakeHandler) OnAnswerReturns(result1 error) {
@@ -160,54 +240,100 @@ func (fake *FakeHandler) OnAnswerReturnsOnCall(i int, result1 error) {
 	}{result1}
 }
 
-func (fake *FakeHandler) OnDataPacket(arg1 livekit.DataPacket_Kind, arg2 []byte) {
+func (fake *FakeHandler) OnDataMessage(arg1 livekit.DataPacket_Kind, arg2 []byte) {
 	var arg2Copy []byte
 	if arg2 != nil {
 		arg2Copy = make([]byte, len(arg2))
 		copy(arg2Copy, arg2)
 	}
-	fake.onDataPacketMutex.Lock()
-	fake.onDataPacketArgsForCall = append(fake.onDataPacketArgsForCall, struct {
-		arg1 livekit.DataPacket_Kind
-		arg2 []byte
-	}{arg1, arg2Copy})
-	stub := fake.OnDataPacketStub
-	fake.recordInvocation("OnDataPacket", []interface{}{arg1, arg2Copy})
-	fake.onDataPacketMutex.Unlock()
+	fake.onDataMessageMutex.Lock()
+	fake.onDataMessageArgsForCall = append(fake.onDataMessageArgsForCall, FakeHandlerOnDataMessageArgs{arg1, arg2Copy})
+	stub := fake.OnDataMessageStub
+	fake.recordInvocation("OnDataMessage", []interface{}{arg1, arg2Copy})
+	fake.onDataMessageMutex.Unlock()
 	if stub != nil {
-		fake.OnDataPacketStub(arg1, arg2)
+		stub(arg1, arg2)
 	}
 }
 
-func (fake *FakeHandler) OnDataPacketCallCount() int {
-	fake.onDataPacketMutex.RLock()
-	defer fake.onDataPacketMutex.RUnlock()
-	return len(fake.onDataPacketArgsForCall)
+func (fake *FakeHandler) OnDataMessageCallCount() int {
+	fake.onDataMessageMutex.RLock()
+	defer fake.onDataMessageMutex.RUnlock()
+	return len(fake.onDataMessageArgsForCall)
 }
 
-func (fake *FakeHandler) OnDataPacketCalls(stub func(livekit.DataPacket_Kind, []byte)) {
-	fake.onDataPacketMutex.Lock()
-	defer fake.onDataPacketMutex.Unlock()
-	fake.OnDataPacketStub = stub
+func (fake *FakeHandler) OnDataMessageCalls(stub func(livekit.DataPacket_Kind, []byte)) {
+	fake.onDataMessageMutex.Lock()
+	defer fake.onDataMessageMutex.Unlock()
+	fake.OnDataMessageStub = stub
 }
 
-func (fake *FakeHandler) OnDataPacketArgsForCall(i int) (livekit.DataPacket_Kind, []byte) {
-	fake.onDataPacketMutex.RLock()
-	defer fake.onDataPacketMutex.RUnlock()
-	argsForCall := fake.onDataPacketArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+func (fake *FakeHandler) OnDataMessageArgsForCall(i int) (livekit.DataPacket_Kind, []byte) {
+	fake.onDataMessageMutex.RLock()
+	defer fake.onDataMessageMutex.RUnlock()
+	argsForCall := fake.onDataMessageArgsForCall[i]
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeHandler) OnDataMessageArgs() []FakeHandlerOnDataMessageArgs {
+	fake.onDataMessageMutex.RLock()
+	defer fake.onDataMessageMutex.RUnlock()
+	args := make([]FakeHandlerOnDataMessageArgs, len(fake.onDataMessageArgsForCall))
+	copy(args, fake.onDataMessageArgsForCall)
+	return args
+}
+
+func (fake *FakeHandler) OnDataMessageUnlabeled(arg1 []byte) {
+	var arg1Copy []byte
+	if arg1 != nil {
+		arg1Copy = make([]byte, len(arg1))
+		copy(arg1Copy, arg1)
+	}
+	fake.onDataMessageUnlabeledMutex.Lock()
+	fake.onDataMessageUnlabeledArgsForCall = append(fake.onDataMessageUnlabeledArgsForCall, FakeHandlerOnDataMessageUnlabeledArgs{arg1Copy})
+	stub := fake.OnDataMessageUnlabeledStub
+	fake.recordInvocation("OnDataMessageUnlabeled", []interface{}{arg1Copy})
+	fake.onDataMessageUnlabeledMutex.Unlock()
+	if stub != nil {
+		stub(arg1)
+	}
+}
+
+func (fake *FakeHandler) OnDataMessageUnlabeledCallCount() int {
+	fake.onDataMessageUnlabeledMutex.RLock()
+	defer fake.onDataMessageUnlabeledMutex.RUnlock()
+	return len(fake.onDataMessageUnlabeledArgsForCall)
+}
+
+func (fake *FakeHandler) OnDataMessageUnlabeledCalls(stub func([]byte)) {
+	fake.onDataMessageUnlabeledMutex.Lock()
+	defer fake.onDataMessageUnlabeledMutex.Unlock()
+	fake.OnDataMessageUnlabeledStub = stub
+}
+
+func (fake *FakeHandler) OnDataMessageUnlabeledArgsForCall(i int) []byte {
+	fake.onDataMessageUnlabeledMutex.RLock()
+	defer fake.onDataMessageUnlabeledMutex.RUnlock()
+	argsForCall := fake.onDataMessageUnlabeledArgsForCall[i]
+	return argsForCall.Arg1
+}
+
+func (fake *FakeHandler) OnDataMessageUnlabeledArgs() []FakeHandlerOnDataMessageUnlabeledArgs {
+	fake.onDataMessageUnlabeledMutex.RLock()
+	defer fake.onDataMessageUnlabeledMutex.RUnlock()
+	args := make([]FakeHandlerOnDataMessageUnlabeledArgs, len(fake.onDataMessageUnlabeledArgsForCall))
+	copy(args, fake.onDataMessageUnlabeledArgsForCall)
+	return args
 }
 
 func (fake *FakeHandler) OnDataSendError(arg1 error) {
 	fake.onDataSendErrorMutex.Lock()
-	fake.onDataSendErrorArgsForCall = append(fake.onDataSendErrorArgsForCall, struct {
-		arg1 error
-	}{arg1})
+	fake.onDataSendErrorArgsForCall = append(fake.onDataSendErrorArgsForCall, FakeHandlerOnDataSendErrorArgs{arg1})
 	stub := fake.OnDataSendErrorStub
 	fake.recordInvocation("OnDataSendError", []interface{}{arg1})
 	fake.onDataSendErrorMutex.Unlock()
 	if stub != nil {
-		fake.OnDataSendErrorStub(arg1)
+		stub(arg1)
 	}
 }
 
@@ -227,19 +353,68 @@ func (fake *FakeHandler) OnDataSendErrorArgsForCall(i int) error {
 	fake.onDataSendErrorMutex.RLock()
 	defer fake.onDataSendErrorMutex.RUnlock()
 	argsForCall := fake.onDataSendErrorArgsForCall[i]
-	return argsForCall.arg1
+	return argsForCall.Arg1
 }
 
-func (fake *FakeHandler) OnFailed(arg1 bool) {
+func (fake *FakeHandler) OnDataSendErrorArgs() []FakeHandlerOnDataSendErrorArgs {
+	fake.onDataSendErrorMutex.RLock()
+	defer fake.onDataSendErrorMutex.RUnlock()
+	args := make([]FakeHandlerOnDataSendErrorArgs, len(fake.onDataSendErrorArgsForCall))
+	copy(args, fake.onDataSendErrorArgsForCall)
+	return args
+}
+
+func (fake *FakeHandler) OnDataTrackMessage(arg1 []byte, arg2 int64) {
+	var arg1Copy []byte
+	if arg1 != nil {
+		arg1Copy = make([]byte, len(arg1))
+		copy(arg1Copy, arg1)
+	}
+	fake.onDataTrackMessageMutex.Lock()
+	fake.onDataTrackMessageArgsForCall = append(fake.onDataTrackMessageArgsForCall, FakeHandlerOnDataTrackMessageArgs{arg1Copy, arg2})
+	stub := fake.OnDataTrackMessageStub
+	fake.recordInvocation("OnDataTrackMessage", []interface{}{arg1Copy, arg2})
+	fake.onDataTrackMessageMutex.Unlock()
+	if stub != nil {
+		stub(arg1, arg2)
+	}
+}
+
+func (fake *FakeHandler) OnDataTrackMessageCallCount() int {
+	fake.onDataTrackMessageMutex.RLock()
+	defer fake.onDataTrackMessageMutex.RUnlock()
+	return len(fake.onDataTrackMessageArgsForCall)
+}
+
+func (fake *FakeHandler) OnDataTrackMessageCalls(stub func([]byte, int64)) {
+	fake.onDataTrackMessageMutex.Lock()
+	defer fake.onDataTrackMessageMutex.Unlock()
+	fake.OnDataTrackMessageStub = stub
+}
+
+func (fake *FakeHandler) OnDataTrackMessageArgsForCall(i int) ([]byte, int64) {
+	fake.onDataTrackMessageMutex.RLock()
+	defer fake.onDataTrackMessageMutex.RUnlock()
+	argsForCall := fake.onDataTrackMessageArgsForCall[i]
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeHandler) OnDataTrackMessageArgs() []FakeHandlerOnDataTrackMessageArgs {
+	fake.onDataTrackMessageMutex.RLock()
+	defer fake.onDataTrackMessageMutex.RUnlock()
+	args := make([]FakeHandlerOnDataTrackMessageArgs, len(fake.onDataTrackMessageArgsForCall))
+	copy(args, fake.onDataTrackMessageArgsForCall)
+	return args
+}
+
+func (fake *FakeHandler) OnFailed(arg1 bool, arg2 *types.ICEConnectionInfo) {
 	fake.onFailedMutex.Lock()
-	fake.onFailedArgsForCall = append(fake.onFailedArgsForCall, struct {
-		arg1 bool
-	}{arg1})
+	fake.onFailedArgsForCall = append(fake.onFailedArgsForCall, FakeHandlerOnFailedArgs{arg1, arg2})
 	stub := fake.OnFailedStub
-	fake.recordInvocation("OnFailed", []interface{}{arg1})
+	fake.recordInvocation("OnFailed", []interface{}{arg1, arg2})
 	fake.onFailedMutex.Unlock()
 	if stub != nil {
-		fake.OnFailedStub(arg1)
+		stub(arg1, arg2)
 	}
 }
 
@@ -249,28 +424,35 @@ func (fake *FakeHandler) OnFailedCallCount() int {
 	return len(fake.onFailedArgsForCall)
 }
 
-func (fake *FakeHandler) OnFailedCalls(stub func(bool)) {
+func (fake *FakeHandler) OnFailedCalls(stub func(bool, *types.ICEConnectionInfo)) {
 	fake.onFailedMutex.Lock()
 	defer fake.onFailedMutex.Unlock()
 	fake.OnFailedStub = stub
 }
 
-func (fake *FakeHandler) OnFailedArgsForCall(i int) bool {
+func (fake *FakeHandler) OnFailedArgsForCall(i int) (bool, *types.ICEConnectionInfo) {
 	fake.onFailedMutex.RLock()
 	defer fake.onFailedMutex.RUnlock()
 	argsForCall := fake.onFailedArgsForCall[i]
-	return argsForCall.arg1
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeHandler) OnFailedArgs() []FakeHandlerOnFailedArgs {
+	fake.onFailedMutex.RLock()
+	defer fake.onFailedMutex.RUnlock()
+	args := make([]FakeHandlerOnFailedArgs, len(fake.onFailedArgsForCall))
+	copy(args, fake.onFailedArgsForCall)
+	return args
 }
 
 func (fake *FakeHandler) OnFullyEstablished() {
 	fake.onFullyEstablishedMutex.Lock()
-	fake.onFullyEstablishedArgsForCall = append(fake.onFullyEstablishedArgsForCall, struct {
-	}{})
+	fake.onFullyEstablishedArgsForCall = append(fake.onFullyEstablishedArgsForCall, struct{}{})
 	stub := fake.OnFullyEstablishedStub
 	fake.recordInvocation("OnFullyEstablished", []interface{}{})
 	fake.onFullyEstablishedMutex.Unlock()
 	if stub != nil {
-		fake.OnFullyEstablishedStub()
+		stub()
 	}
 }
 
@@ -289,10 +471,7 @@ func (fake *FakeHandler) OnFullyEstablishedCalls(stub func()) {
 func (fake *FakeHandler) OnICECandidate(arg1 *webrtc.ICECandidate, arg2 livekit.SignalTarget) error {
 	fake.onICECandidateMutex.Lock()
 	ret, specificReturn := fake.onICECandidateReturnsOnCall[len(fake.onICECandidateArgsForCall)]
-	fake.onICECandidateArgsForCall = append(fake.onICECandidateArgsForCall, struct {
-		arg1 *webrtc.ICECandidate
-		arg2 livekit.SignalTarget
-	}{arg1, arg2})
+	fake.onICECandidateArgsForCall = append(fake.onICECandidateArgsForCall, FakeHandlerOnICECandidateArgs{arg1, arg2})
 	stub := fake.OnICECandidateStub
 	fakeReturns := fake.onICECandidateReturns
 	fake.recordInvocation("OnICECandidate", []interface{}{arg1, arg2})
@@ -322,7 +501,15 @@ func (fake *FakeHandler) OnICECandidateArgsForCall(i int) (*webrtc.ICECandidate,
 	fake.onICECandidateMutex.RLock()
 	defer fake.onICECandidateMutex.RUnlock()
 	argsForCall := fake.onICECandidateArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeHandler) OnICECandidateArgs() []FakeHandlerOnICECandidateArgs {
+	fake.onICECandidateMutex.RLock()
+	defer fake.onICECandidateMutex.RUnlock()
+	args := make([]FakeHandlerOnICECandidateArgs, len(fake.onICECandidateArgsForCall))
+	copy(args, fake.onICECandidateArgsForCall)
+	return args
 }
 
 func (fake *FakeHandler) OnICECandidateReturns(result1 error) {
@@ -350,13 +537,12 @@ func (fake *FakeHandler) OnICECandidateReturnsOnCall(i int, result1 error) {
 
 func (fake *FakeHandler) OnInitialConnected() {
 	fake.onInitialConnectedMutex.Lock()
-	fake.onInitialConnectedArgsForCall = append(fake.onInitialConnectedArgsForCall, struct {
-	}{})
+	fake.onInitialConnectedArgsForCall = append(fake.onInitialConnectedArgsForCall, struct{}{})
 	stub := fake.OnInitialConnectedStub
 	fake.recordInvocation("OnInitialConnected", []interface{}{})
 	fake.onInitialConnectedMutex.Unlock()
 	if stub != nil {
-		fake.OnInitialConnectedStub()
+		stub()
 	}
 }
 
@@ -374,13 +560,12 @@ func (fake *FakeHandler) OnInitialConnectedCalls(stub func()) {
 
 func (fake *FakeHandler) OnNegotiationFailed() {
 	fake.onNegotiationFailedMutex.Lock()
-	fake.onNegotiationFailedArgsForCall = append(fake.onNegotiationFailedArgsForCall, struct {
-	}{})
+	fake.onNegotiationFailedArgsForCall = append(fake.onNegotiationFailedArgsForCall, struct{}{})
 	stub := fake.OnNegotiationFailedStub
 	fake.recordInvocation("OnNegotiationFailed", []interface{}{})
 	fake.onNegotiationFailedMutex.Unlock()
 	if stub != nil {
-		fake.OnNegotiationFailedStub()
+		stub()
 	}
 }
 
@@ -398,14 +583,12 @@ func (fake *FakeHandler) OnNegotiationFailedCalls(stub func()) {
 
 func (fake *FakeHandler) OnNegotiationStateChanged(arg1 transport.NegotiationState) {
 	fake.onNegotiationStateChangedMutex.Lock()
-	fake.onNegotiationStateChangedArgsForCall = append(fake.onNegotiationStateChangedArgsForCall, struct {
-		arg1 transport.NegotiationState
-	}{arg1})
+	fake.onNegotiationStateChangedArgsForCall = append(fake.onNegotiationStateChangedArgsForCall, FakeHandlerOnNegotiationStateChangedArgs{arg1})
 	stub := fake.OnNegotiationStateChangedStub
 	fake.recordInvocation("OnNegotiationStateChanged", []interface{}{arg1})
 	fake.onNegotiationStateChangedMutex.Unlock()
 	if stub != nil {
-		fake.OnNegotiationStateChangedStub(arg1)
+		stub(arg1)
 	}
 }
 
@@ -425,21 +608,27 @@ func (fake *FakeHandler) OnNegotiationStateChangedArgsForCall(i int) transport.N
 	fake.onNegotiationStateChangedMutex.RLock()
 	defer fake.onNegotiationStateChangedMutex.RUnlock()
 	argsForCall := fake.onNegotiationStateChangedArgsForCall[i]
-	return argsForCall.arg1
+	return argsForCall.Arg1
 }
 
-func (fake *FakeHandler) OnOffer(arg1 webrtc.SessionDescription) error {
+func (fake *FakeHandler) OnNegotiationStateChangedArgs() []FakeHandlerOnNegotiationStateChangedArgs {
+	fake.onNegotiationStateChangedMutex.RLock()
+	defer fake.onNegotiationStateChangedMutex.RUnlock()
+	args := make([]FakeHandlerOnNegotiationStateChangedArgs, len(fake.onNegotiationStateChangedArgsForCall))
+	copy(args, fake.onNegotiationStateChangedArgsForCall)
+	return args
+}
+
+func (fake *FakeHandler) OnOffer(arg1 webrtc.SessionDescription, arg2 uint32, arg3 map[string]string) error {
 	fake.onOfferMutex.Lock()
 	ret, specificReturn := fake.onOfferReturnsOnCall[len(fake.onOfferArgsForCall)]
-	fake.onOfferArgsForCall = append(fake.onOfferArgsForCall, struct {
-		arg1 webrtc.SessionDescription
-	}{arg1})
+	fake.onOfferArgsForCall = append(fake.onOfferArgsForCall, FakeHandlerOnOfferArgs{arg1, arg2, arg3})
 	stub := fake.OnOfferStub
 	fakeReturns := fake.onOfferReturns
-	fake.recordInvocation("OnOffer", []interface{}{arg1})
+	fake.recordInvocation("OnOffer", []interface{}{arg1, arg2, arg3})
 	fake.onOfferMutex.Unlock()
 	if stub != nil {
-		return stub(arg1)
+		return stub(arg1, arg2, arg3)
 	}
 	if specificReturn {
 		return ret.result1
@@ -453,17 +642,25 @@ func (fake *FakeHandler) OnOfferCallCount() int {
 	return len(fake.onOfferArgsForCall)
 }
 
-func (fake *FakeHandler) OnOfferCalls(stub func(webrtc.SessionDescription) error) {
+func (fake *FakeHandler) OnOfferCalls(stub func(webrtc.SessionDescription, uint32, map[string]string) error) {
 	fake.onOfferMutex.Lock()
 	defer fake.onOfferMutex.Unlock()
 	fake.OnOfferStub = stub
 }
 
-func (fake *FakeHandler) OnOfferArgsForCall(i int) webrtc.SessionDescription {
+func (fake *FakeHandler) OnOfferArgsForCall(i int) (webrtc.SessionDescription, uint32, map[string]string) {
 	fake.onOfferMutex.RLock()
 	defer fake.onOfferMutex.RUnlock()
 	argsForCall := fake.onOfferArgsForCall[i]
-	return argsForCall.arg1
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeHandler) OnOfferArgs() []FakeHandlerOnOfferArgs {
+	fake.onOfferMutex.RLock()
+	defer fake.onOfferMutex.RUnlock()
+	args := make([]FakeHandlerOnOfferArgs, len(fake.onOfferArgsForCall))
+	copy(args, fake.onOfferArgsForCall)
+	return args
 }
 
 func (fake *FakeHandler) OnOfferReturns(result1 error) {
@@ -489,12 +686,33 @@ func (fake *FakeHandler) OnOfferReturnsOnCall(i int, result1 error) {
 	}{result1}
 }
 
+func (fake *FakeHandler) OnSetRemoteDescriptionOffer() {
+	fake.onSetRemoteDescriptionOfferMutex.Lock()
+	fake.onSetRemoteDescriptionOfferArgsForCall = append(fake.onSetRemoteDescriptionOfferArgsForCall, struct{}{})
+	stub := fake.OnSetRemoteDescriptionOfferStub
+	fake.recordInvocation("OnSetRemoteDescriptionOffer", []interface{}{})
+	fake.onSetRemoteDescriptionOfferMutex.Unlock()
+	if stub != nil {
+		stub()
+	}
+}
+
+func (fake *FakeHandler) OnSetRemoteDescriptionOfferCallCount() int {
+	fake.onSetRemoteDescriptionOfferMutex.RLock()
+	defer fake.onSetRemoteDescriptionOfferMutex.RUnlock()
+	return len(fake.onSetRemoteDescriptionOfferArgsForCall)
+}
+
+func (fake *FakeHandler) OnSetRemoteDescriptionOfferCalls(stub func()) {
+	fake.onSetRemoteDescriptionOfferMutex.Lock()
+	defer fake.onSetRemoteDescriptionOfferMutex.Unlock()
+	fake.OnSetRemoteDescriptionOfferStub = stub
+}
+
 func (fake *FakeHandler) OnStreamStateChange(arg1 *streamallocator.StreamStateUpdate) error {
 	fake.onStreamStateChangeMutex.Lock()
 	ret, specificReturn := fake.onStreamStateChangeReturnsOnCall[len(fake.onStreamStateChangeArgsForCall)]
-	fake.onStreamStateChangeArgsForCall = append(fake.onStreamStateChangeArgsForCall, struct {
-		arg1 *streamallocator.StreamStateUpdate
-	}{arg1})
+	fake.onStreamStateChangeArgsForCall = append(fake.onStreamStateChangeArgsForCall, FakeHandlerOnStreamStateChangeArgs{arg1})
 	stub := fake.OnStreamStateChangeStub
 	fakeReturns := fake.onStreamStateChangeReturns
 	fake.recordInvocation("OnStreamStateChange", []interface{}{arg1})
@@ -524,7 +742,15 @@ func (fake *FakeHandler) OnStreamStateChangeArgsForCall(i int) *streamallocator.
 	fake.onStreamStateChangeMutex.RLock()
 	defer fake.onStreamStateChangeMutex.RUnlock()
 	argsForCall := fake.onStreamStateChangeArgsForCall[i]
-	return argsForCall.arg1
+	return argsForCall.Arg1
+}
+
+func (fake *FakeHandler) OnStreamStateChangeArgs() []FakeHandlerOnStreamStateChangeArgs {
+	fake.onStreamStateChangeMutex.RLock()
+	defer fake.onStreamStateChangeMutex.RUnlock()
+	args := make([]FakeHandlerOnStreamStateChangeArgs, len(fake.onStreamStateChangeArgsForCall))
+	copy(args, fake.onStreamStateChangeArgsForCall)
+	return args
 }
 
 func (fake *FakeHandler) OnStreamStateChangeReturns(result1 error) {
@@ -550,17 +776,52 @@ func (fake *FakeHandler) OnStreamStateChangeReturnsOnCall(i int, result1 error) 
 	}{result1}
 }
 
+func (fake *FakeHandler) OnSubscribedTrackCodecUnmatched(arg1 livekit.TrackID) {
+	fake.onSubscribedTrackCodecUnmatchedMutex.Lock()
+	fake.onSubscribedTrackCodecUnmatchedArgsForCall = append(fake.onSubscribedTrackCodecUnmatchedArgsForCall, FakeHandlerOnSubscribedTrackCodecUnmatchedArgs{arg1})
+	stub := fake.OnSubscribedTrackCodecUnmatchedStub
+	fake.recordInvocation("OnSubscribedTrackCodecUnmatched", []interface{}{arg1})
+	fake.onSubscribedTrackCodecUnmatchedMutex.Unlock()
+	if stub != nil {
+		stub(arg1)
+	}
+}
+
+func (fake *FakeHandler) OnSubscribedTrackCodecUnmatchedCallCount() int {
+	fake.onSubscribedTrackCodecUnmatchedMutex.RLock()
+	defer fake.onSubscribedTrackCodecUnmatchedMutex.RUnlock()
+	return len(fake.onSubscribedTrackCodecUnmatchedArgsForCall)
+}
+
+func (fake *FakeHandler) OnSubscribedTrackCodecUnmatchedCalls(stub func(livekit.TrackID)) {
+	fake.onSubscribedTrackCodecUnmatchedMutex.Lock()
+	defer fake.onSubscribedTrackCodecUnmatchedMutex.Unlock()
+	fake.OnSubscribedTrackCodecUnmatchedStub = stub
+}
+
+func (fake *FakeHandler) OnSubscribedTrackCodecUnmatchedArgsForCall(i int) livekit.TrackID {
+	fake.onSubscribedTrackCodecUnmatchedMutex.RLock()
+	defer fake.onSubscribedTrackCodecUnmatchedMutex.RUnlock()
+	argsForCall := fake.onSubscribedTrackCodecUnmatchedArgsForCall[i]
+	return argsForCall.Arg1
+}
+
+func (fake *FakeHandler) OnSubscribedTrackCodecUnmatchedArgs() []FakeHandlerOnSubscribedTrackCodecUnmatchedArgs {
+	fake.onSubscribedTrackCodecUnmatchedMutex.RLock()
+	defer fake.onSubscribedTrackCodecUnmatchedMutex.RUnlock()
+	args := make([]FakeHandlerOnSubscribedTrackCodecUnmatchedArgs, len(fake.onSubscribedTrackCodecUnmatchedArgsForCall))
+	copy(args, fake.onSubscribedTrackCodecUnmatchedArgsForCall)
+	return args
+}
+
 func (fake *FakeHandler) OnTrack(arg1 *webrtc.TrackRemote, arg2 *webrtc.RTPReceiver) {
 	fake.onTrackMutex.Lock()
-	fake.onTrackArgsForCall = append(fake.onTrackArgsForCall, struct {
-		arg1 *webrtc.TrackRemote
-		arg2 *webrtc.RTPReceiver
-	}{arg1, arg2})
+	fake.onTrackArgsForCall = append(fake.onTrackArgsForCall, FakeHandlerOnTrackArgs{arg1, arg2})
 	stub := fake.OnTrackStub
 	fake.recordInvocation("OnTrack", []interface{}{arg1, arg2})
 	fake.onTrackMutex.Unlock()
 	if stub != nil {
-		fake.OnTrackStub(arg1, arg2)
+		stub(arg1, arg2)
 	}
 }
 
@@ -580,36 +841,87 @@ func (fake *FakeHandler) OnTrackArgsForCall(i int) (*webrtc.TrackRemote, *webrtc
 	fake.onTrackMutex.RLock()
 	defer fake.onTrackMutex.RUnlock()
 	argsForCall := fake.onTrackArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeHandler) OnTrackArgs() []FakeHandlerOnTrackArgs {
+	fake.onTrackMutex.RLock()
+	defer fake.onTrackMutex.RUnlock()
+	args := make([]FakeHandlerOnTrackArgs, len(fake.onTrackArgsForCall))
+	copy(args, fake.onTrackArgsForCall)
+	return args
+}
+
+func (fake *FakeHandler) OnUnmatchedMedia(arg1 uint32, arg2 uint32) error {
+	fake.onUnmatchedMediaMutex.Lock()
+	ret, specificReturn := fake.onUnmatchedMediaReturnsOnCall[len(fake.onUnmatchedMediaArgsForCall)]
+	fake.onUnmatchedMediaArgsForCall = append(fake.onUnmatchedMediaArgsForCall, FakeHandlerOnUnmatchedMediaArgs{arg1, arg2})
+	stub := fake.OnUnmatchedMediaStub
+	fakeReturns := fake.onUnmatchedMediaReturns
+	fake.recordInvocation("OnUnmatchedMedia", []interface{}{arg1, arg2})
+	fake.onUnmatchedMediaMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeHandler) OnUnmatchedMediaCallCount() int {
+	fake.onUnmatchedMediaMutex.RLock()
+	defer fake.onUnmatchedMediaMutex.RUnlock()
+	return len(fake.onUnmatchedMediaArgsForCall)
+}
+
+func (fake *FakeHandler) OnUnmatchedMediaCalls(stub func(uint32, uint32) error) {
+	fake.onUnmatchedMediaMutex.Lock()
+	defer fake.onUnmatchedMediaMutex.Unlock()
+	fake.OnUnmatchedMediaStub = stub
+}
+
+func (fake *FakeHandler) OnUnmatchedMediaArgsForCall(i int) (uint32, uint32) {
+	fake.onUnmatchedMediaMutex.RLock()
+	defer fake.onUnmatchedMediaMutex.RUnlock()
+	argsForCall := fake.onUnmatchedMediaArgsForCall[i]
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeHandler) OnUnmatchedMediaArgs() []FakeHandlerOnUnmatchedMediaArgs {
+	fake.onUnmatchedMediaMutex.RLock()
+	defer fake.onUnmatchedMediaMutex.RUnlock()
+	args := make([]FakeHandlerOnUnmatchedMediaArgs, len(fake.onUnmatchedMediaArgsForCall))
+	copy(args, fake.onUnmatchedMediaArgsForCall)
+	return args
+}
+
+func (fake *FakeHandler) OnUnmatchedMediaReturns(result1 error) {
+	fake.onUnmatchedMediaMutex.Lock()
+	defer fake.onUnmatchedMediaMutex.Unlock()
+	fake.OnUnmatchedMediaStub = nil
+	fake.onUnmatchedMediaReturns = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeHandler) OnUnmatchedMediaReturnsOnCall(i int, result1 error) {
+	fake.onUnmatchedMediaMutex.Lock()
+	defer fake.onUnmatchedMediaMutex.Unlock()
+	fake.OnUnmatchedMediaStub = nil
+	if fake.onUnmatchedMediaReturnsOnCall == nil {
+		fake.onUnmatchedMediaReturnsOnCall = make(map[int]struct {
+			result1 error
+		})
+	}
+	fake.onUnmatchedMediaReturnsOnCall[i] = struct {
+		result1 error
+	}{result1}
 }
 
 func (fake *FakeHandler) Invocations() map[string][][]interface{} {
 	fake.invocationsMutex.RLock()
 	defer fake.invocationsMutex.RUnlock()
-	fake.onAnswerMutex.RLock()
-	defer fake.onAnswerMutex.RUnlock()
-	fake.onDataPacketMutex.RLock()
-	defer fake.onDataPacketMutex.RUnlock()
-	fake.onDataSendErrorMutex.RLock()
-	defer fake.onDataSendErrorMutex.RUnlock()
-	fake.onFailedMutex.RLock()
-	defer fake.onFailedMutex.RUnlock()
-	fake.onFullyEstablishedMutex.RLock()
-	defer fake.onFullyEstablishedMutex.RUnlock()
-	fake.onICECandidateMutex.RLock()
-	defer fake.onICECandidateMutex.RUnlock()
-	fake.onInitialConnectedMutex.RLock()
-	defer fake.onInitialConnectedMutex.RUnlock()
-	fake.onNegotiationFailedMutex.RLock()
-	defer fake.onNegotiationFailedMutex.RUnlock()
-	fake.onNegotiationStateChangedMutex.RLock()
-	defer fake.onNegotiationStateChangedMutex.RUnlock()
-	fake.onOfferMutex.RLock()
-	defer fake.onOfferMutex.RUnlock()
-	fake.onStreamStateChangeMutex.RLock()
-	defer fake.onStreamStateChangeMutex.RUnlock()
-	fake.onTrackMutex.RLock()
-	defer fake.onTrackMutex.RUnlock()
 	copiedInvocations := map[string][][]interface{}{}
 	for key, value := range fake.invocations {
 		copiedInvocations[key] = value
@@ -617,9 +929,18 @@ func (fake *FakeHandler) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeHandler) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeHandler) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

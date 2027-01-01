@@ -21,6 +21,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/atomic"
 
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/protocol/livekit"
 )
 
@@ -31,22 +32,31 @@ var (
 	trackSubscribedCurrent atomic.Int32
 	trackPublishAttempts   atomic.Int32
 	trackPublishSuccess    atomic.Int32
+	trackPublishCancels    atomic.Int32
 	trackSubscribeAttempts atomic.Int32
 	trackSubscribeSuccess  atomic.Int32
+	trackSubscribeCancels  atomic.Int32
 	// count the number of failures that are due to user error (permissions, track doesn't exist), so we could compute
 	// success rate by subtracting this from total attempts
 	trackSubscribeUserError atomic.Int32
 
-	promRoomCurrent            prometheus.Gauge
-	promRoomDuration           prometheus.Histogram
-	promParticipantCurrent     prometheus.Gauge
-	promTrackPublishedCurrent  *prometheus.GaugeVec
-	promTrackSubscribedCurrent *prometheus.GaugeVec
-	promTrackPublishCounter    *prometheus.CounterVec
-	promTrackSubscribeCounter  *prometheus.CounterVec
-	promSessionStartTime       *prometheus.HistogramVec
-	promSessionDuration        *prometheus.HistogramVec
-	promPubSubTime             *prometheus.HistogramVec
+	promRoomCurrent                        prometheus.Gauge
+	promRoomDuration                       prometheus.Histogram
+	promParticipantCurrent                 prometheus.Gauge
+	promTrackPublishedCurrent              *prometheus.GaugeVec
+	promTrackSubscribedCurrent             *prometheus.GaugeVec
+	promTrackPacketTrailerCurrent          prometheus.Gauge
+	promTrackPacketTrailerByFeatureCurrent *prometheus.GaugeVec
+	promTrackPublishCounter                *prometheus.CounterVec
+	promTrackSubscribeCounter              *prometheus.CounterVec
+	promSessionJoinLatency                 *prometheus.HistogramVec
+	promSessionStartTime                   *prometheus.HistogramVec
+	promSessionDuration                    *prometheus.HistogramVec
+	promPubSubTime                         *prometheus.HistogramVec
+	promPubSubOutcome                      *prometheus.HistogramVec
+	promSubscribePaceShadow                *prometheus.HistogramVec
+
+	promPeerConnection *prometheus.CounterVec
 )
 
 func initRoomStats(nodeID string, nodeType livekit.NodeType) {
@@ -83,6 +93,24 @@ func initRoomStats(nodeID string, nodeType livekit.NodeType) {
 		Name:        "subscribed_total",
 		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
 	}, []string{"kind"})
+	promTrackPacketTrailerCurrent = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace:   livekitNamespace,
+		Subsystem:   "track",
+		Name:        "packet_trailer_total",
+		Help:        "Current number of published video tracks with packet trailers enabled.",
+		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
+	})
+	promTrackPacketTrailerByFeatureCurrent = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace:   livekitNamespace,
+		Subsystem:   "track",
+		Name:        "packet_trailer_feature_total",
+		Help:        "Current number of published video tracks by enabled packet trailer feature.",
+		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
+	}, []string{"feature"})
+	for value := range livekit.PacketTrailerFeature_name {
+		feature := livekit.PacketTrailerFeature(value)
+		promTrackPacketTrailerByFeatureCurrent.WithLabelValues(feature.String()).Set(0)
+	}
 	promTrackPublishCounter = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace:   livekitNamespace,
 		Subsystem:   "track",
@@ -94,14 +122,21 @@ func initRoomStats(nodeID string, nodeType livekit.NodeType) {
 		Subsystem:   "track",
 		Name:        "subscribe_counter",
 		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
-	}, []string{"state", "error"})
+	}, []string{"state", "error", "user_error"})
+	promSessionJoinLatency = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace:   livekitNamespace,
+		Subsystem:   "session",
+		Name:        "join_latency_ms",
+		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
+		Buckets:     prometheus.ExponentialBucketsRange(10, 10000, 15),
+	}, []string{"protocol_version"})
 	promSessionStartTime = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace:   livekitNamespace,
 		Subsystem:   "session",
 		Name:        "start_time_ms",
 		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
 		Buckets:     prometheus.ExponentialBucketsRange(100, 10000, 15),
-	}, []string{"protocol_version"})
+	}, []string{"protocol_version", "warp", "sdk"})
 	promSessionDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace:   livekitNamespace,
 		Subsystem:   "session",
@@ -116,17 +151,45 @@ func initRoomStats(nodeID string, nodeType livekit.NodeType) {
 		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
 		Buckets:     []float64{100, 200, 500, 700, 1000, 5000, 10000},
 	}, append(promStreamLabels, "sdk", "kind", "count"))
+	promPubSubOutcome = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace:   livekitNamespace,
+		Subsystem:   "pubsub",
+		Name:        "outcome_ms",
+		Help:        "Time to publish or subscribe a track, one sample per attempt. A failed attempt records the time it failed at.",
+		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
+		Buckets:     []float64{100, 200, 500, 1000, 2000, 5000, 10000, 15000},
+	}, []string{"direction", "type", "outcome"})
+	promSubscribePaceShadow = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace:   livekitNamespace,
+		Subsystem:   "subscribe_pace",
+		Name:        "shadow_delay_ms",
+		Help:        "Wait that pacing video subscribes at each rate would add, per video subscribe.",
+		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
+		Buckets:     []float64{0, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 30000, 60000, 120000},
+	}, []string{"rate"})
+	promPeerConnection = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace:   livekitNamespace,
+		Subsystem:   "peer_connection",
+		Name:        "state",
+		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
+	}, []string{"transport", "state"})
 
 	prometheus.MustRegister(promRoomCurrent)
 	prometheus.MustRegister(promRoomDuration)
 	prometheus.MustRegister(promParticipantCurrent)
 	prometheus.MustRegister(promTrackPublishedCurrent)
 	prometheus.MustRegister(promTrackSubscribedCurrent)
+	prometheus.MustRegister(promTrackPacketTrailerCurrent)
+	prometheus.MustRegister(promTrackPacketTrailerByFeatureCurrent)
 	prometheus.MustRegister(promTrackPublishCounter)
 	prometheus.MustRegister(promTrackSubscribeCounter)
+	prometheus.MustRegister(promSessionJoinLatency)
 	prometheus.MustRegister(promSessionStartTime)
 	prometheus.MustRegister(promSessionDuration)
 	prometheus.MustRegister(promPubSubTime)
+	prometheus.MustRegister(promPubSubOutcome)
+	prometheus.MustRegister(promPeerConnection)
+	prometheus.MustRegister(promSubscribePaceShadow)
 }
 
 func RoomStarted() {
@@ -162,30 +225,136 @@ func SubPublishedTrack(kind string) {
 	trackPublishedCurrent.Dec()
 }
 
-func AddPublishAttempt(kind string) {
+func AddPacketTrailerTrack(track *livekit.TrackInfo) {
+	updatePacketTrailerTracks(track, 1)
+}
+
+func SubPacketTrailerTrack(track *livekit.TrackInfo) {
+	updatePacketTrailerTracks(track, -1)
+}
+
+func updatePacketTrailerTracks(track *livekit.TrackInfo, delta float64) {
+	if track.GetType() != livekit.TrackType_VIDEO {
+		return
+	}
+
+	features := packetTrailerFeatureLabels(track.GetPacketTrailerFeatures())
+	if len(features) == 0 {
+		return
+	}
+
+	promTrackPacketTrailerCurrent.Add(delta)
+	for _, feature := range features {
+		promTrackPacketTrailerByFeatureCurrent.WithLabelValues(feature).Add(delta)
+	}
+}
+
+func packetTrailerFeatureLabels(features []livekit.PacketTrailerFeature) []string {
+	labels := make([]string, 0, len(features))
+	seen := make(map[string]struct{}, len(features))
+	for _, feature := range features {
+		label := "UNKNOWN"
+		if _, ok := livekit.PacketTrailerFeature_name[int32(feature)]; ok {
+			label = feature.String()
+		}
+
+		if _, ok := seen[label]; ok {
+			continue
+		}
+		seen[label] = struct{}{}
+		labels = append(labels, label)
+	}
+	return labels
+}
+
+func RecordTrackPublishAttempt(kind string) {
 	trackPublishAttempts.Inc()
 	promTrackPublishCounter.WithLabelValues(kind, "attempt").Inc()
 }
 
-func AddPublishSuccess(kind string) {
+func RecordTrackPublishSuccess(kind string) {
 	trackPublishSuccess.Inc()
 	promTrackPublishCounter.WithLabelValues(kind, "success").Inc()
 }
 
-func RecordPublishTime(source livekit.TrackSource, trackType livekit.TrackType, d time.Duration, sdk livekit.ClientInfo_SDK, kind livekit.ParticipantInfo_Kind) {
-	recordPubSubTime(true, source, trackType, d, sdk, kind, 1)
+func RecordTrackPublishCancels(kind string, numCancels int32) {
+	trackPublishCancels.Add(numCancels)
+	promTrackPublishCounter.WithLabelValues(kind, "cancel").Add(float64(numCancels))
 }
 
-func RecordSubscribeTime(source livekit.TrackSource, trackType livekit.TrackType, d time.Duration, sdk livekit.ClientInfo_SDK, kind livekit.ParticipantInfo_Kind, count int) {
-	recordPubSubTime(false, source, trackType, d, sdk, kind, count)
+func RecordTrackPublishFailures(kind string, numFailures int) {
+	promTrackPublishCounter.WithLabelValues(kind, "failure").Add(float64(numFailures))
 }
 
-func recordPubSubTime(isPublish bool, source livekit.TrackSource, trackType livekit.TrackType, d time.Duration, sdk livekit.ClientInfo_SDK, kind livekit.ParticipantInfo_Kind, count int) {
-	direction := "subscribe"
-	if isPublish {
-		direction = "publish"
+func RecordPublishTime(
+	country string,
+	source livekit.TrackSource,
+	trackType livekit.TrackType,
+	d time.Duration,
+	sdk livekit.ClientInfo_SDK,
+	kind livekit.ParticipantInfo_Kind,
+) {
+	recordPubSubStreamStartTime("publish", country, source, trackType, d, sdk, kind, 1)
+}
+
+func RecordSubscribeTime(
+	country string,
+	source livekit.TrackSource,
+	trackType livekit.TrackType,
+	d time.Duration,
+	sdk livekit.ClientInfo_SDK,
+	kind livekit.ParticipantInfo_Kind,
+	count int,
+) {
+	recordPubSubStreamStartTime("subscribe", country, source, trackType, d, sdk, kind, count)
+}
+
+func RecordSubscribeStreamStartTime(
+	country string,
+	source livekit.TrackSource,
+	trackType livekit.TrackType,
+	d time.Duration,
+	sdk livekit.ClientInfo_SDK,
+	kind livekit.ParticipantInfo_Kind,
+) {
+	recordPubSubStreamStartTime("subscribe-stream-start", country, source, trackType, d, sdk, kind, 1)
+}
+
+// RecordPubSubOutcome records how long one publish or subscribe attempt took, or the time it failed at.
+func RecordPubSubOutcome(direction string, trackType livekit.TrackType, success bool, d time.Duration) {
+	outcome := "failure"
+	if success {
+		outcome = "success"
 	}
-	promPubSubTime.WithLabelValues(direction, source.String(), trackType.String(), sdk.String(), kind.String(), strconv.Itoa(count)).Observe(float64(d.Milliseconds()))
+	promPubSubOutcome.WithLabelValues(direction, trackType.String(), outcome).Observe(float64(d.Milliseconds()))
+}
+
+func recordPubSubStreamStartTime(
+	direction string,
+	country string,
+	source livekit.TrackSource,
+	trackType livekit.TrackType,
+	d time.Duration,
+	sdk livekit.ClientInfo_SDK,
+	kind livekit.ParticipantInfo_Kind,
+	count int,
+) {
+	promPubSubTime.WithLabelValues(
+		direction,
+		source.String(),
+		trackType.String(),
+		country,
+		sdk.String(),
+		kind.String(),
+		subscribeCountLabel(count),
+	).Observe(float64(d.Milliseconds()))
+}
+
+// RecordSubscribePaceShadow records, per shadow pacing rate, the wait one video subscribe would have had.
+func RecordSubscribePaceShadow(delays map[string]time.Duration) {
+	for rate, delay := range delays {
+		promSubscribePaceShadow.WithLabelValues(rate).Observe(float64(delay) / float64(time.Millisecond))
+	}
 }
 
 func RecordTrackSubscribeSuccess(kind string) {
@@ -193,7 +362,7 @@ func RecordTrackSubscribeSuccess(kind string) {
 	promTrackSubscribedCurrent.WithLabelValues(kind).Add(1)
 	trackSubscribedCurrent.Inc()
 
-	promTrackSubscribeCounter.WithLabelValues("success", "").Inc()
+	promTrackSubscribeCounter.WithLabelValues("success", "", "").Inc()
 	trackSubscribeSuccess.Inc()
 }
 
@@ -206,21 +375,42 @@ func RecordTrackUnsubscribed(kind string) {
 
 func RecordTrackSubscribeAttempt() {
 	trackSubscribeAttempts.Inc()
-	promTrackSubscribeCounter.WithLabelValues("attempt", "").Inc()
+	promTrackSubscribeCounter.WithLabelValues("attempt", "", "").Inc()
 }
 
 func RecordTrackSubscribeFailure(err error, isUserError bool) {
-	promTrackSubscribeCounter.WithLabelValues("failure", err.Error()).Inc()
+	promTrackSubscribeCounter.WithLabelValues("failure", err.Error(), strconv.FormatBool(isUserError)).Inc()
 
 	if isUserError {
 		trackSubscribeUserError.Inc()
+		trackSubscribeCancels.Inc()
 	}
 }
 
-func RecordSessionStartTime(protocolVersion int, d time.Duration) {
-	promSessionStartTime.WithLabelValues(strconv.Itoa(protocolVersion)).Observe(float64(d.Milliseconds()))
+func RecordTrackSubscribeCancels(numCancels int32) {
+	trackSubscribeCancels.Add(numCancels)
+	promTrackSubscribeCounter.WithLabelValues("cancel", "", "").Add(float64(numCancels))
 }
 
-func RecordSessionDuration(protocolVersion int, d time.Duration) {
-	promSessionDuration.WithLabelValues(strconv.Itoa(protocolVersion)).Observe(float64(d.Milliseconds()))
+func RecordSessionJoinLatency(protocolVersion string, d time.Duration) {
+	promSessionJoinLatency.WithLabelValues(protocolVersion).Observe(float64(d.Milliseconds()))
+}
+
+func RecordSessionStartTime(protocolVersion string, warp bool, sdk livekit.ClientInfo_SDK, d time.Duration) {
+	promSessionStartTime.WithLabelValues(protocolVersion, strconv.FormatBool(warp), sdk.String()).Observe(float64(d.Milliseconds()))
+}
+
+func RecordSessionDuration(protocolVersion string, d time.Duration) {
+	promSessionDuration.WithLabelValues(protocolVersion).Observe(float64(d.Milliseconds()))
+}
+
+func RecordPeerConnectionState(transport livekit.SignalTarget, state string) {
+	promPeerConnection.WithLabelValues(transport.String(), state).Inc()
+}
+
+func subscribeCountLabel(count int) string {
+	if count >= limits.MaxSubscribeCountLabel {
+		return strconv.Itoa(limits.MaxSubscribeCountLabel) + "+"
+	}
+	return strconv.Itoa(max(count, 0))
 }

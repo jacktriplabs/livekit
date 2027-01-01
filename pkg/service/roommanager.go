@@ -16,21 +16,28 @@ package service
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/base64"
 	"fmt"
+	"maps"
+	"net"
 	"os"
+	"slices"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/pkg/errors"
-	"golang.org/x/exp/maps"
 
-	"github.com/livekit/livekit-server/pkg/agent"
-	"github.com/livekit/livekit-server/pkg/sfu"
-	sutils "github.com/livekit/livekit-server/pkg/utils"
 	"github.com/livekit/mediatransportutil/pkg/rtcconfig"
 	"github.com/livekit/protocol/auth"
+	"github.com/livekit/protocol/codecs/mime"
+	"github.com/livekit/protocol/egress"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
+	"github.com/livekit/protocol/observability"
+	"github.com/livekit/protocol/observability/roomobs"
 	"github.com/livekit/protocol/rpc"
 	"github.com/livekit/protocol/utils"
 	"github.com/livekit/protocol/utils/guid"
@@ -38,10 +45,15 @@ import (
 	"github.com/livekit/psrpc"
 	"github.com/livekit/psrpc/pkg/middleware"
 
+	"github.com/livekit/livekit-server/pkg/agent"
+	"github.com/livekit/livekit-server/pkg/sfu"
+	sutils "github.com/livekit/livekit-server/pkg/utils"
+
 	"github.com/livekit/livekit-server/pkg/clientconfiguration"
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/livekit-server/pkg/rtc"
+	"github.com/livekit/livekit-server/pkg/rtc/signalling"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/telemetry"
 	"github.com/livekit/livekit-server/pkg/telemetry/prometheus"
@@ -49,12 +61,9 @@ import (
 )
 
 const (
-	roomPurgeSeconds     = 24 * 60 * 60
 	tokenRefreshInterval = 5 * time.Minute
 	tokenDefaultTTL      = 10 * time.Minute
 )
-
-var affinityEpoch = time.Date(2000, 0, 0, 0, 0, 0, 0, time.UTC)
 
 type iceConfigCacheKey struct {
 	roomName            livekit.RoomName
@@ -73,6 +82,8 @@ type RoomManager struct {
 	router            routing.Router
 	roomAllocator     RoomAllocator
 	roomManagerServer rpc.TypedRoomManagerServer
+	whipService       *whipService
+	whipServer        rpc.WHIPServer[livekit.NodeID]
 	roomStore         ObjectStore
 	telemetry         telemetry.TelemetryService
 	clientConfManager clientconfiguration.ClientConfigurationManager
@@ -85,13 +96,21 @@ type RoomManager struct {
 
 	rooms map[livekit.RoomName]*rtc.Room
 
-	roomServers          utils.MultitonService[rpc.RoomTopic]
-	agentDispatchServers utils.MultitonService[rpc.RoomTopic]
-	participantServers   utils.MultitonService[rpc.ParticipantTopic]
+	roomServers                  utils.MultitonService[rpc.RoomTopic]
+	agentDispatchServers         utils.MultitonService[rpc.RoomTopic]
+	participantServers           utils.MultitonService[rpc.ParticipantTopic]
+	httpSignalParticipantServers utils.MultitonService[rpc.ParticipantTopic]
+	whipParticipantServers       utils.MultitonService[rpc.ParticipantTopic]
 
 	iceConfigCache *sutils.IceConfigCache[iceConfigCacheKey]
 
 	forwardStats *sfu.ForwardStats
+
+	subscribePacer *rtc.SubscribePacer
+
+	rpc.UnimplementedParticipantServer
+	rpc.UnimplementedRoomServer
+	rpc.UnimplementedRoomManagerServer
 }
 
 func NewLocalRoomManager(
@@ -101,7 +120,6 @@ func NewLocalRoomManager(
 	router routing.Router,
 	roomAllocator RoomAllocator,
 	telemetry telemetry.TelemetryService,
-	clientConfManager clientconfiguration.ClientConfigurationManager,
 	agentClient agent.Client,
 	agentStore AgentStore,
 	egressLauncher rtc.EgressLauncher,
@@ -123,7 +141,7 @@ func NewLocalRoomManager(
 		roomAllocator:     roomAllocator,
 		roomStore:         roomStore,
 		telemetry:         telemetry,
-		clientConfManager: clientConfManager,
+		clientConfManager: clientconfiguration.NewStaticClientConfigurationManager(clientconfiguration.StaticConfigurations),
 		egressLauncher:    egressLauncher,
 		agentClient:       agentClient,
 		agentStore:        agentStore,
@@ -131,6 +149,7 @@ func NewLocalRoomManager(
 		turnAuthHandler:   turnAuthHandler,
 		bus:               bus,
 		forwardStats:      forwardStats,
+		subscribePacer:    rtc.NewSubscribePacer(conf.Limit.SubscribePaceShadowRates),
 
 		rooms: make(map[livekit.RoomName]*rtc.Room),
 
@@ -142,19 +161,63 @@ func NewLocalRoomManager(
 			Protocol:      types.CurrentProtocol,
 			AgentProtocol: agent.CurrentProtocol,
 			Region:        conf.Region,
-			NodeId:        currentNode.Id,
+			NodeId:        string(currentNode.NodeID()),
 		},
 	}
 
+	initialized := false
+	defer func() {
+		if !initialized {
+			r.cleanupOwnedResources()
+		}
+	}()
 	r.roomManagerServer, err = rpc.NewTypedRoomManagerServer(r, bus, rpc.WithServerLogger(logger.GetLogger()), middleware.WithServerMetrics(rpc.PSRPCMetricsObserver{}), psrpc.WithServerChannelSize(conf.PSRPC.BufferSize))
 	if err != nil {
 		return nil, err
 	}
-	if err := r.roomManagerServer.RegisterAllNodeTopics(livekit.NodeID(currentNode.Id)); err != nil {
+	if err := r.roomManagerServer.RegisterAllNodeTopics(currentNode.NodeID()); err != nil {
 		return nil, err
 	}
 
+	whipService, err := newWhipService(r)
+	if err != nil {
+		return nil, err
+	}
+	r.whipService = whipService
+	r.whipServer, err = rpc.NewWHIPServer[livekit.NodeID](whipService, bus, rpc.WithDefaultServerOptions(conf.PSRPC, logger.GetLogger()))
+	if err != nil {
+		return nil, err
+	}
+	if err := r.whipServer.RegisterAllCommonTopics(currentNode.NodeID()); err != nil {
+		return nil, err
+	}
+
+	initialized = true
 	return r, nil
+}
+
+// cleanupOwnedResources releases the resources NewLocalRoomManager creates. It
+// runs from Stop and when the constructor fails part way, so each field may be
+// nil. Passed-in dependencies, such as the message bus, belong to the caller.
+func (r *RoomManager) cleanupOwnedResources() {
+	if r.whipServer != nil {
+		r.whipServer.Kill()
+	}
+	if r.whipService != nil {
+		r.whipService.ingressRpcCli.Close()
+	}
+	if r.roomManagerServer != nil {
+		r.roomManagerServer.Kill()
+	}
+	if r.rtcConfig != nil {
+		if r.rtcConfig.UDPMux != nil {
+			_ = r.rtcConfig.UDPMux.Close()
+		}
+		if r.rtcConfig.TCPMuxListener != nil {
+			_ = r.rtcConfig.TCPMuxListener.Close()
+		}
+	}
+	r.iceConfigCache.Stop()
 }
 
 func (r *RoomManager) GetRoom(_ context.Context, roomName livekit.RoomName) *rtc.Room {
@@ -192,29 +255,9 @@ func (r *RoomManager) deleteRoom(ctx context.Context, roomName livekit.RoomName)
 	return err
 }
 
-// CleanupRooms cleans up after old rooms that have been around for a while
-func (r *RoomManager) CleanupRooms() error {
-	// cleanup rooms that have been left for over a day
-	ctx := context.Background()
-	rooms, err := r.roomStore.ListRooms(ctx, nil)
-	if err != nil {
-		return err
-	}
-
-	now := time.Now().Unix()
-	for _, room := range rooms {
-		if (now - room.CreationTime) > roomPurgeSeconds {
-			if err := r.deleteRoom(ctx, livekit.RoomName(room.Name)); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
 func (r *RoomManager) CloseIdleRooms() {
 	r.lock.RLock()
-	rooms := maps.Values(r.rooms)
+	rooms := slices.Collect(maps.Values(r.rooms))
 	r.lock.RUnlock()
 
 	for _, room := range rooms {
@@ -237,28 +280,20 @@ func (r *RoomManager) HasParticipants() bool {
 func (r *RoomManager) Stop() {
 	// disconnect all clients
 	r.lock.RLock()
-	rooms := maps.Values(r.rooms)
+	rooms := slices.Collect(maps.Values(r.rooms))
 	r.lock.RUnlock()
 
 	for _, room := range rooms {
-		room.Close(types.ParticipantCloseReasonRoomManagerStop)
+		room.Close(types.RoomCloseReasonServerShutdown)
 	}
 
-	r.roomManagerServer.Kill()
 	r.roomServers.Kill()
 	r.agentDispatchServers.Kill()
 	r.participantServers.Kill()
+	r.httpSignalParticipantServers.Kill()
+	r.whipParticipantServers.Kill()
 
-	if r.rtcConfig != nil {
-		if r.rtcConfig.UDPMux != nil {
-			_ = r.rtcConfig.UDPMux.Close()
-		}
-		if r.rtcConfig.TCPMuxListener != nil {
-			_ = r.rtcConfig.TCPMuxListener.Close()
-		}
-	}
-
-	r.iceConfigCache.Stop()
+	r.cleanupOwnedResources()
 
 	if r.forwardStats != nil {
 		r.forwardStats.Stop()
@@ -278,15 +313,25 @@ func (r *RoomManager) CreateRoom(ctx context.Context, req *livekit.CreateRoomReq
 // StartSession starts WebRTC session when a new participant is connected, takes place on RTC node
 func (r *RoomManager) StartSession(
 	ctx context.Context,
-	createRoom *livekit.CreateRoomRequest,
 	pi routing.ParticipantInit,
 	requestSource routing.MessageSource,
 	responseSink routing.MessageSink,
+	useOneShotSignallingMode bool,
 ) error {
 	sessionStartTime := time.Now()
 
+	if pi.Identity != "" && pi.Grants != nil {
+		if err := CheckConnectLimits(sutils.GetLogger(ctx), r.config.Limit, string(pi.Identity), livekit.RoomName(pi.CreateRoom.GetName()), pi.Grants); err != nil {
+			return err
+		}
+	}
+
+	createRoom := pi.CreateRoom
 	room, err := r.getOrCreateRoom(ctx, createRoom)
 	if err != nil {
+		if pi.Identity != "" {
+			prometheus.IncrementParticipantRtcCanceled(1, false, pi.Client.GetSdk())
+		}
 		return err
 	}
 	defer room.Release()
@@ -315,7 +360,7 @@ func (r *RoomManager) StartSession(
 				// It is possible that the client did not get that send request. So, send it again.
 				logger.Infow("cannot restart a closed participant",
 					"room", room.Name(),
-					"nodeID", r.currentNode.Id,
+					"nodeID", r.currentNode.NodeID(),
 					"participant", pi.Identity,
 					"reason", pi.ReconnectReason,
 				)
@@ -338,31 +383,36 @@ func (r *RoomManager) StartSession(
 						Leave: leave,
 					},
 				})
+				prometheus.IncrementParticipantRtcCanceled(1, participant.IsWarpEnabled(), participant.GetClientInfo().GetSdk())
 				return errors.New("could not restart closed participant")
 			}
 
-			participant.GetLogger().Infow("resuming RTC session",
-				"nodeID", r.currentNode.Id,
-				"reason", pi.ReconnectReason,
+			participant.GetLogger().Infow(
+				"resuming RTC session",
+				"nodeID", r.currentNode.NodeID(),
+				"participantInit", &pi,
 				"numParticipants", room.GetParticipantCount(),
 			)
-			iceConfig := r.getIceConfig(room.Name(), participant)
 			if err = room.ResumeParticipant(
 				participant,
 				requestSource,
 				responseSink,
-				iceConfig,
-				r.iceServersForParticipant(
-					apiKey,
-					participant,
-					iceConfig.PreferenceSubscriber == livekit.ICECandidateType_ICT_TLS,
-				),
+				// applied before the resume response, so it carries the matching client configuration
+				func() (*livekit.ICEConfig, []*livekit.ICEServer) {
+					return r.resumeICE(room.Name(), participant, apiKey, pi.CandidateProtocol)
+				},
 				pi.ReconnectReason,
+				pi.LastPongTimestamp,
 			); err != nil {
 				participant.GetLogger().Warnw("could not resume participant", err)
+				prometheus.IncrementParticipantRtcCanceled(1, participant.IsWarpEnabled(), participant.GetClientInfo().GetSdk())
 				return err
 			}
-			r.telemetry.ParticipantResumed(ctx, room.ToProto(), participant.ToProto(), livekit.NodeID(r.currentNode.Id), pi.ReconnectReason)
+			r.telemetry.ParticipantResumed(ctx, room.ToProto(), participant.ToProto(), r.currentNode.NodeID(), pi.ReconnectReason)
+			prometheus.IncrementParticipantRtcActive(1, participant.IsWarpEnabled())
+
+			go room.HandleSyncState(participant, pi.SyncState)
+
 			go r.rtcSessionWorker(room, participant, requestSource)
 			return nil
 		}
@@ -391,6 +441,7 @@ func (r *RoomManager) StartSession(
 				Leave: leave,
 			},
 		})
+		prometheus.IncrementParticipantRtcCanceled(1, false, pi.Client.GetSdk())
 		return errors.New("could not restart participant")
 	}
 
@@ -401,15 +452,13 @@ func (r *RoomManager) StartSession(
 		sid,
 		false,
 	)
-	pLogger.Infow("starting RTC session",
+	pLogger.Infow(
+		"starting RTC session",
 		"room", room.Name(),
-		"nodeID", r.currentNode.Id,
-		"clientInfo", logger.Proto(pi.Client),
-		"reconnect", pi.Reconnect,
-		"reconnectReason", pi.ReconnectReason,
-		"adaptiveStream", pi.AdaptiveStream,
+		"nodeID", r.currentNode.NodeID(),
 		"numParticipants", room.GetParticipantCount(),
-		"kind", pi.Grants.GetParticipantKind(),
+		"participantInit", &pi,
+		"apiKey", pi.APIKey,
 	)
 
 	clientConf := r.clientConfManager.GetConfiguration(pi.Client)
@@ -418,102 +467,156 @@ func (r *RoomManager) StartSession(
 	rtcConf := *r.rtcConfig
 	rtcConf.SetBufferFactory(room.GetBufferFactory())
 	if pi.DisableICELite {
-		rtcConf.SettingEngine.SetLite(false)
+		rtcConf.DisableICELite()
 	}
+	rtcConf.UpdatePublisherConfig(pi.UseSinglePeerConnection)
+
 	// default allow forceTCP
 	allowFallback := true
 	if r.config.RTC.AllowTCPFallback != nil {
 		allowFallback = *r.config.RTC.AllowTCPFallback
 	}
+
 	// default do not force full reconnect on a publication error
 	reconnectOnPublicationError := false
 	if r.config.RTC.ReconnectOnPublicationError != nil {
 		reconnectOnPublicationError = *r.config.RTC.ReconnectOnPublicationError
 	}
+
 	// default do not force full reconnect on a subscription error
 	reconnectOnSubscriptionError := false
 	if r.config.RTC.ReconnectOnSubscriptionError != nil {
 		reconnectOnSubscriptionError = *r.config.RTC.ReconnectOnSubscriptionError
 	}
+
 	// default do not force full reconnect on a data channel error
 	reconnectOnDataChannelError := false
 	if r.config.RTC.ReconnectOnDataChannelError != nil {
 		reconnectOnDataChannelError = *r.config.RTC.ReconnectOnDataChannelError
 	}
+
 	subscriberAllowPause := r.config.RTC.CongestionControl.AllowPause
 	if pi.SubscriberAllowPause != nil {
 		subscriberAllowPause = *pi.SubscriberAllowPause
 	}
+
+	enabledCodecs := protoRoom.EnabledCodecs
+	if !slices.ContainsFunc(enabledCodecs, func(codec *livekit.Codec) bool {
+		return mime.IsMimeTypeStringRTX(codec.Mime)
+	}) {
+		enabledCodecs = append(enabledCodecs, &livekit.Codec{Mime: mime.MimeTypeRTX.String()})
+	}
+
+	enableWarp := !useOneShotSignallingMode && r.config.RTC.EnableWarp
 	participant, err = rtc.NewParticipant(rtc.ParticipantParams{
-		Identity:                pi.Identity,
-		Name:                    pi.Name,
-		SID:                     sid,
-		Config:                  &rtcConf,
-		Sink:                    responseSink,
-		AudioConfig:             r.config.Audio,
-		VideoConfig:             r.config.Video,
-		LimitConfig:             r.config.Limit,
-		ProtocolVersion:         pv,
-		SessionStartTime:        sessionStartTime,
-		Telemetry:               r.telemetry,
-		Trailer:                 room.Trailer(),
-		PLIThrottleConfig:       r.config.RTC.PLIThrottle,
-		CongestionControlConfig: r.config.RTC.CongestionControl,
-		PublishEnabledCodecs:    protoRoom.EnabledCodecs,
-		SubscribeEnabledCodecs:  protoRoom.EnabledCodecs,
-		Grants:                  pi.Grants,
-		Reconnect:               pi.Reconnect,
-		Logger:                  pLogger,
-		ClientConf:              clientConf,
-		ClientInfo:              rtc.ClientInfo{ClientInfo: pi.Client},
-		Region:                  pi.Region,
-		AdaptiveStream:          pi.AdaptiveStream,
-		AllowTCPFallback:        allowFallback,
-		TURNSEnabled:            r.config.IsTURNSEnabled(),
-		GetParticipantInfo: func(pID livekit.ParticipantID) *livekit.ParticipantInfo {
-			if p := room.GetParticipantByID(pID); p != nil {
-				return p.ToProto()
-			}
-			return nil
+		Identity:                 pi.Identity,
+		Name:                     pi.Name,
+		SID:                      sid,
+		Config:                   &rtcConf,
+		Sink:                     responseSink,
+		AudioConfig:              r.config.Audio,
+		VideoConfig:              r.config.Video,
+		LimitConfig:              r.config.Limit,
+		ProtocolVersion:          pv,
+		SessionStartTime:         sessionStartTime,
+		SessionTimer:             observability.NewSessionTimer(sessionStartTime),
+		TelemetryListener:        room.ParticipantTelemetryListener(),
+		Trailer:                  room.Trailer(),
+		PLIThrottleConfig:        r.config.RTC.PLIThrottle,
+		CongestionControlConfig:  r.config.RTC.CongestionControl,
+		PublishEnabledCodecs:     enabledCodecs,
+		SubscribeEnabledCodecs:   enabledCodecs,
+		Grants:                   pi.Grants,
+		TokenExpiresAt:           pi.TokenExpiresAt,
+		APIKey:                   pi.APIKey,
+		Reconnect:                pi.Reconnect,
+		Logger:                   pLogger,
+		Reporter:                 roomobs.NewNoopParticipantSessionReporter(),
+		ClientConf:               clientConf,
+		ClientInfo:               rtc.ClientInfo{ClientInfo: pi.Client},
+		Region:                   pi.Region,
+		AdaptiveStream:           pi.AdaptiveStream,
+		AllowTCPFallback:         allowFallback,
+		TCPFallbackRTTThreshold:  r.config.RTC.TCPFallbackRTTThreshold,
+		AllowUDPUnstableFallback: r.config.RTC.AllowUDPUnstableFallback,
+		TURNSEnabled:             r.config.IsTURNSEnabled(),
+		ParticipantListener:      room.LocalParticipantListener(),
+		ParticipantHelper: &roomManagerParticipantHelper{
+			room:                     room,
+			codecRegressionThreshold: r.config.Video.CodecRegressionThreshold,
 		},
-		ReconnectOnPublicationError:  reconnectOnPublicationError,
-		ReconnectOnSubscriptionError: reconnectOnSubscriptionError,
-		ReconnectOnDataChannelError:  reconnectOnDataChannelError,
-		DataChannelMaxBufferedAmount: r.config.RTC.DataChannelMaxBufferedAmount,
-		VersionGenerator:             r.versionGenerator,
-		TrackResolver:                room.ResolveMediaTrackForSubscriber,
-		SubscriberAllowPause:         subscriberAllowPause,
-		SubscriptionLimitAudio:       r.config.Limit.SubscriptionLimitAudio,
-		SubscriptionLimitVideo:       r.config.Limit.SubscriptionLimitVideo,
-		PlayoutDelay:                 roomInternal.GetPlayoutDelay(),
-		SyncStreams:                  roomInternal.GetSyncStreams(),
-		ForwardStats:                 r.forwardStats,
-		MetricConfig:                 r.config.Metric,
+		ReconnectOnPublicationError:       reconnectOnPublicationError,
+		ReconnectOnSubscriptionError:      reconnectOnSubscriptionError,
+		ReconnectOnDataChannelError:       reconnectOnDataChannelError,
+		VersionGenerator:                  r.versionGenerator,
+		SubscriberAllowPause:              subscriberAllowPause,
+		SubscriptionLimitAudio:            r.config.Limit.SubscriptionLimitAudio,
+		SubscriptionLimitVideo:            r.config.Limit.SubscriptionLimitVideo,
+		SubscribePacer:                    r.subscribePacer,
+		PlayoutDelay:                      roomInternal.GetPlayoutDelay(),
+		SyncStreams:                       roomInternal.GetSyncStreams(),
+		ForwardStats:                      r.forwardStats,
+		MetricConfig:                      r.config.Metric,
+		UseOneShotSignallingMode:          useOneShotSignallingMode,
+		DataChannelMaxBufferedAmount:      r.config.RTC.DataChannelMaxBufferedAmount,
+		DatachannelSlowThreshold:          r.config.RTC.DatachannelSlowThreshold,
+		DatachannelLossyTargetLatency:     r.config.RTC.DatachannelLossyTargetLatency,
+		DatachannelDataTrackTargetLatency: r.config.RTC.DatachannelDataTrackTargetLatency,
+		FireOnTrackBySdp:                  true,
+		UseSinglePeerConnection:           pi.UseSinglePeerConnection,
+		CandidateProtocol:                 pi.CandidateProtocol,
+		EnableDataTracks:                  r.config.EnableDataTracks,
+		EnableParticipantDataBlob:         r.config.EnableParticipantDataBlob,
+		EnableRTPStreamRestartDetection:   r.config.RTC.EnableRTPStreamRestartDetection,
+		EnableWarp:                        enableWarp,
+		EnableDTLSPQC:                     true,
+		MediaBatchIOEnabled: r.config.RTC.BatchIO.BatchSize > 0 &&
+			(r.config.RTC.ICEPortRangeStart == 0 || r.config.RTC.ICEPortRangeEnd == 0) &&
+			r.config.RTC.UDPPort.Valid(),
 	})
 	if err != nil {
+		prometheus.IncrementParticipantRtcCanceled(1, enableWarp, pi.Client.GetSdk())
 		return err
 	}
-	iceConfig := r.setIceConfig(room.Name(), participant)
+	iceConfig := r.setIceConfig(room.Name(), participant, pi.CandidateProtocol)
 
 	// join room
 	opts := rtc.ParticipantOptions{
 		AutoSubscribe: pi.AutoSubscribe,
 	}
-	iceServers := r.iceServersForParticipant(apiKey, participant, iceConfig.PreferenceSubscriber == livekit.ICECandidateType_ICT_TLS)
+	if pi.AutoSubscribeDataTrack != nil {
+		opts.AutoSubscribeDataTrack = *pi.AutoSubscribeDataTrack
+	}
+	iceServers := r.iceServersForParticipant(apiKey, room.Name(), participant, iceConfig.PreferenceSubscriber == livekit.ICECandidateType_ICT_TLS)
 	if err = room.Join(participant, requestSource, &opts, iceServers); err != nil {
 		pLogger.Errorw("could not join room", err)
 		_ = participant.Close(true, types.ParticipantCloseReasonJoinFailed, false)
+		prometheus.IncrementParticipantRtcCanceled(1, enableWarp, pi.Client.GetSdk())
 		return err
 	}
 
+	var participantServerClosers utils.Closers
 	participantTopic := rpc.FormatParticipantTopic(room.Name(), participant.Identity())
 	participantServer := must.Get(rpc.NewTypedParticipantServer(r, r.bus))
-	killParticipantServer := r.participantServers.Replace(participantTopic, participantServer)
+	participantServerClosers = append(participantServerClosers, utils.CloseFunc(r.participantServers.Replace(participantTopic, participantServer)))
 	if err := participantServer.RegisterAllParticipantTopics(participantTopic); err != nil {
-		killParticipantServer()
+		participantServerClosers.Close()
 		pLogger.Errorw("could not join register participant topic", err)
 		_ = participant.Close(true, types.ParticipantCloseReasonMessageBusFailed, false)
+		prometheus.IncrementParticipantRtcCanceled(1, enableWarp, pi.Client.GetSdk())
 		return err
+	}
+
+	if useOneShotSignallingMode {
+		whipParticipantServer := must.Get(rpc.NewTypedWHIPParticipantServer(whipParticipantService{r}, r.bus))
+		participantServerClosers = append(participantServerClosers, utils.CloseFunc(r.whipParticipantServers.Replace(participantTopic, whipParticipantServer)))
+		if err := whipParticipantServer.RegisterAllCommonTopics(participantTopic); err != nil {
+			participantServerClosers.Close()
+			pLogger.Errorw("could not join register participant topic for rtc rest participant server", err)
+			_ = participant.Close(true, types.ParticipantCloseReasonMessageBusFailed, false)
+			prometheus.IncrementParticipantRtcCanceled(1, enableWarp, pi.Client.GetSdk())
+			return err
+		}
 	}
 
 	if err = r.roomStore.StoreParticipant(ctx, room.Name(), participant.ToProto()); err != nil {
@@ -532,10 +635,10 @@ func (r *RoomManager) StartSession(
 	// update room store with new numParticipants
 	persistRoomForParticipantCount(room.ToProto())
 
-	clientMeta := &livekit.AnalyticsClientMeta{Region: r.currentNode.Region, Node: r.currentNode.Id}
-	r.telemetry.ParticipantJoined(ctx, protoRoom, participant.ToProto(), pi.Client, clientMeta, true)
-	participant.OnClose(func(p types.LocalParticipant) {
-		killParticipantServer()
+	clientMeta := &livekit.AnalyticsClientMeta{Region: r.currentNode.Region(), Node: string(r.currentNode.NodeID())}
+	r.telemetry.ParticipantJoined(ctx, protoRoom, participant.ToProto(), pi.Client, clientMeta, true, participant.TelemetryGuard())
+	participant.AddOnClose(types.ParticipantCloseKeyNormal, func(p types.LocalParticipant) {
+		participantServerClosers.Close()
 
 		if err := r.roomStore.DeleteParticipant(ctx, room.Name(), p.Identity()); err != nil {
 			pLogger.Errorw("could not delete participant", err)
@@ -544,7 +647,7 @@ func (r *RoomManager) StartSession(
 		// update room store with new numParticipants
 		proto := room.ToProto()
 		persistRoomForParticipantCount(proto)
-		r.telemetry.ParticipantLeft(ctx, proto, p.ToProto(), true)
+		r.telemetry.ParticipantLeft(ctx, proto, p.ToProto(), true, participant.TelemetryGuard())
 	})
 	participant.OnClaimsChanged(func(participant types.LocalParticipant) {
 		pLogger.Debugw("refreshing client token after claims change")
@@ -555,6 +658,13 @@ func (r *RoomManager) StartSession(
 	participant.OnICEConfigChanged(func(participant types.LocalParticipant, iceConfig *livekit.ICEConfig) {
 		r.iceConfigCache.Put(iceConfigCacheKey{room.Name(), participant.Identity()}, iceConfig)
 	})
+
+	for _, addTrackRequest := range pi.AddTrackRequests {
+		participant.AddTrack(addTrackRequest)
+	}
+	if pi.PublisherOffer != nil {
+		participant.HandleOffer(pi.PublisherOffer)
+	}
 
 	go r.rtcSessionWorker(room, participant, requestSource)
 	return nil
@@ -573,7 +683,9 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 	}
 
 	// create new room, get details first
-	ri, internal, created, err := r.roomAllocator.CreateRoom(ctx, createRoom, true)
+	// createRoom is reassigned to the request with the room preset applied, so that a room
+	// composite egress from the preset, which RoomInternal has no field for, is started
+	ri, internal, createRoom, created, err := r.roomAllocator.CreateRoom(ctx, createRoom, true)
 	if err != nil {
 		return nil, err
 	}
@@ -593,7 +705,7 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 	}
 
 	// construct ice servers
-	newRoom := rtc.NewRoom(ri, internal, *r.rtcConfig, r.config.Room, &r.config.Audio, r.serverInfo, r.telemetry, r.agentClient, r.agentStore, r.egressLauncher)
+	newRoom := rtc.NewRoom(ri, internal, *r.rtcConfig, r.config.Room, r.config.Limit, &r.config.Audio, r.serverInfo, r.telemetry, r.agentClient, r.agentStore, r.egressLauncher)
 
 	roomTopic := rpc.FormatRoomTopic(roomName)
 	roomServer := must.Get(rpc.NewTypedRoomServer(r, r.bus))
@@ -612,30 +724,31 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 		return nil, err
 	}
 
-	newRoom.OnClose(func() {
+	newRoom.OnClose(func(reason types.RoomCloseReason) {
 		killRoomServer()
 		killDispServer()
 
 		roomInfo := newRoom.ToProto()
-		r.telemetry.RoomEnded(ctx, roomInfo)
+		r.telemetry.RoomEnded(ctx, roomInfo, reason.ToProto())
 		prometheus.RoomEnded(time.Unix(roomInfo.CreationTime, 0))
+		prometheus.RoomIncludedEnded(roomName)
 		if err := r.deleteRoom(ctx, roomName); err != nil {
-			newRoom.Logger.Errorw("could not delete room", err)
+			newRoom.Logger().Errorw("could not delete room", err)
 		}
 
-		newRoom.Logger.Infow("room closed")
+		newRoom.Logger().Infow("room closed")
 	})
 
 	newRoom.OnRoomUpdated(func() {
 		if err := r.roomStore.StoreRoom(ctx, newRoom.ToProto(), newRoom.Internal()); err != nil {
-			newRoom.Logger.Errorw("could not handle metadata update", err)
+			newRoom.Logger().Errorw("could not handle metadata update", err)
 		}
 	})
 
-	newRoom.OnParticipantChanged(func(p types.LocalParticipant) {
+	newRoom.OnParticipantChanged(func(p types.Participant) {
 		if !p.IsDisconnected() {
 			if err := r.roomStore.StoreParticipant(ctx, roomName, p.ToProto()); err != nil {
-				newRoom.Logger.Errorw("could not handle participant change", err)
+				newRoom.Logger().Errorw("could not handle participant change", err)
 			}
 		}
 	})
@@ -648,19 +761,20 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 
 	r.telemetry.RoomStarted(ctx, newRoom.ToProto())
 	prometheus.RoomStarted()
+	prometheus.RoomIncludedStarted(roomName)
 
-	if created && createRoom.GetEgress().GetRoom() != nil {
-		// ensure room name matches
-		createRoom.Egress.Room.RoomName = createRoom.Name
-		_, err = r.egressLauncher.StartEgress(ctx, &rpc.StartEgressRequest{
-			Request: &rpc.StartEgressRequest_RoomComposite{
-				RoomComposite: createRoom.Egress.Room,
-			},
-			RoomId: ri.Sid,
-		})
-		if err != nil {
-			newRoom.Release()
-			return nil, err
+	if created {
+		if req := egress.AutoRoomRequest(createRoom.GetEgress(), createRoom.Name); req != nil {
+			if r.egressLauncher == nil {
+				newRoom.Release()
+				return nil, ErrEgressNotConnected
+			}
+
+			req.RoomId = ri.Sid
+			if _, err = r.egressLauncher.StartEgress(ctx, req); err != nil {
+				newRoom.Release()
+				return nil, err
+			}
 		}
 	}
 
@@ -669,12 +783,7 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 
 // manages an RTC session for a participant, runs on the RTC node
 func (r *RoomManager) rtcSessionWorker(room *rtc.Room, participant types.LocalParticipant, requestSource routing.MessageSource) {
-	pLogger := rtc.LoggerWithParticipant(
-		rtc.LoggerWithRoom(logger.GetLogger(), room.Name(), room.ID()),
-		participant.Identity(),
-		participant.ID(),
-		false,
-	)
+	pLogger := participant.GetLogger()
 	defer func() {
 		pLogger.Debugw("RTC session finishing", "connID", requestSource.ConnectionID())
 		requestSource.Close()
@@ -694,11 +803,13 @@ func (r *RoomManager) rtcSessionWorker(room *rtc.Room, participant types.LocalPa
 		select {
 		case <-participant.Disconnected():
 			return
+
 		case <-tokenTicker.C:
 			// refresh token with the first API Key/secret pair
 			if err := r.refreshToken(participant); err != nil {
 				pLogger.Errorw("could not refresh token", err, "connID", requestSource.ConnectionID())
 			}
+
 		case obj := <-requestSource.ReadChan():
 			if obj == nil {
 				if room.GetParticipantRequestSource(participant.Identity()) == requestSource {
@@ -707,8 +818,7 @@ func (r *RoomManager) rtcSessionWorker(room *rtc.Room, participant types.LocalPa
 				return
 			}
 
-			req := obj.(*livekit.SignalRequest)
-			if err := rtc.HandleParticipantSignal(room, participant, req, pLogger); err != nil {
+			if err := participant.HandleSignalMessage(obj); err != nil {
 				// more specific errors are already logged
 				// treat errors returned as fatal
 				return
@@ -736,6 +846,37 @@ func (r *RoomManager) roomAndParticipantForReq(ctx context.Context, req particip
 	return room, participant, nil
 }
 
+func (r *RoomManager) ListParticipants(ctx context.Context, req *livekit.ListParticipantsRequest) (*livekit.ListParticipantsResponse, error) {
+	room := r.GetRoom(ctx, livekit.RoomName(req.Room))
+	if room == nil {
+		return nil, ErrRoomNotFound
+	}
+
+	participants := room.GetParticipants()
+	items := make([]*livekit.ParticipantInfo, 0, len(participants))
+	for _, p := range participants {
+		items = append(items, p.ToProto())
+	}
+
+	return &livekit.ListParticipantsResponse{
+		Participants: items,
+	}, nil
+}
+
+func (r *RoomManager) GetParticipant(ctx context.Context, req *livekit.RoomParticipantIdentity) (*livekit.ParticipantInfo, error) {
+	room := r.GetRoom(ctx, livekit.RoomName(req.Room))
+	if room == nil {
+		return nil, ErrRoomNotFound
+	}
+
+	participant := room.GetParticipant(livekit.ParticipantIdentity(req.Identity))
+	if participant == nil {
+		return nil, ErrParticipantNotFound
+	}
+
+	return participant.ToProto(), nil
+}
+
 func (r *RoomManager) RemoveParticipant(ctx context.Context, req *livekit.RoomParticipantIdentity) (*livekit.RemoveParticipantResponse, error) {
 	room, participant, err := r.roomAndParticipantForReq(ctx, req)
 	if err != nil {
@@ -759,7 +900,10 @@ func (r *RoomManager) MutePublishedTrack(ctx context.Context, req *livekit.MuteR
 		participant.GetLogger().Errorw("cannot unmute track, remote unmute is disabled", nil)
 		return nil, ErrRemoteUnmuteNoteEnabled
 	}
-	track := participant.SetTrackMuted(livekit.TrackID(req.TrackSid), req.Muted, true)
+	track := participant.SetTrackMuted(&livekit.MuteTrackRequest{
+		Sid:   req.TrackSid,
+		Muted: req.Muted,
+	}, true)
 	return &livekit.MuteRoomTrackResponse{Track: track}, nil
 }
 
@@ -769,29 +913,68 @@ func (r *RoomManager) UpdateParticipant(ctx context.Context, req *livekit.Update
 		return nil, err
 	}
 
-	participant.GetLogger().Debugw("updating participant",
-		"metadata", req.Metadata,
-		"permission", req.Permission,
-		"attributes", req.Attributes,
-	)
-	if err = participant.CheckMetadataLimits(req.Name, req.Metadata, req.Attributes); err != nil {
+	if err = participant.UpdateMetadata(&livekit.UpdateParticipantMetadata{
+		Name:       req.Name,
+		Metadata:   req.Metadata,
+		Attributes: req.Attributes,
+	}, true); err != nil {
+		if errors.Is(err, signalling.ErrAttributesExceedsLimits) {
+			// the request passed the patch check, but the merged attributes exceed a limit
+			return nil, psrpc.NewError(psrpc.InvalidArgument, err)
+		}
 		return nil, err
 	}
 
-	if req.Name != "" {
-		participant.SetName(req.Name)
-	}
-	if req.Metadata != "" {
-		participant.SetMetadata(req.Metadata)
-	}
-	if req.Attributes != nil {
-		participant.SetAttributes(req.Attributes)
+	if req.Permission != nil {
+		participant.GetLogger().Debugw(
+			"updating participant permission",
+			"permission", req.Permission,
+		)
+
+		participant.SetPermission(req.Permission)
+
+		// the API revokes older tokens on every permission update, but the participant
+		// only refreshes its token when the permission actually changed
+		if r.config.TokenRevocation.Enabled {
+			if err := r.refreshToken(participant); err != nil {
+				participant.GetLogger().Errorw("could not refresh token", err)
+			}
+		}
 	}
 
-	if req.Permission != nil {
-		participant.SetPermission(req.Permission)
-	}
 	return participant.ToProto(), nil
+}
+
+func (r *RoomManager) ForwardParticipant(ctx context.Context, req *livekit.ForwardParticipantRequest) (*livekit.ForwardParticipantResponse, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (r *RoomManager) MoveParticipant(ctx context.Context, req *livekit.MoveParticipantRequest) (*livekit.MoveParticipantResponse, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (r *RoomManager) PerformRpc(ctx context.Context, req *livekit.PerformRpcRequest) (*livekit.PerformRpcResponse, error) {
+	room := r.GetRoom(ctx, livekit.RoomName(req.GetRoom()))
+	if room == nil {
+		return nil, ErrRoomNotFound
+	}
+
+	participant := room.GetParticipant(livekit.ParticipantIdentity(req.GetDestinationIdentity()))
+	if participant == nil {
+		return nil, ErrParticipantNotFound
+	}
+
+	resultChan := make(chan string, 1)
+	errorChan := make(chan error, 1)
+
+	participant.PerformRpc(req, resultChan, errorChan)
+
+	select {
+	case result := <-resultChan:
+		return &livekit.PerformRpcResponse{Payload: result}, nil
+	case err := <-errorChan:
+		return nil, err
+	}
 }
 
 func (r *RoomManager) DeleteRoom(ctx context.Context, req *livekit.DeleteRoomRequest) (*livekit.DeleteRoomResponse, error) {
@@ -805,8 +988,8 @@ func (r *RoomManager) DeleteRoom(ctx context.Context, req *livekit.DeleteRoomReq
 			return nil, err
 		}
 	} else {
-		room.Logger.Infow("deleting room")
-		room.Close(types.ParticipantCloseReasonServiceRequestDeleteRoom)
+		room.Logger().Infow("deleting room")
+		room.Close(types.RoomCloseReasonAPIDelete)
 	}
 	return &livekit.DeleteRoomResponse{}, nil
 }
@@ -833,7 +1016,7 @@ func (r *RoomManager) SendData(ctx context.Context, req *livekit.SendDataRequest
 		return nil, ErrRoomNotFound
 	}
 
-	room.Logger.Debugw("api send data", "size", len(req.Data))
+	room.Logger().Debugw("api send data", "size", len(req.Data))
 	room.SendDataPacket(&livekit.DataPacket{
 		Kind:                  req.Kind,
 		DestinationIdentities: req.DestinationIdentities,
@@ -843,6 +1026,7 @@ func (r *RoomManager) SendData(ctx context.Context, req *livekit.SendDataRequest
 				DestinationSids:       req.DestinationSids,
 				DestinationIdentities: req.DestinationIdentities,
 				Topic:                 req.Topic,
+				Nonce:                 req.Nonce,
 			},
 		},
 	}, req.Kind)
@@ -855,7 +1039,7 @@ func (r *RoomManager) UpdateRoomMetadata(ctx context.Context, req *livekit.Updat
 		return nil, ErrRoomNotFound
 	}
 
-	room.Logger.Debugw("updating room")
+	room.Logger().Debugw("updating room")
 	done := room.SetMetadata(req.Metadata)
 	// wait till the update is applied
 	<-done
@@ -908,11 +1092,11 @@ func (r *RoomManager) DeleteDispatch(ctx context.Context, req *livekit.DeleteAge
 	return disp, nil
 }
 
-func (r *RoomManager) iceServersForParticipant(apiKey string, participant types.LocalParticipant, tlsOnly bool) []*livekit.ICEServer {
+func (r *RoomManager) iceServersForParticipant(apiKey string, roomName livekit.RoomName, participant types.LocalParticipant, tlsOnly bool) []*livekit.ICEServer {
 	var iceServers []*livekit.ICEServer
 	rtcConf := r.config.RTC
 
-	if tlsOnly && r.config.TURN.TLSPort == 0 {
+	if tlsOnly && !r.config.IsTURNSEnabled() {
 		logger.Warnw("tls only enabled but no turn tls config", nil)
 		tlsOnly = false
 	}
@@ -923,19 +1107,21 @@ func (r *RoomManager) iceServersForParticipant(apiKey string, participant types.
 		if r.config.TURN.UDPPort > 0 && !tlsOnly {
 			// UDP TURN is used as STUN
 			hasSTUN = true
-			urls = append(urls, fmt.Sprintf("turn:%s:%d?transport=udp", r.config.RTC.NodeIP, r.config.TURN.UDPPort))
+			for _, ip := range r.config.RTC.NodeIP.ToStringSlice() {
+				urls = append(urls, fmt.Sprintf("turn:%s?transport=udp", net.JoinHostPort(ip, strconv.Itoa(int(r.config.TURN.UDPPort)))))
+			}
 		}
 		if r.config.TURN.TLSPort > 0 {
 			urls = append(urls, fmt.Sprintf("turns:%s:443?transport=tcp", r.config.TURN.Domain))
 		}
 		if len(urls) > 0 {
-			username := r.turnAuthHandler.CreateUsername(apiKey, participant.ID())
-			password, err := r.turnAuthHandler.CreatePassword(apiKey, participant.ID())
+			principal := turnQuotaPrincipal(apiKey, roomName, participant.Identity())
+			username, expiry := r.turnAuthHandler.CreateUsername(apiKey, principal, r.config.TURN.TTLSeconds)
+			password, err := r.turnAuthHandler.CreatePassword(apiKey, principal, expiry)
 			if err != nil {
 				participant.GetLogger().Warnw("could not create turn password", err)
 				hasSTUN = false
 			} else {
-				logger.Infow("created TURN password", "username", username, "password", password)
 				iceServers = append(iceServers, &livekit.ICEServer{
 					Urls:       urls,
 					Username:   username,
@@ -948,19 +1134,49 @@ func (r *RoomManager) iceServersForParticipant(apiKey string, participant types.
 	if len(rtcConf.TURNServers) > 0 {
 		hasSTUN = true
 		for _, s := range r.config.RTC.TURNServers {
+			if tlsOnly && s.Protocol != "tls" {
+				continue
+			}
 			scheme := "turn"
 			transport := "tcp"
-			if s.Protocol == "tls" {
+			switch s.Protocol {
+			case "tls":
 				scheme = "turns"
-			} else if s.Protocol == "udp" {
+			case "udp":
 				transport = "udp"
 			}
+
+			var username, credential string
+			if s.Secret != "" {
+				// Generate dynamic credentials using TURN static auth secrets.
+				// 0 means use the default; clamp the rest so a negative or overflowing TTL
+				// cannot produce a wrong-lifetime credential.
+				ttl := s.TTL
+				if ttl == 0 {
+					ttl = config.DefaultExternalTURNTTLSeconds
+				}
+				ttl, _ = config.ClampTURNTTLSeconds(ttl)
+
+				expiry := time.Now().Add(time.Duration(ttl) * time.Second).Unix()
+				participantID := string(participant.ID())
+				username = fmt.Sprintf("%d:%s", expiry, participantID)
+
+				// HMAC-SHA1 signature
+				h := hmac.New(sha1.New, []byte(s.Secret))
+				h.Write([]byte(username))
+				credential = base64.StdEncoding.EncodeToString(h.Sum(nil))
+			} else {
+				// Use static credentials
+				username = s.Username
+				credential = s.Credential
+			}
+
 			is := &livekit.ICEServer{
 				Urls: []string{
 					fmt.Sprintf("%s:%s:%d?transport=%s", scheme, s.Host, s.Port, transport),
 				},
-				Username:   s.Username,
-				Credential: s.Credential,
+				Username:   username,
+				Credential: credential,
 			}
 			iceServers = append(iceServers, is)
 		}
@@ -978,19 +1194,31 @@ func (r *RoomManager) iceServersForParticipant(apiKey string, participant types.
 }
 
 func (r *RoomManager) refreshToken(participant types.LocalParticipant) error {
-	key, secret, err := r.getFirstKeyPair()
+	key, secret, err := r.getSigningKeyPair(participant.APIKey())
 	if err != nil {
 		return err
 	}
 
 	grants := participant.ClaimGrants()
+
+	// Preserve the original token's expiry
+	validFor := tokenDefaultTTL
+	if expiresAt := participant.TokenExpiresAt(); !expiresAt.IsZero() {
+		if remaining := time.Until(expiresAt); remaining > validFor {
+			validFor = remaining
+		}
+	}
+
 	token := auth.NewAccessToken(key, secret)
 	token.SetName(grants.Name).
 		SetIdentity(string(participant.Identity())).
-		SetValidFor(tokenDefaultTTL).
+		SetKind(grants.GetParticipantKind()).
+		SetValidFor(validFor).
 		SetMetadata(grants.Metadata).
 		SetAttributes(grants.Attributes).
-		AddGrant(grants.Video)
+		SetVideoGrant(grants.Video).
+		SetRoomConfig(grants.GetRoomConfiguration()).
+		SetRoomPreset(grants.RoomPreset)
 	jwt, err := token.ToJWT()
 	if err == nil {
 		err = participant.SendRefreshToken(jwt)
@@ -1002,14 +1230,51 @@ func (r *RoomManager) refreshToken(participant types.LocalParticipant) error {
 	return nil
 }
 
-func (r *RoomManager) setIceConfig(roomName livekit.RoomName, participant types.LocalParticipant) *livekit.ICEConfig {
-	iceConfig := r.getIceConfig(roomName, participant)
+func (r *RoomManager) setIceConfig(roomName livekit.RoomName, participant types.LocalParticipant, clientPreference livekit.CandidateProtocol) *livekit.ICEConfig {
+	iceConfig := r.getIceConfig(roomName, participant, clientPreference)
 	participant.SetICEConfig(iceConfig)
 	return iceConfig
 }
 
-func (r *RoomManager) getIceConfig(roomName livekit.RoomName, participant types.LocalParticipant) *livekit.ICEConfig {
-	return r.iceConfigCache.Get(iceConfigCacheKey{roomName, participant.Identity()})
+// resumeICE applies the ICE config for a resume and returns it with the ICE servers that match it.
+func (r *RoomManager) resumeICE(roomName livekit.RoomName, participant types.LocalParticipant, apiKey string, requested livekit.CandidateProtocol) (*livekit.ICEConfig, []*livekit.ICEServer) {
+	iceConfig := r.setIceConfig(roomName, participant, resumeCandidateProtocol(r.supportedCandidateProtocol(requested), participant.GetCandidateProtocol()))
+	return iceConfig, r.iceServersForParticipant(apiKey, roomName, participant, iceConfig.PreferenceSubscriber == livekit.ICECandidateType_ICT_TLS)
+}
+
+// getIceConfig returns the stronger of the learned fallback and the client preference (NONE < TCP < TLS).
+func (r *RoomManager) getIceConfig(roomName livekit.RoomName, participant types.LocalParticipant, clientPreference livekit.CandidateProtocol) *livekit.ICEConfig {
+	iceConfig := r.iceConfigCache.Get(iceConfigCacheKey{roomName, participant.Identity()})
+
+	// CandidateProtocol and ICECandidateType share values (UDP/NONE, TCP, TLS)
+	preferred := livekit.ICECandidateType(r.supportedCandidateProtocol(clientPreference))
+	if preferred <= iceConfig.PreferenceSubscriber {
+		return iceConfig
+	}
+	return &livekit.ICEConfig{
+		PreferenceSubscriber: preferred,
+		PreferencePublisher:  preferred,
+	}
+}
+
+// supportedCandidateProtocol lowers a preference to a transport the server offers, as TCP mode drops UDP candidates.
+func (r *RoomManager) supportedCandidateProtocol(cp livekit.CandidateProtocol) livekit.CandidateProtocol {
+	tcpEnabled := r.config.RTC.TCPPort != 0
+	switch {
+	case cp == livekit.CandidateProtocol_TLS && r.config.IsTURNSEnabled():
+		return livekit.CandidateProtocol_TLS
+	case (cp == livekit.CandidateProtocol_TCP || cp == livekit.CandidateProtocol_TLS) && tcpEnabled:
+		return livekit.CandidateProtocol_TCP
+	}
+	return livekit.CandidateProtocol_UDP
+}
+
+// getSigningKeyPair prefers the key that signed the join token so refreshed tokens stay valid when other keys are rotated.
+func (r *RoomManager) getSigningKeyPair(apiKey string) (string, string, error) {
+	if secret := r.config.Keys[apiKey]; apiKey != "" && secret != "" {
+		return apiKey, secret, nil
+	}
+	return r.getFirstKeyPair()
 }
 
 func (r *RoomManager) getFirstKeyPair() (string, string, error) {
@@ -1027,4 +1292,54 @@ func iceServerForStunServers(servers []string) *livekit.ICEServer {
 		iceServer.Urls = append(iceServer.Urls, fmt.Sprintf("stun:%s", stunServer))
 	}
 	return iceServer
+}
+
+// ------------------------------------
+
+type roomManagerParticipantHelper struct {
+	room                     *rtc.Room
+	codecRegressionThreshold int
+}
+
+func (h *roomManagerParticipantHelper) GetParticipantInfo(pID livekit.ParticipantID) *livekit.ParticipantInfo {
+	if p := h.room.GetParticipantByID(pID); p != nil {
+		return p.ToProto()
+	}
+	return nil
+}
+
+func (h *roomManagerParticipantHelper) GetRegionSettings(ip string) *livekit.RegionSettings {
+	return nil
+}
+
+func (h *roomManagerParticipantHelper) GetSubscriberForwarderState(lp types.LocalParticipant) (map[livekit.TrackID]*livekit.RTPForwarderState, error) {
+	return nil, nil
+}
+
+func (h *roomManagerParticipantHelper) ResolveMediaTrack(lp types.LocalParticipant, trackID livekit.TrackID) types.MediaResolverResult {
+	return h.room.ResolveMediaTrackForSubscriber(lp, trackID)
+}
+
+func (h *roomManagerParticipantHelper) ResolveDataTrack(lp types.LocalParticipant, trackID livekit.TrackID) types.DataResolverResult {
+	return h.room.ResolveDataTrackForSubscriber(lp, trackID)
+}
+
+func (h *roomManagerParticipantHelper) ShouldRegressCodec() bool {
+	return h.codecRegressionThreshold == 0 || h.room.GetParticipantCount() < h.codecRegressionThreshold
+}
+
+func (h *roomManagerParticipantHelper) GetCachedReliableDataMessage(seqs map[livekit.ParticipantID]uint32) []*types.DataMessageCache {
+	return h.room.GetCachedReliableDataMessage(seqs)
+}
+
+func (h *roomManagerParticipantHelper) IsMigratingOut(lp types.LocalParticipant) bool {
+	return false
+}
+
+// resumeCandidateProtocol uses the preference sent on resume, and the one from join when none was sent.
+func resumeCandidateProtocol(requested, joined livekit.CandidateProtocol) livekit.CandidateProtocol {
+	if requested != livekit.CandidateProtocol_UDP {
+		return requested
+	}
+	return joined
 }

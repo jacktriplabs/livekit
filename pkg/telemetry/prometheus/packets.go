@@ -15,6 +15,8 @@
 package prometheus
 
 import (
+	"strconv"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/atomic"
 
@@ -24,10 +26,15 @@ import (
 type Direction string
 
 const (
-	Incoming               Direction = "incoming"
-	Outgoing               Direction = "outgoing"
-	transmissionInitial              = "initial"
-	transmissionRetransmit           = "retransmit"
+	Incoming Direction = "incoming"
+	Outgoing Direction = "outgoing"
+)
+
+type TransmissionType string
+
+const (
+	TransmissionInitial    TransmissionType = "initial"
+	TransmissionRetransmit TransmissionType = "retransmit"
 )
 
 var (
@@ -41,36 +48,43 @@ var (
 	participantSignalConnected atomic.Uint64
 	participantRTCConnected    atomic.Uint64
 	participantRTCInit         atomic.Uint64
+	participantRTCCanceled     atomic.Uint64
+	participantRTCActive       atomic.Uint64
 	forwardLatency             atomic.Uint32
-	forwardJitter              atomic.Uint32
+	forwardProcessingPerWrite  atomic.Uint32
 
-	promPacketLabels          = []string{"direction", "transmission"}
-	promPacketTotal           *prometheus.CounterVec
-	promPacketBytes           *prometheus.CounterVec
-	promRTCPLabels            = []string{"direction"}
-	promStreamLabels          = []string{"direction", "source", "type"}
-	promNackTotal             *prometheus.CounterVec
-	promPliTotal              *prometheus.CounterVec
-	promFirTotal              *prometheus.CounterVec
-	promPacketLossTotal       *prometheus.CounterVec
-	promPacketLoss            *prometheus.HistogramVec
-	promPacketOutOfOrderTotal *prometheus.CounterVec
-	promPacketOutOfOrder      *prometheus.HistogramVec
-	promJitter                *prometheus.HistogramVec
-	promRTT                   *prometheus.HistogramVec
-	promParticipantJoin       *prometheus.CounterVec
-	promConnections           *prometheus.GaugeVec
-	promForwardLatency        prometheus.Gauge
-	promForwardJitter         prometheus.Gauge
-
-	promPacketTotalIncomingInitial    prometheus.Counter
-	promPacketTotalIncomingRetransmit prometheus.Counter
-	promPacketTotalOutgoingInitial    prometheus.Counter
-	promPacketTotalOutgoingRetransmit prometheus.Counter
-	promPacketBytesIncomingInitial    prometheus.Counter
-	promPacketBytesIncomingRetransmit prometheus.Counter
-	promPacketBytesOutgoingInitial    prometheus.Counter
-	promPacketBytesOutgoingRetransmit prometheus.Counter
+	promPacketLabels   = []string{"direction", "transmission", "country"}
+	promPacketTotal    *prometheus.CounterVec
+	promPacketBytes    *prometheus.CounterVec
+	promFECLabels      = []string{"direction", "type"}
+	promFECPacketTotal *prometheus.CounterVec
+	promFECPacketBytes *prometheus.CounterVec
+	// FEC counters with fixed labels, resolved once; downstream is on the pacer path
+	promFECUpstreamReceived           prometheus.Counter
+	promFECUpstreamRecovered          prometheus.Counter
+	promFECUpstreamDiscarded          prometheus.Counter
+	promFECUpstreamBytesReceived      prometheus.Counter
+	promFECDownstreamSent             prometheus.Counter
+	promFECDownstreamBytesSent        prometheus.Counter
+	promRTCPLabels                    = []string{"direction", "country"}
+	promStreamLabels                  = []string{"direction", "source", "type", "country"}
+	promNackTotal                     *prometheus.CounterVec
+	promRTXCappedTotal                *prometheus.CounterVec
+	promKeyFrameTotal                 *prometheus.CounterVec
+	promPliTotal                      *prometheus.CounterVec
+	promFirTotal                      *prometheus.CounterVec
+	promPacketLossTotal               *prometheus.CounterVec
+	promPacketLoss                    *prometheus.HistogramVec
+	promPacketOutOfOrderTotal         *prometheus.CounterVec
+	promPacketOutOfOrder              *prometheus.HistogramVec
+	promJitter                        *prometheus.HistogramVec
+	promRTT                           *prometheus.HistogramVec
+	promParticipantJoin               *prometheus.CounterVec
+	promConnections                   *prometheus.GaugeVec
+	promForwardLatency                prometheus.Gauge
+	promForwardProcessingPerWrite     prometheus.Gauge
+	promForwardProcessingPerWriteHist prometheus.Histogram
+	promForwardLatencyHist            prometheus.Histogram
 )
 
 func initPacketStats(nodeID string, nodeType livekit.NodeType) {
@@ -86,12 +100,44 @@ func initPacketStats(nodeID string, nodeType livekit.NodeType) {
 		Name:        "bytes",
 		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
 	}, promPacketLabels)
+	promFECPacketTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace:   livekitNamespace,
+		Subsystem:   "fec",
+		Name:        "total",
+		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
+	}, promFECLabels)
+	promFECPacketBytes = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace:   livekitNamespace,
+		Subsystem:   "fec",
+		Name:        "bytes",
+		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
+	}, promFECLabels)
+	promFECUpstreamReceived = promFECPacketTotal.WithLabelValues(string(Incoming), "received")
+	promFECUpstreamRecovered = promFECPacketTotal.WithLabelValues(string(Incoming), "recovered")
+	promFECUpstreamDiscarded = promFECPacketTotal.WithLabelValues(string(Incoming), "discarded")
+	promFECUpstreamBytesReceived = promFECPacketBytes.WithLabelValues(string(Incoming), "received")
+	promFECDownstreamSent = promFECPacketTotal.WithLabelValues(string(Outgoing), "sent")
+	promFECDownstreamBytesSent = promFECPacketBytes.WithLabelValues(string(Outgoing), "sent")
 	promNackTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace:   livekitNamespace,
 		Subsystem:   "nack",
 		Name:        "total",
 		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
 	}, promRTCPLabels)
+	promRTXCappedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace:   livekitNamespace,
+		Subsystem:   "rtx_capped",
+		Name:        "total",
+		Help:        "NACKed packets not retransmitted because the down track was over its retransmission budget.",
+		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
+	}, []string{"kind"})
+	promKeyFrameTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace:   livekitNamespace,
+		Subsystem:   "keyframe",
+		Name:        "total",
+		Help:        "Key frames received from publishers (incoming) and forwarded to subscribers (outgoing, once per subscriber).",
+		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
+	}, []string{"direction"})
 	promPliTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace:   livekitNamespace,
 		Subsystem:   "pli",
@@ -135,7 +181,6 @@ func initPacketStats(nodeID string, nodeType livekit.NodeType) {
 		Subsystem:   "jitter",
 		Name:        "us",
 		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
-
 		// 1ms, 10ms, 30ms, 50ms, 70ms, 100ms, 300ms, 600ms, 1s
 		Buckets: []float64{1000, 10000, 30000, 50000, 70000, 100000, 300000, 600000, 1000000},
 	}, promStreamLabels)
@@ -151,7 +196,7 @@ func initPacketStats(nodeID string, nodeType livekit.NodeType) {
 		Subsystem:   "participant_join",
 		Name:        "total",
 		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
-	}, []string{"state"})
+	}, []string{"state", "warp", "sdk"})
 	promConnections = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace:   livekitNamespace,
 		Subsystem:   "connection",
@@ -164,16 +209,52 @@ func initPacketStats(nodeID string, nodeType livekit.NodeType) {
 		Name:        "latency",
 		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
 	})
-	promForwardJitter = prometheus.NewGauge(prometheus.GaugeOpts{
+	promForwardProcessingPerWrite = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace:   livekitNamespace,
 		Subsystem:   "forward",
-		Name:        "jitter",
+		Name:        "processing_per_write",
+		Help:        "Mean forwarding work per write to a subscriber, in ns: (end of fan-out - dequeue) / writes.",
 		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
+	})
+	promForwardProcessingPerWriteHist = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Namespace:   livekitNamespace,
+		Subsystem:   "forward_processing_per_write",
+		Name:        "ns",
+		Help:        "Forwarding work per write to a subscriber of each forwarded packet, in ns: (end of fan-out - dequeue) / writes.",
+		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
+		// fine below 20us, where this sits, so quantiles resolve to about a microsecond
+		Buckets: []float64{
+			500, 1000, 2000, 3000, 4000, 5000, 6000, 8000, 10000,
+			12000, 15000, 20000, 30000, 50000, 100000, 250000, 1000000,
+		},
+	})
+	promForwardLatencyHist = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Namespace:   livekitNamespace,
+		Subsystem:   "forward_latency",
+		Name:        "ns",
+		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
+		// 50us, 100us, 250us, 500us, 1ms, 2ms, 3ms, 5ms, 10ms, 20ms
+		Buckets: []float64{
+			50 * 1000,
+			100 * 1000,
+			250 * 1000,
+			500 * 1000,
+			1 * 1000 * 1000,
+			2 * 1000 * 1000,
+			3 * 1000 * 1000,
+			5 * 1000 * 1000,
+			10 * 1000 * 1000,
+			20 * 1000 * 1000,
+		},
 	})
 
 	prometheus.MustRegister(promPacketTotal)
 	prometheus.MustRegister(promPacketBytes)
+	prometheus.MustRegister(promFECPacketTotal)
+	prometheus.MustRegister(promFECPacketBytes)
 	prometheus.MustRegister(promNackTotal)
+	prometheus.MustRegister(promRTXCappedTotal)
+	prometheus.MustRegister(promKeyFrameTotal)
 	prometheus.MustRegister(promPliTotal)
 	prometheus.MustRegister(promFirTotal)
 	prometheus.MustRegister(promPacketLossTotal)
@@ -185,32 +266,48 @@ func initPacketStats(nodeID string, nodeType livekit.NodeType) {
 	prometheus.MustRegister(promParticipantJoin)
 	prometheus.MustRegister(promConnections)
 	prometheus.MustRegister(promForwardLatency)
-	prometheus.MustRegister(promForwardJitter)
-
-	promPacketTotalIncomingInitial = promPacketTotal.WithLabelValues(string(Incoming), transmissionInitial)
-	promPacketTotalIncomingRetransmit = promPacketTotal.WithLabelValues(string(Incoming), transmissionRetransmit)
-	promPacketTotalOutgoingInitial = promPacketTotal.WithLabelValues(string(Outgoing), transmissionInitial)
-	promPacketTotalOutgoingRetransmit = promPacketTotal.WithLabelValues(string(Outgoing), transmissionRetransmit)
-	promPacketBytesIncomingInitial = promPacketBytes.WithLabelValues(string(Incoming), transmissionInitial)
-	promPacketBytesIncomingRetransmit = promPacketBytes.WithLabelValues(string(Incoming), transmissionRetransmit)
-	promPacketBytesOutgoingInitial = promPacketBytes.WithLabelValues(string(Outgoing), transmissionInitial)
-	promPacketBytesOutgoingRetransmit = promPacketBytes.WithLabelValues(string(Outgoing), transmissionRetransmit)
+	prometheus.MustRegister(promForwardProcessingPerWrite)
+	prometheus.MustRegister(promForwardProcessingPerWriteHist)
+	prometheus.MustRegister(promForwardLatencyHist)
 }
 
-func IncrementPackets(direction Direction, count uint64, retransmit bool) {
-	if direction == Incoming {
-		if retransmit {
-			promPacketTotalIncomingRetransmit.Add(float64(count))
-		} else {
-			promPacketTotalIncomingInitial.Add(float64(count))
-		}
-	} else {
-		if retransmit {
-			promPacketTotalOutgoingRetransmit.Add(float64(count))
-		} else {
-			promPacketTotalOutgoingInitial.Add(float64(count))
-		}
+// RecordFECUpstream tracks FlexFEC activity on the publisher leg: FEC
+// packets received from publishers, media packets recovered with them and
+// FEC packets that could not be used.
+func RecordFECUpstream(received int, recovered int, discarded int, bytesReceived uint64) {
+	if received > 0 {
+		promFECUpstreamReceived.Add(float64(received))
 	}
+	if recovered > 0 {
+		promFECUpstreamRecovered.Add(float64(recovered))
+	}
+	if discarded > 0 {
+		promFECUpstreamDiscarded.Add(float64(discarded))
+	}
+	if bytesReceived > 0 {
+		promFECUpstreamBytesReceived.Add(float64(bytesReceived))
+	}
+}
+
+// RecordFECDownstream tracks successfully sent repair packets and RTP payload bytes.
+func RecordFECDownstream(packets int, bytes int) {
+	promFECDownstreamSent.Add(float64(packets))
+	promFECDownstreamBytesSent.Add(float64(bytes))
+	// Node traffic counts repairs sent, like retransmissions and padding.
+	// Repairs received are not added to node ingress: media they recover is
+	// already counted as received, and it stands in for the repairs.
+	packetsOut.Add(uint64(packets))
+	bytesOut.Add(uint64(bytes))
+}
+
+func IncrementPackets(country string, direction Direction, count uint64, retransmit bool) {
+	var transmission TransmissionType
+	if retransmit {
+		transmission = TransmissionRetransmit
+	} else {
+		transmission = TransmissionInitial
+	}
+	promPacketTotal.WithLabelValues(string(direction), string(transmission), country).Add(float64(count))
 
 	if direction == Incoming {
 		packetsIn.Add(count)
@@ -222,20 +319,14 @@ func IncrementPackets(direction Direction, count uint64, retransmit bool) {
 	}
 }
 
-func IncrementBytes(direction Direction, count uint64, retransmit bool) {
-	if direction == Incoming {
-		if retransmit {
-			promPacketBytesIncomingRetransmit.Add(float64(count))
-		} else {
-			promPacketBytesIncomingInitial.Add(float64(count))
-		}
+func IncrementBytes(country string, direction Direction, count uint64, retransmit bool) {
+	var transmission TransmissionType
+	if retransmit {
+		transmission = TransmissionRetransmit
 	} else {
-		if retransmit {
-			promPacketBytesOutgoingRetransmit.Add(float64(count))
-		} else {
-			promPacketBytesOutgoingInitial.Add(float64(count))
-		}
+		transmission = TransmissionInitial
 	}
+	promPacketBytes.WithLabelValues(string(direction), string(transmission), country).Add(float64(count))
 
 	if direction == Incoming {
 		bytesIn.Add(count)
@@ -247,73 +338,145 @@ func IncrementBytes(direction Direction, count uint64, retransmit bool) {
 	}
 }
 
-func IncrementRTCP(direction Direction, nack, pli, fir uint32) {
+func RecordRTXCapped(kind string, packets uint32) {
+	if promRTXCappedTotal == nil {
+		return
+	}
+	promRTXCappedTotal.WithLabelValues(kind).Add(float64(packets))
+}
+
+func IncrementKeyFrames(direction Direction) {
+	if promKeyFrameTotal == nil {
+		return
+	}
+	promKeyFrameTotal.WithLabelValues(string(direction)).Inc()
+}
+
+func IncrementRTCP(country string, direction Direction, nack, pli, fir uint32) {
 	if nack > 0 {
-		promNackTotal.WithLabelValues(string(direction)).Add(float64(nack))
+		promNackTotal.WithLabelValues(string(direction), country).Add(float64(nack))
 		nackTotal.Add(uint64(nack))
 	}
 	if pli > 0 {
-		promPliTotal.WithLabelValues(string(direction)).Add(float64(pli))
+		promPliTotal.WithLabelValues(string(direction), country).Add(float64(pli))
 	}
 	if fir > 0 {
-		promFirTotal.WithLabelValues(string(direction)).Add(float64(fir))
+		promFirTotal.WithLabelValues(string(direction), country).Add(float64(fir))
 	}
 }
 
-func RecordPacketLoss(direction Direction, trackSource livekit.TrackSource, trackType livekit.TrackType, lost, total uint32) {
+func RecordPacketLoss(
+	country string,
+	direction Direction,
+	trackSource livekit.TrackSource,
+	trackType livekit.TrackType,
+	lost uint32,
+	total uint32,
+) {
 	if total > 0 {
-		promPacketLoss.WithLabelValues(string(direction), trackSource.String(), trackType.String()).Observe(float64(lost) / float64(total) * 100)
+		promPacketLoss.WithLabelValues(string(direction), trackSource.String(), trackType.String(), country).Observe(float64(lost) / float64(total) * 100)
 	}
 	if lost > 0 {
-		promPacketLossTotal.WithLabelValues(string(direction), trackSource.String(), trackType.String()).Add(float64(lost))
+		promPacketLossTotal.WithLabelValues(string(direction), trackSource.String(), trackType.String(), country).Add(float64(lost))
 	}
 }
 
-func RecordPacketOutOfOrder(direction Direction, trackSource livekit.TrackSource, trackType livekit.TrackType, ooo, total uint32) {
+func RecordPacketOutOfOrder(country string, direction Direction, trackSource livekit.TrackSource, trackType livekit.TrackType, ooo, total uint32) {
 	if total > 0 {
-		promPacketOutOfOrder.WithLabelValues(string(direction), trackSource.String(), trackType.String()).Observe(float64(ooo) / float64(total) * 100)
+		promPacketOutOfOrder.WithLabelValues(string(direction), trackSource.String(), trackType.String(), country).Observe(float64(ooo) / float64(total) * 100)
 	}
 	if ooo > 0 {
-		promPacketOutOfOrderTotal.WithLabelValues(string(direction), trackSource.String(), trackType.String()).Add(float64(ooo))
+		promPacketOutOfOrderTotal.WithLabelValues(string(direction), trackSource.String(), trackType.String(), country).Add(float64(ooo))
 	}
 }
 
-func RecordJitter(direction Direction, trackSource livekit.TrackSource, trackType livekit.TrackType, jitter uint32) {
+func RecordJitter(country string, direction Direction, trackSource livekit.TrackSource, trackType livekit.TrackType, jitter uint32) {
 	if jitter > 0 {
-		promJitter.WithLabelValues(string(direction), trackSource.String(), trackType.String()).Observe(float64(jitter))
+		promJitter.WithLabelValues(string(direction), trackSource.String(), trackType.String(), country).Observe(float64(jitter))
 	}
 }
 
-func RecordRTT(direction Direction, trackSource livekit.TrackSource, trackType livekit.TrackType, rtt uint32) {
+func RecordRTT(country string, direction Direction, trackSource livekit.TrackSource, trackType livekit.TrackType, rtt uint32) {
 	if rtt > 0 {
-		promRTT.WithLabelValues(string(direction), trackSource.String(), trackType.String()).Observe(float64(rtt))
+		promRTT.WithLabelValues(string(direction), trackSource.String(), trackType.String(), country).Observe(float64(rtt))
 	}
 }
 
 func IncrementParticipantJoin(join uint32) {
 	if join > 0 {
 		participantSignalConnected.Add(uint64(join))
-		promParticipantJoin.WithLabelValues("signal_connected").Add(float64(join))
+		promParticipantJoin.WithLabelValues("signal_connected", "", "").Add(float64(join))
 	}
 }
 
-func IncrementParticipantJoinFail(join uint32) {
-	if join > 0 {
-		promParticipantJoin.WithLabelValues("signal_failed").Add(float64(join))
+func IncrementParticipantJoinFail(fail uint32) {
+	if fail > 0 {
+		promParticipantJoin.WithLabelValues("signal_failed", "", "").Add(float64(fail))
 	}
 }
 
-func IncrementParticipantRtcInit(join uint32) {
-	if join > 0 {
-		participantRTCInit.Add(uint64(join))
-		promParticipantJoin.WithLabelValues("rtc_init").Add(float64(join))
+func IncrementParticipantJoinValidationFail(validationFail uint32) {
+	if validationFail > 0 {
+		promParticipantJoin.WithLabelValues("signal_validation_failed", "", "").Add(float64(validationFail))
 	}
 }
 
-func IncrementParticipantRtcConnected(join uint32) {
-	if join > 0 {
-		participantRTCConnected.Add(uint64(join))
-		promParticipantJoin.WithLabelValues("rtc_connected").Add(float64(join))
+func IncrementParticipantJoinValidationServerFail(validationServerFail uint32) {
+	if validationServerFail > 0 {
+		promParticipantJoin.WithLabelValues("signal_validation_server_failed", "", "").Add(float64(validationServerFail))
+	}
+}
+
+func IncrementParticipantJoinUpgradeFail(upgradeFail uint32) {
+	if upgradeFail > 0 {
+		promParticipantJoin.WithLabelValues("signal_upgrade_failed", "", "").Add(float64(upgradeFail))
+	}
+}
+
+func IncrementParticipantJoinWriteInitialResponseFail(writeInitialResponseFail uint32) {
+	if writeInitialResponseFail > 0 {
+		promParticipantJoin.WithLabelValues("signal_write_initial_response_failed", "", "").Add(float64(writeInitialResponseFail))
+	}
+}
+
+func IncrementParticipantRtcInit(init uint32) {
+	if init > 0 {
+		participantRTCInit.Add(uint64(init))
+		promParticipantJoin.WithLabelValues("rtc_init", "", "").Add(float64(init))
+	}
+}
+
+func IncrementParticipantRtcConnected(connected uint32, sdk livekit.ClientInfo_SDK) {
+	if connected > 0 {
+		participantRTCConnected.Add(uint64(connected))
+		promParticipantJoin.WithLabelValues("rtc_connected", "", sdk.String()).Add(float64(connected))
+	}
+}
+
+func IncrementParticipantRtcActive(active uint32, warp bool) {
+	if active > 0 {
+		participantRTCActive.Add(uint64(active))
+		promParticipantJoin.WithLabelValues("rtc_active", strconv.FormatBool(warp), "").Add(float64(active))
+	}
+}
+
+func IncrementParticipantRtcCanceled(canceled uint64, warp bool, sdk livekit.ClientInfo_SDK) {
+	if canceled > 0 {
+		participantRTCCanceled.Add(canceled)
+		promParticipantJoin.WithLabelValues("rtc_canceled", strconv.FormatBool(warp), sdk.String()).Add(float64(canceled))
+	}
+}
+
+// todo: check if need to record warp to rtcSucc/Failure
+func IncrementParticipantRtcSuccess(success uint64, warp bool, sdk livekit.ClientInfo_SDK) {
+	if success > 0 {
+		promParticipantJoin.WithLabelValues("rtc_success", strconv.FormatBool(warp), sdk.String()).Add(float64(success))
+	}
+}
+
+func IncrementParticipantRtcFailure(failure uint64, warp bool, sdk livekit.ClientInfo_SDK) {
+	if failure > 0 {
+		promParticipantJoin.WithLabelValues("rtc_failure", strconv.FormatBool(warp), sdk.String()).Add(float64(failure))
 	}
 }
 
@@ -325,12 +488,20 @@ func SubConnection(direction Direction) {
 	promConnections.WithLabelValues(string(direction)).Sub(1)
 }
 
-func RecordForwardLatency(_, latencyAvg uint32) {
-	forwardLatency.Store(latencyAvg)
-	promForwardLatency.Set(float64(latencyAvg))
+func RecordForwardLatencySample(forwardLatency int64) {
+	promForwardLatencyHist.Observe(float64(forwardLatency))
 }
 
-func RecordForwardJitter(_, jitterAvg uint32) {
-	forwardJitter.Store(jitterAvg)
-	promForwardJitter.Set(float64(jitterAvg))
+func RecordForwardLatency(p90 uint32) {
+	forwardLatency.Store(p90)
+	promForwardLatency.Set(float64(p90))
+}
+
+func RecordForwardProcessingPerWrite(mean uint32) {
+	forwardProcessingPerWrite.Store(mean)
+	promForwardProcessingPerWrite.Set(float64(mean))
+}
+
+func RecordForwardProcessingPerWriteSample(processingNs int64) {
+	promForwardProcessingPerWriteHist.Observe(float64(processingNs))
 }

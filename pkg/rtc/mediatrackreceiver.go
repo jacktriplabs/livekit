@@ -15,29 +15,27 @@
 package rtc
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/pion/rtcp"
-	"github.com/pion/webrtc/v3"
+	"github.com/pion/webrtc/v4"
 	"go.uber.org/atomic"
-	"golang.org/x/exp/slices"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/livekit/mediatransportutil/pkg/codec"
+	"github.com/livekit/protocol/codecs/mime"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
-	"github.com/livekit/protocol/utils"
 
-	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu"
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
 	"github.com/livekit/livekit-server/pkg/sfu/rtpstats"
-	"github.com/livekit/livekit-server/pkg/telemetry"
+	sutils "github.com/livekit/livekit-server/pkg/utils"
 )
 
 const (
@@ -76,24 +74,60 @@ func (m mediaTrackReceiverState) String() string {
 
 type simulcastReceiver struct {
 	sfu.TrackReceiver
-	priority int
+	priority  int
+	lock      sync.Mutex
+	regressTo sfu.TrackReceiver
 }
 
 func (r *simulcastReceiver) Priority() int {
 	return r.priority
 }
 
+func (r *simulcastReceiver) AddDownTrack(track sfu.TrackSender) error {
+	r.lock.Lock()
+	if rt := r.regressTo; rt != nil {
+		r.lock.Unlock()
+		// AddDownTrack could be called in downtrack.OnBinding callback, use a goroutine to avoid deadlock
+		go track.SetReceiver(rt)
+		return nil
+	}
+	err := r.TrackReceiver.AddDownTrack(track)
+	r.lock.Unlock()
+	return err
+}
+
+func (r *simulcastReceiver) RegressTo(receiver sfu.TrackReceiver) {
+	r.lock.Lock()
+	r.regressTo = receiver
+	dts := r.GetDownTracks()
+	r.lock.Unlock()
+
+	for _, dt := range dts {
+		dt.SetReceiver(receiver)
+	}
+}
+
+func (r *simulcastReceiver) IsRegressed() bool {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	return r.regressTo != nil
+}
+
+// -----------------------------------------------------
+
 type MediaTrackReceiverParams struct {
-	MediaTrack          types.MediaTrack
-	IsRelayed           bool
-	ParticipantID       livekit.ParticipantID
-	ParticipantIdentity livekit.ParticipantIdentity
-	ParticipantVersion  uint32
-	ReceiverConfig      ReceiverConfig
-	SubscriberConfig    DirectionConfig
-	AudioConfig         config.AudioConfig
-	Telemetry           telemetry.TelemetryService
-	Logger              logger.Logger
+	MediaTrack               types.MediaTrack
+	IsRelayed                bool
+	ParticipantID            func() livekit.ParticipantID
+	ParticipantIdentity      livekit.ParticipantIdentity
+	ParticipantVersion       uint32
+	ReceiverConfig           ReceiverConfig
+	SubscriberConfig         DirectionConfig
+	AudioConfig              sfu.AudioConfig
+	TelemetryListener        func() types.ParticipantTelemetryListener
+	Logger                   logger.Logger
+	RegressionTargetCodec    mime.MimeType
+	PreferVideoSizeFromMedia bool
 }
 
 type MediaTrackReceiver struct {
@@ -106,9 +140,10 @@ type MediaTrackReceiver struct {
 	state              mediaTrackReceiverState
 	isExpectedToResume bool
 
-	onSetupReceiver     func(mime string)
+	onSetupReceiver     func(mime mime.MimeType)
 	onMediaLossFeedback func(dt *sfu.DownTrack, report *rtcp.ReceiverReport)
 	onClose             []func(isExpectedToResume bool)
+	onCodecRegression   func(old, new webrtc.RTPCodecParameters)
 
 	*MediaTrackSubscriptions
 }
@@ -118,33 +153,27 @@ func NewMediaTrackReceiver(params MediaTrackReceiverParams, ti *livekit.TrackInf
 		params: params,
 		state:  mediaTrackReceiverStateOpen,
 	}
-	t.trackInfo.Store(utils.CloneProto(ti))
+	t.trackInfo.Store(proto.CloneOf(ti))
 
 	t.MediaTrackSubscriptions = NewMediaTrackSubscriptions(MediaTrackSubscriptionsParams{
 		MediaTrack:       params.MediaTrack,
 		IsRelayed:        params.IsRelayed,
 		ReceiverConfig:   params.ReceiverConfig,
 		SubscriberConfig: params.SubscriberConfig,
-		Telemetry:        params.Telemetry,
 		Logger:           params.Logger,
 	})
 	t.MediaTrackSubscriptions.OnDownTrackCreated(t.onDownTrackCreated)
-
-	if ti.Muted {
-		t.SetMuted(true)
-	}
 	return t
 }
 
 func (t *MediaTrackReceiver) Restart() {
-	hq := buffer.VideoQualityToSpatialLayer(livekit.VideoQuality_HIGH, t.TrackInfo())
-
 	for _, receiver := range t.loadReceivers() {
+		hq := buffer.GetSpatialLayerForVideoQuality(receiver.Mime(), livekit.VideoQuality_HIGH, t.TrackInfo())
 		receiver.SetMaxExpectedSpatialLayer(hq)
 	}
 }
 
-func (t *MediaTrackReceiver) OnSetupReceiver(f func(mime string)) {
+func (t *MediaTrackReceiver) OnSetupReceiver(f func(mime mime.MimeType)) {
 	t.lock.Lock()
 	t.onSetupReceiver = f
 	t.lock.Unlock()
@@ -161,45 +190,41 @@ func (t *MediaTrackReceiver) SetupReceiver(receiver sfu.TrackReceiver, priority 
 	receivers := slices.Clone(t.receivers)
 
 	// codec position maybe taken by DummyReceiver, check and upgrade to WebRTCReceiver
-	receiverToAdd := receiver
-	idx := -1
-	for i, r := range receivers {
-		if strings.EqualFold(r.Codec().MimeType, receiver.Codec().MimeType) {
-			idx = i
+	var existingReceiver bool
+	for _, r := range receivers {
+		if r.Mime() == receiver.Mime() {
+			existingReceiver = true
+			if d, ok := r.TrackReceiver.(*DummyReceiver); ok {
+				d.Upgrade(receiver)
+			} else {
+				t.params.Logger.Errorw("receiver already exists, setup failed", nil, "mime", receiver.Mime())
+			}
 			break
 		}
 	}
-	if idx != -1 {
-		if d, ok := receivers[idx].TrackReceiver.(*DummyReceiver); ok {
-			d.Upgrade(receiver)
-			receiverToAdd = d
-		}
-		// replace receiver
-		receivers = slices.Delete(receivers, idx, idx+1)
+	if !existingReceiver {
+		receivers = append(receivers, &simulcastReceiver{TrackReceiver: receiver, priority: priority})
 	}
-	receivers = append(receivers, &simulcastReceiver{TrackReceiver: receiverToAdd, priority: priority})
 
-	sort.Slice(receivers, func(i, j int) bool {
-		return receivers[i].Priority() < receivers[j].Priority()
+	slices.SortFunc(receivers, func(a, b *simulcastReceiver) int {
+		return sutils.Signum(a.Priority() - b.Priority())
 	})
 
 	if mid != "" {
-		trackInfo := t.TrackInfo()
-
+		trackInfo := t.TrackInfoClone()
 		if priority == 0 {
-			trackInfo = utils.CloneProto(trackInfo)
-			trackInfo.MimeType = receiver.Codec().MimeType
+			trackInfo.MimeType = receiver.Mime().String()
 			trackInfo.Mid = mid
-			t.trackInfo.Store(trackInfo)
 		}
 
 		for i, ci := range trackInfo.Codecs {
 			if i == priority {
-				ci.MimeType = receiver.Codec().MimeType
+				ci.MimeType = receiver.Mime().String()
 				ci.Mid = mid
 				break
 			}
 		}
+		t.trackInfo.Store(trackInfo)
 	}
 
 	t.receivers = receivers
@@ -208,19 +233,98 @@ func (t *MediaTrackReceiver) SetupReceiver(receiver sfu.TrackReceiver, priority 
 
 	var receiverCodecs []string
 	for _, r := range receivers {
-		receiverCodecs = append(receiverCodecs, r.Codec().MimeType)
+		receiverCodecs = append(receiverCodecs, r.Mime().String())
 	}
 	t.params.Logger.Debugw(
 		"setup receiver",
-		"mime", receiver.Codec().MimeType,
+		"mime", receiver.Mime(),
 		"priority", priority,
 		"receivers", receiverCodecs,
 		"mid", mid,
 	)
 
 	if onSetupReceiver != nil {
-		onSetupReceiver(receiver.Codec().MimeType)
+		onSetupReceiver(receiver.Mime())
 	}
+}
+
+func (t *MediaTrackReceiver) HandleReceiverCodecChange(r sfu.TrackReceiver, codec webrtc.RTPCodecParameters, state sfu.ReceiverCodecState) {
+	// TODO: we only support codec regress to backup codec now, so the receiver will not be available
+	// once fallback / regression happens.
+	// We will support codec upgrade in the future then the primary receiver will be available again if
+	// all subscribers of the track negotiate it.
+	if state == sfu.ReceiverCodecStateNormal {
+		return
+	}
+
+	t.lock.Lock()
+	// codec regression, find backup codec and switch all downtracks to it
+	var (
+		oldReceiver         *simulcastReceiver
+		backupCodecReceiver sfu.TrackReceiver
+	)
+	for _, receiver := range t.receivers {
+		if receiver.TrackReceiver == r {
+			oldReceiver = receiver
+			continue
+		}
+		if d, ok := receiver.TrackReceiver.(*DummyReceiver); ok && d.Receiver() == r {
+			oldReceiver = receiver
+			continue
+		}
+
+		if receiver.Mime() == t.params.RegressionTargetCodec {
+			backupCodecReceiver = receiver.TrackReceiver
+		}
+
+		if oldReceiver != nil && backupCodecReceiver != nil {
+			break
+		}
+	}
+
+	if oldReceiver == nil {
+		// should not happen
+		t.params.Logger.Errorw("could not find primary receiver for codec", nil, "codec", codec.MimeType)
+		t.lock.Unlock()
+		return
+	}
+
+	if oldReceiver.IsRegressed() {
+		t.params.Logger.Infow("codec already regressed", "codec", codec.MimeType)
+		t.lock.Unlock()
+		return
+	}
+
+	if backupCodecReceiver == nil {
+		t.params.Logger.Infow("no backup codec found, can't regress codec")
+		t.lock.Unlock()
+		return
+	}
+
+	t.params.Logger.Infow(
+		"regressing codec",
+		"from", codec.MimeType,
+		"to", backupCodecReceiver.Codec().MimeType,
+	)
+
+	// remove old codec from potential codecs
+	for i, c := range t.potentialCodecs {
+		if strings.EqualFold(c.MimeType, codec.MimeType) {
+			t.potentialCodecs = slices.Delete(t.potentialCodecs, i, i+1)
+			break
+		}
+	}
+	onCodecRegression := t.onCodecRegression
+	t.lock.Unlock()
+	oldReceiver.RegressTo(backupCodecReceiver)
+
+	if onCodecRegression != nil {
+		onCodecRegression(codec, backupCodecReceiver.Codec())
+	}
+}
+
+func (t *MediaTrackReceiver) OnCodecRegression(f func(old, new webrtc.RTPCodecParameters)) {
+	t.onCodecRegression = f
 }
 
 func (t *MediaTrackReceiver) SetPotentialCodecs(codecs []webrtc.RTPCodecParameters, headers []webrtc.RTPHeaderExtensionParameter) {
@@ -232,30 +336,30 @@ func (t *MediaTrackReceiver) SetPotentialCodecs(codecs []webrtc.RTPCodecParamete
 	for i, c := range codecs {
 		var exist bool
 		for _, r := range receivers {
-			if strings.EqualFold(c.MimeType, r.Codec().MimeType) {
+			if mime.NormalizeMimeType(c.MimeType) == r.Mime() {
 				exist = true
 				break
 			}
 		}
 		if !exist {
 			receivers = append(receivers, &simulcastReceiver{
-				TrackReceiver: NewDummyReceiver(t.ID(), string(t.PublisherID()), c, headers),
+				TrackReceiver: NewDummyReceiver(t.TrackInfo(), string(t.PublisherID()), c, headers),
 				priority:      i,
 			})
 		}
 	}
-	sort.Slice(receivers, func(i, j int) bool {
-		return receivers[i].Priority() < receivers[j].Priority()
+	slices.SortFunc(receivers, func(a, b *simulcastReceiver) int {
+		return sutils.Signum(a.Priority() - b.Priority())
 	})
 	t.receivers = receivers
 	t.lock.Unlock()
 }
 
-func (t *MediaTrackReceiver) ClearReceiver(mime string, isExpectedToResume bool) {
+func (t *MediaTrackReceiver) ClearReceiver(mime mime.MimeType, isExpectedToResume bool) {
 	t.lock.Lock()
 	receivers := slices.Clone(t.receivers)
 	for idx, receiver := range receivers {
-		if strings.EqualFold(receiver.Codec().MimeType, mime) {
+		if receiver.Mime() == mime {
 			receivers[idx] = receivers[len(receivers)-1]
 			receivers[len(receivers)-1] = nil
 			receivers = receivers[:len(receivers)-1]
@@ -269,16 +373,17 @@ func (t *MediaTrackReceiver) ClearReceiver(mime string, isExpectedToResume bool)
 }
 
 func (t *MediaTrackReceiver) ClearAllReceivers(isExpectedToResume bool) {
-	t.params.Logger.Debugw("clearing all receivers")
+	t.params.Logger.Debugw("clearing all receivers", "isExpectedToResume", isExpectedToResume)
 	t.lock.Lock()
-	receivers := t.receivers
 	t.receivers = nil
 
 	t.isExpectedToResume = isExpectedToResume
 	t.lock.Unlock()
 
-	for _, r := range receivers {
-		t.removeAllSubscribersForMime(r.Codec().MimeType, isExpectedToResume)
+	// RED primary subscribers negotiate Opus, so their downtrack mime differs
+	// from the RED receiver. Clearing the publication must remove every subscriber.
+	for _, subscriberID := range t.MediaTrackSubscriptions.GetAllSubscribers() {
+		t.RemoveSubscriber(subscriberID, isExpectedToResume)
 	}
 }
 
@@ -301,12 +406,15 @@ func (t *MediaTrackReceiver) IsOpen() bool {
 	return true
 }
 
-func (t *MediaTrackReceiver) SetClosing() {
+func (t *MediaTrackReceiver) SetClosing(isExpectedToResume bool) {
 	t.lock.Lock()
 	defer t.lock.Unlock()
+
 	if t.state == mediaTrackReceiverStateOpen {
 		t.state = mediaTrackReceiverStateClosing
 	}
+
+	t.isExpectedToResume = isExpectedToResume
 }
 
 func (t *MediaTrackReceiver) TryClose() bool {
@@ -337,6 +445,8 @@ func (t *MediaTrackReceiver) TryClose() bool {
 }
 
 func (t *MediaTrackReceiver) Close(isExpectedToResume bool) {
+	t.ClearAllReceivers(isExpectedToResume)
+
 	t.lock.Lock()
 	if t.state == mediaTrackReceiverStateClosed {
 		t.lock.Unlock()
@@ -369,7 +479,7 @@ func (t *MediaTrackReceiver) Stream() string {
 }
 
 func (t *MediaTrackReceiver) PublisherID() livekit.ParticipantID {
-	return t.params.ParticipantID
+	return t.params.ParticipantID()
 }
 
 func (t *MediaTrackReceiver) PublisherIdentity() livekit.ParticipantIdentity {
@@ -378,19 +488,6 @@ func (t *MediaTrackReceiver) PublisherIdentity() livekit.ParticipantIdentity {
 
 func (t *MediaTrackReceiver) PublisherVersion() uint32 {
 	return t.params.ParticipantVersion
-}
-
-func (t *MediaTrackReceiver) IsSimulcast() bool {
-	return t.TrackInfo().Simulcast
-}
-
-func (t *MediaTrackReceiver) SetSimulcast(simulcast bool) {
-	t.lock.Lock()
-	defer t.lock.Unlock()
-
-	trackInfo := t.TrackInfoClone()
-	trackInfo.Simulcast = simulcast
-	t.trackInfo.Store(trackInfo)
 }
 
 func (t *MediaTrackReceiver) Name() string {
@@ -406,19 +503,17 @@ func (t *MediaTrackReceiver) SetMuted(muted bool) {
 	trackInfo := t.TrackInfoClone()
 	trackInfo.Muted = muted
 	t.trackInfo.Store(trackInfo)
-
-	receivers := t.receivers
 	t.lock.Unlock()
 
-	for _, receiver := range receivers {
-		receiver.SetUpTrackPaused(muted)
-	}
-
-	t.MediaTrackSubscriptions.SetMuted(muted)
+	t.updateTrackInfoOfReceivers()
 }
 
 func (t *MediaTrackReceiver) IsEncrypted() bool {
 	return t.TrackInfo().Encryption != livekit.Encryption_NONE
+}
+
+func (t *MediaTrackReceiver) HasPacketTrailer() bool {
+	return len(t.TrackInfo().GetPacketTrailerFeatures()) > 0
 }
 
 func (t *MediaTrackReceiver) AddOnClose(f func(isExpectedToResume bool)) {
@@ -450,10 +545,14 @@ func (t *MediaTrackReceiver) AddSubscriber(sub types.LocalParticipant) (types.Su
 	}
 
 	for _, receiver := range receivers {
+		if receiver.IsRegressed() {
+			continue
+		}
+
 		codec := receiver.Codec()
 		var found bool
 		for _, pc := range potentialCodecs {
-			if strings.EqualFold(codec.MimeType, pc.MimeType) {
+			if mime.IsMimeTypeStringEqual(codec.MimeType, pc.MimeType) {
 				found = true
 				break
 			}
@@ -477,8 +576,10 @@ func (t *MediaTrackReceiver) AddSubscriber(sub types.LocalParticipant) (types.Su
 		StreamId:       streamId,
 		UpstreamCodecs: potentialCodecs,
 		Logger:         tLogger,
-		DisableRed:     t.TrackInfo().GetDisableRed() || !t.params.AudioConfig.ActiveREDEncoding,
+		DisableRed:     !IsRedEnabled(t.TrackInfo()) || !t.params.AudioConfig.ActiveREDEncoding,
+		IsEncrypted:    t.IsEncrypted(),
 	})
+	subID := sub.ID()
 	subTrack, err := t.MediaTrackSubscriptions.AddSubscriber(sub, wr)
 
 	// media track could have been closed while adding subscription
@@ -492,7 +593,12 @@ func (t *MediaTrackReceiver) AddSubscriber(sub types.LocalParticipant) (types.Su
 	t.lock.RUnlock()
 
 	if remove {
-		_ = t.MediaTrackSubscriptions.RemoveSubscriber(sub.ID(), isExpectedToResume)
+		t.params.Logger.Debugw(
+			"removing subscriber on a not-open track",
+			"subscriberID", subID,
+			"isExpectedToResume", isExpectedToResume,
+		)
+		_ = t.MediaTrackSubscriptions.RemoveSubscriber(subID, isExpectedToResume)
 		return nil, ErrNotOpen
 	}
 
@@ -505,33 +611,35 @@ func (t *MediaTrackReceiver) RemoveSubscriber(subscriberID livekit.ParticipantID
 	_ = t.MediaTrackSubscriptions.RemoveSubscriber(subscriberID, isExpectedToResume)
 }
 
-func (t *MediaTrackReceiver) removeAllSubscribersForMime(mime string, isExpectedToResume bool) {
-	t.params.Logger.Debugw("removing all subscribers for mime", "mime", mime)
+func (t *MediaTrackReceiver) removeAllSubscribersForMime(mime mime.MimeType, isExpectedToResume bool) {
+	t.params.Logger.Debugw("removing all subscribers for mime", "mime", mime, "isExpectedToResume", isExpectedToResume)
 	for _, subscriberID := range t.MediaTrackSubscriptions.GetAllSubscribersForMime(mime) {
 		t.RemoveSubscriber(subscriberID, isExpectedToResume)
 	}
 }
 
 func (t *MediaTrackReceiver) RevokeDisallowedSubscribers(allowedSubscriberIdentities []livekit.ParticipantIdentity) []livekit.ParticipantIdentity {
-	var revokedSubscriberIdentities []livekit.ParticipantIdentity
+	subTracks := t.MediaTrackSubscriptions.getAllSubscribedTracks()
+	if len(subTracks) == 0 {
+		return nil
+	}
 
-	// LK-TODO: large number of subscribers needs to be solved for this loop
-	for _, subTrack := range t.MediaTrackSubscriptions.getAllSubscribedTracks() {
-		found := false
-		for _, allowedIdentity := range allowedSubscriberIdentities {
-			if subTrack.SubscriberIdentity() == allowedIdentity {
-				found = true
-				break
-			}
+	allowedSet := buildAllowedSubscriberSet(len(subTracks), allowedSubscriberIdentities)
+
+	var revokedSubscriberIdentities []livekit.ParticipantIdentity
+	for _, subTrack := range subTracks {
+		if IsParticipantExemptFromTrackPermissionsRestrictions(subTrack.Subscriber()) {
+			continue
 		}
 
-		if !found {
+		subIdentity := subTrack.SubscriberIdentity()
+		if !isSubscriberAllowed(allowedSubscriberIdentities, allowedSet, subIdentity) {
 			t.params.Logger.Infow("revoking subscription",
-				"subscriber", subTrack.SubscriberIdentity(),
+				"subscriber", subIdentity,
 				"subscriberID", subTrack.SubscriberID(),
 			)
 			t.RemoveSubscriber(subTrack.SubscriberID(), false)
-			revokedSubscriberIdentities = append(revokedSubscriberIdentities, subTrack.SubscriberIdentity())
+			revokedSubscriberIdentities = append(revokedSubscriberIdentities, subIdentity)
 		}
 	}
 
@@ -543,20 +651,45 @@ func (t *MediaTrackReceiver) updateTrackInfoOfReceivers() {
 	for _, r := range t.loadReceivers() {
 		r.UpdateTrackInfo(ti)
 	}
+
+	t.MediaTrackSubscriptions.SetMuted(ti.GetMuted())
 }
 
-func (t *MediaTrackReceiver) SetLayerSsrc(mime string, rid string, ssrc uint32) {
+func (t *MediaTrackReceiver) MaybeSetSimulcast() {
+	// only primary receiver (i.e. receiver at index 0) for legacy use case
+	primaryReceiver := t.PrimaryReceiver()
+	if primaryReceiver == nil {
+		return
+	}
+	if wr, ok := primaryReceiver.(*sfu.WebRTCReceiver); !ok || wr.NumUpTracks() < 2 {
+		return
+	}
+
 	t.lock.Lock()
 	trackInfo := t.TrackInfoClone()
-	layer := buffer.RidToSpatialLayer(rid, trackInfo)
+	if trackInfo.Simulcast {
+		t.lock.Unlock()
+		return
+	}
+	trackInfo.Simulcast = true
+	t.trackInfo.Store(trackInfo)
+	t.lock.Unlock()
+
+	t.updateTrackInfoOfReceivers()
+}
+
+func (t *MediaTrackReceiver) SetLayerSsrcsForRid(mimeType mime.MimeType, rid string, ssrc uint32, repairSSRC uint32) {
+	t.lock.Lock()
+	trackInfo := t.TrackInfoClone()
+	layer := buffer.GetSpatialLayerForRid(mimeType, rid, trackInfo)
 	if layer == buffer.InvalidLayerSpatial {
 		// non-simulcast case will not have `rid`
 		layer = 0
 	}
-	quality := buffer.SpatialLayerToVideoQuality(layer, trackInfo)
+	quality := buffer.GetVideoQualityForSpatialLayer(mimeType, layer, trackInfo)
 	// set video layer ssrc info
 	for i, ci := range trackInfo.Codecs {
-		if !strings.EqualFold(ci.MimeType, mime) {
+		if mime.NormalizeMimeType(ci.MimeType) != mimeType {
 			continue
 		}
 
@@ -574,6 +707,20 @@ func (t *MediaTrackReceiver) SetLayerSsrc(mime string, rid string, ssrc uint32) 
 		}
 		if !ssrcFound && matchingLayer != nil {
 			matchingLayer.Ssrc = ssrc
+			if repairSSRC != 0 {
+				matchingLayer.RepairSsrc = repairSSRC
+			}
+		}
+		if ssrcFound && (matchingLayer.Ssrc != ssrc || matchingLayer.RepairSsrc != repairSSRC) {
+			t.params.Logger.Warnw(
+				"not overriding ssrc", nil,
+				"rid", rid,
+				"ssrc", ssrc,
+				"existingSSRC", matchingLayer.Ssrc,
+				"repairSSRC", repairSSRC,
+				"existingRepairSSRC", matchingLayer.RepairSsrc,
+				"trackInfo", logger.Proto(trackInfo),
+			)
 		}
 
 		// for client don't use simulcast codecs (old client version or single codec)
@@ -588,13 +735,99 @@ func (t *MediaTrackReceiver) SetLayerSsrc(mime string, rid string, ssrc uint32) 
 	t.updateTrackInfoOfReceivers()
 }
 
-func (t *MediaTrackReceiver) UpdateCodecCid(codecs []*livekit.SimulcastCodec) {
+func (t *MediaTrackReceiver) setLayerRtxInfo(ssrc uint32, repairSSRC uint32, rsid string) {
+	t.params.Logger.Debugw("rtx notification", "ssrc", ssrc, "repairSSRC", repairSSRC, "rsid", rsid)
+	if ssrc == 0 || repairSSRC == 0 || rsid == "" {
+		return
+	}
+
+	t.lock.Lock()
+	trackInfo := t.TrackInfoClone()
+
+done:
+	for _, ci := range trackInfo.Codecs {
+		for _, l := range ci.Layers {
+			if l.Ssrc == ssrc {
+				if (l.RepairSsrc != 0 && l.RepairSsrc != repairSSRC) || (l.Rid != "" && l.Rid != rsid) {
+					t.params.Logger.Warnw(
+						"not overriding rtx info", nil,
+						"ssrc", ssrc,
+						"repairSSRC", repairSSRC,
+						"existingRepairSSRC", l.RepairSsrc,
+						"rsid", rsid,
+						"existingRid", l.Rid,
+						"trackInfo", logger.Proto(trackInfo),
+					)
+				} else {
+					l.RepairSsrc = repairSSRC
+					t.params.Logger.Debugw(
+						"set rtx info",
+						"ssrc", ssrc,
+						"repairSSRC", repairSSRC,
+						"rsid", rsid,
+						"trackInfo", logger.Proto(trackInfo),
+					)
+				}
+				break done
+			}
+		}
+	}
+
+	// backwards compatibility
+	for _, l := range trackInfo.Layers {
+		if l.Ssrc == ssrc {
+			if (l.RepairSsrc != 0 && l.RepairSsrc != repairSSRC) || (l.Rid != "" && l.Rid != rsid) {
+				t.params.Logger.Warnw(
+					"not overriding rtx info", nil,
+					"ssrc", ssrc,
+					"repairSSRC", repairSSRC,
+					"existingRepairSSRC", l.RepairSsrc,
+					"rsid", rsid,
+					"existingRid", l.Rid,
+					"trackInfo", logger.Proto(trackInfo),
+				)
+			} else {
+				l.RepairSsrc = repairSSRC
+				t.params.Logger.Debugw(
+					"set rtx info",
+					"ssrc", ssrc,
+					"repairSSRC", repairSSRC,
+					"rsid", rsid,
+					"trackInfo", logger.Proto(trackInfo),
+				)
+			}
+			break
+		}
+	}
+
+	t.trackInfo.Store(trackInfo)
+	t.lock.Unlock()
+
+	// change not propagated as it is internal
+}
+
+func (t *MediaTrackReceiver) UpdateCodecInfo(codecs []*livekit.SimulcastCodec) {
 	t.lock.Lock()
 	trackInfo := t.TrackInfoClone()
 	for _, c := range codecs {
 		for _, origin := range trackInfo.Codecs {
-			if strings.Contains(origin.MimeType, c.Codec) {
+			if mime.GetMimeTypeCodec(origin.MimeType) == mime.NormalizeMimeTypeCodec(c.Codec) {
 				origin.Cid = c.Cid
+
+				if len(c.Layers) != 0 {
+					clonedLayers := make([]*livekit.VideoLayer, 0, len(c.Layers))
+					for _, l := range c.Layers {
+						clonedLayers = append(clonedLayers, proto.CloneOf(l))
+					}
+					origin.Layers = clonedLayers
+
+					mimeType := mime.NormalizeMimeType(origin.MimeType)
+					for _, layer := range origin.Layers {
+						layer.SpatialLayer = buffer.VideoQualityToSpatialLayer(mimeType, layer.Quality, trackInfo)
+						layer.Rid = buffer.VideoQualityToRid(mimeType, layer.Quality, trackInfo, buffer.DefaultVideoLayersRid)
+					}
+				}
+
 				break
 			}
 		}
@@ -605,16 +838,52 @@ func (t *MediaTrackReceiver) UpdateCodecCid(codecs []*livekit.SimulcastCodec) {
 	t.updateTrackInfoOfReceivers()
 }
 
+func (t *MediaTrackReceiver) UpdateCodecSdpCid(mimeType mime.MimeType, sdpCid string) {
+	t.lock.Lock()
+	trackInfo := t.TrackInfoClone()
+	for _, origin := range trackInfo.Codecs {
+		if mime.NormalizeMimeType(origin.MimeType) == mimeType {
+			if sdpCid != origin.Cid {
+				origin.SdpCid = sdpCid
+			}
+		}
+	}
+	t.trackInfo.Store(trackInfo)
+	t.lock.Unlock()
+
+	t.updateTrackInfoOfReceivers()
+}
+
+func (t *MediaTrackReceiver) UpdateCodecRids(mimeType mime.MimeType, rids buffer.VideoLayersRid) {
+	t.lock.Lock()
+	trackInfo := t.TrackInfoClone()
+	for _, origin := range trackInfo.Codecs {
+		originMimeType := mime.NormalizeMimeType(origin.MimeType)
+		if originMimeType != mimeType {
+			continue
+		}
+
+		for _, layer := range origin.Layers {
+			layer.SpatialLayer = buffer.VideoQualityToSpatialLayer(mimeType, layer.Quality, trackInfo)
+			layer.Rid = buffer.VideoQualityToRid(mimeType, layer.Quality, trackInfo, rids)
+		}
+		break
+	}
+	t.trackInfo.Store(trackInfo)
+	t.lock.Unlock()
+
+	t.updateTrackInfoOfReceivers()
+}
+
 func (t *MediaTrackReceiver) UpdateTrackInfo(ti *livekit.TrackInfo) {
-	updateMute := false
-	clonedInfo := utils.CloneProto(ti)
+	clonedInfo := proto.CloneOf(ti)
 
 	t.lock.Lock()
 	trackInfo := t.TrackInfo()
-	// patch Mid and SSRC of codecs/layers by keeping original if available
+	// patch Mid/Rid and Ssrc/RtxSsrc of codecs/layers by keeping original if available
 	for i, ci := range clonedInfo.Codecs {
 		for _, originCi := range trackInfo.Codecs {
-			if !strings.EqualFold(ci.MimeType, originCi.MimeType) {
+			if !mime.IsMimeTypeStringEqual(ci.MimeType, originCi.MimeType) {
 				continue
 			}
 
@@ -628,6 +897,13 @@ func (t *MediaTrackReceiver) UpdateTrackInfo(ti *livekit.TrackInfo) {
 						if originLayer.Ssrc != 0 {
 							layer.Ssrc = originLayer.Ssrc
 						}
+						if originLayer.Rid != "" {
+							layer.Rid = originLayer.Rid
+						}
+
+						if originLayer.RepairSsrc != 0 {
+							layer.RepairSsrc = originLayer.RepairSsrc
+						}
 						break
 					}
 				}
@@ -640,15 +916,8 @@ func (t *MediaTrackReceiver) UpdateTrackInfo(ti *livekit.TrackInfo) {
 			clonedInfo.Layers = ci.Layers
 		}
 	}
-	if trackInfo.Muted != clonedInfo.Muted {
-		updateMute = true
-	}
 	t.trackInfo.Store(clonedInfo)
 	t.lock.Unlock()
-
-	if updateMute {
-		t.SetMuted(clonedInfo.Muted)
-	}
 
 	t.updateTrackInfoOfReceivers()
 }
@@ -660,8 +929,10 @@ func (t *MediaTrackReceiver) UpdateAudioTrack(update *livekit.UpdateLocalAudioTr
 
 	t.lock.Lock()
 	trackInfo := t.TrackInfo()
-	clonedInfo := utils.CloneProto(trackInfo)
-	clonedInfo.AudioFeatures = update.Features
+	clonedInfo := proto.CloneOf(trackInfo)
+
+	clonedInfo.AudioFeatures = sutils.DedupeSlice(update.Features)
+
 	clonedInfo.Stereo = false
 	clonedInfo.DisableDtx = false
 	for _, feature := range update.Features {
@@ -672,6 +943,7 @@ func (t *MediaTrackReceiver) UpdateAudioTrack(update *livekit.UpdateLocalAudioTr
 			clonedInfo.DisableDtx = true
 		}
 	}
+
 	if proto.Equal(trackInfo, clonedInfo) {
 		t.lock.Unlock()
 		return
@@ -682,7 +954,7 @@ func (t *MediaTrackReceiver) UpdateAudioTrack(update *livekit.UpdateLocalAudioTr
 
 	t.updateTrackInfoOfReceivers()
 
-	t.params.Telemetry.TrackPublishedUpdate(context.Background(), t.PublisherID(), clonedInfo)
+	t.params.TelemetryListener().OnTrackPublishedUpdate(t.PublisherID(), clonedInfo)
 	t.params.Logger.Debugw("updated audio track", "before", logger.Proto(trackInfo), "after", logger.Proto(clonedInfo))
 }
 
@@ -693,7 +965,7 @@ func (t *MediaTrackReceiver) UpdateVideoTrack(update *livekit.UpdateLocalVideoTr
 
 	t.lock.Lock()
 	trackInfo := t.TrackInfo()
-	clonedInfo := utils.CloneProto(trackInfo)
+	clonedInfo := proto.CloneOf(trackInfo)
 	clonedInfo.Width = update.Width
 	clonedInfo.Height = update.Height
 	if proto.Equal(trackInfo, clonedInfo) {
@@ -706,8 +978,70 @@ func (t *MediaTrackReceiver) UpdateVideoTrack(update *livekit.UpdateLocalVideoTr
 
 	t.updateTrackInfoOfReceivers()
 
-	t.params.Telemetry.TrackPublishedUpdate(context.Background(), t.PublisherID(), clonedInfo)
+	t.params.TelemetryListener().OnTrackPublishedUpdate(t.PublisherID(), clonedInfo)
 	t.params.Logger.Debugw("updated video track", "before", logger.Proto(trackInfo), "after", logger.Proto(clonedInfo))
+}
+
+func (t *MediaTrackReceiver) UpdateVideoSize(mimeType mime.MimeType) {
+	receiver := t.Receiver(mimeType)
+	if receiver == nil {
+		return
+	}
+
+	var changed bool
+	t.lock.Lock()
+	sizes := receiver.VideoSizes()
+	trackInfo := t.TrackInfo()
+	if announced := buffer.GetVideoLayersForMimeType(mimeType, trackInfo); len(announced) > len(sizes) {
+		t.lock.Unlock()
+		return
+	}
+
+	clonedInfo := proto.CloneOf(trackInfo)
+	var maxWidth, maxHeight uint32
+	for _, size := range sizes {
+		if size.Width > maxWidth {
+			maxWidth = size.Width
+			maxHeight = size.Height
+		}
+	}
+
+	if clonedInfo.Width != maxWidth || clonedInfo.Height != maxHeight {
+		clonedInfo.Width = maxWidth
+		clonedInfo.Height = maxHeight
+		changed = true
+	}
+
+	for ci, c := range clonedInfo.Codecs {
+		if mime.NormalizeMimeType(c.MimeType) == mimeType {
+			for i, l := range c.Layers {
+				if i < len(sizes) && (sizes[i].Width != 0 || sizes[i].Height != 0) &&
+					(l.Width != sizes[i].Width || l.Height != sizes[i].Height) {
+					l.Width = sizes[i].Width
+					l.Height = sizes[i].Height
+					changed = true
+				}
+			}
+
+			// for clients that don't use simulcast codecs (old client version or single codec)
+			if ci == 0 {
+				clonedInfo.Layers = c.Layers
+			}
+		}
+	}
+
+	if !changed {
+		t.lock.Unlock()
+		return
+	}
+
+	t.trackInfo.Store(clonedInfo)
+	t.lock.Unlock()
+
+	t.updateTrackInfoOfReceivers()
+
+	t.params.TelemetryListener().OnTrackPublishedUpdate(t.PublisherID(), clonedInfo)
+	t.params.Logger.Debugw("updated video sizes", "before", logger.Proto(trackInfo), "after", logger.Proto(clonedInfo))
 }
 
 func (t *MediaTrackReceiver) TrackInfo() *livekit.TrackInfo {
@@ -715,19 +1049,20 @@ func (t *MediaTrackReceiver) TrackInfo() *livekit.TrackInfo {
 }
 
 func (t *MediaTrackReceiver) TrackInfoClone() *livekit.TrackInfo {
-	return utils.CloneProto(t.TrackInfo())
+	return proto.CloneOf(t.TrackInfo())
 }
 
-func (t *MediaTrackReceiver) NotifyMaxLayerChange(maxLayer int32) {
+func (t *MediaTrackReceiver) NotifyMaxLayerChange(mimeType mime.MimeType, maxLayer int32) {
 	trackInfo := t.TrackInfo()
-	quality := buffer.SpatialLayerToVideoQuality(maxLayer, trackInfo)
+	quality := buffer.GetVideoQualityForSpatialLayer(mimeType, maxLayer, trackInfo)
 	ti := &livekit.TrackInfo{
 		Sid:    trackInfo.Sid,
 		Type:   trackInfo.Type,
 		Layers: []*livekit.VideoLayer{{Quality: quality}},
 	}
 	if quality != livekit.VideoQuality_OFF {
-		for _, layer := range trackInfo.Layers {
+		layers := buffer.GetVideoLayersForMimeType(mimeType, trackInfo)
+		for _, layer := range layers {
 			if layer.Quality == quality {
 				ti.Layers[0].Width = layer.Width
 				ti.Layers[0].Height = layer.Height
@@ -736,12 +1071,12 @@ func (t *MediaTrackReceiver) NotifyMaxLayerChange(maxLayer int32) {
 		}
 	}
 
-	t.params.Telemetry.TrackPublishedUpdate(context.Background(), t.PublisherID(), ti)
+	t.params.TelemetryListener().OnTrackPublishedUpdate(t.PublisherID(), ti)
 }
 
 // GetQualityForDimension finds the closest quality to use for desired dimensions
 // affords a 20% tolerance on dimension
-func (t *MediaTrackReceiver) GetQualityForDimension(width, height uint32) livekit.VideoQuality {
+func (t *MediaTrackReceiver) GetQualityForDimension(mimeType mime.MimeType, width, height uint32) livekit.VideoQuality {
 	quality := livekit.VideoQuality_HIGH
 	if t.Kind() == livekit.TrackType_AUDIO {
 		return quality
@@ -749,7 +1084,12 @@ func (t *MediaTrackReceiver) GetQualityForDimension(width, height uint32) liveki
 
 	trackInfo := t.TrackInfo()
 
-	if trackInfo.Height == 0 {
+	var mediaSizes []codec.VideoSize
+	if receiver := t.Receiver(mimeType); receiver != nil {
+		mediaSizes = receiver.VideoSizes()
+	}
+
+	if trackInfo.Height == 0 && len(mediaSizes) == 0 {
 		return quality
 	}
 	origSize := trackInfo.Height
@@ -760,19 +1100,38 @@ func (t *MediaTrackReceiver) GetQualityForDimension(width, height uint32) liveki
 		requestedSize = width
 	}
 
+	if origSize == 0 {
+		for i := len(mediaSizes) - 1; i >= 0; i-- {
+			if mediaSizes[i].Height > 0 {
+				origSize = min(mediaSizes[i].Width, mediaSizes[i].Height)
+				break
+			}
+		}
+	}
+
 	// default sizes representing qualities low - high
 	layerSizes := []uint32{180, 360, origSize}
 	var providedSizes []uint32
-	for _, layer := range trackInfo.Layers {
+	for _, layer := range buffer.GetVideoLayersForMimeType(mimeType, trackInfo) {
 		providedSizes = append(providedSizes, layer.Height)
 	}
+
+	if len(providedSizes) == 0 || providedSizes[0] == 0 || t.params.PreferVideoSizeFromMedia {
+		if len(mediaSizes) > 0 {
+			providedSizes = providedSizes[:0]
+			for _, size := range mediaSizes {
+				providedSizes = append(providedSizes, size.Height)
+			}
+		} else {
+			t.params.Logger.Debugw("no video sizes provided by receiver, using track info sizes")
+		}
+	}
+
 	if len(providedSizes) > 0 {
 		layerSizes = providedSizes
 		// comparing height always
 		requestedSize = height
-		sort.Slice(layerSizes, func(i, j int) bool {
-			return layerSizes[i] < layerSizes[j]
-		})
+		slices.Sort(layerSizes)
 	}
 
 	// finds the highest layer with smallest dimensions that still satisfy client demands
@@ -790,7 +1149,7 @@ func (t *MediaTrackReceiver) GetQualityForDimension(width, height uint32) liveki
 }
 
 func (t *MediaTrackReceiver) GetAudioLevel() (float64, bool) {
-	receiver := t.PrimaryReceiver()
+	receiver := t.ActiveReceiver()
 	if receiver == nil {
 		return 0, false
 	}
@@ -808,8 +1167,8 @@ func (t *MediaTrackReceiver) onDownTrackCreated(downTrack *sfu.DownTrack) {
 	}
 }
 
-func (t *MediaTrackReceiver) DebugInfo() map[string]interface{} {
-	info := map[string]interface{}{
+func (t *MediaTrackReceiver) DebugInfo() map[string]any {
+	info := map[string]any{
 		"ID":       t.ID(),
 		"Kind":     t.Kind().String(),
 		"PubMuted": t.IsMuted(),
@@ -835,9 +1194,19 @@ func (t *MediaTrackReceiver) PrimaryReceiver() sfu.TrackReceiver {
 	return receivers[0].TrackReceiver
 }
 
-func (t *MediaTrackReceiver) Receiver(mime string) sfu.TrackReceiver {
+func (t *MediaTrackReceiver) ActiveReceiver() sfu.TrackReceiver {
 	for _, r := range t.loadReceivers() {
-		if strings.EqualFold(r.Codec().MimeType, mime) {
+		if r.IsRegressed() {
+			return r.TrackReceiver
+		}
+	}
+
+	return t.PrimaryReceiver()
+}
+
+func (t *MediaTrackReceiver) Receiver(mime mime.MimeType) sfu.TrackReceiver {
+	for _, r := range t.loadReceivers() {
+		if r.Mime() == mime {
 			if dr, ok := r.TrackReceiver.(*DummyReceiver); ok {
 				return dr.Receiver()
 			}
@@ -870,8 +1239,8 @@ func (t *MediaTrackReceiver) SetRTT(rtt uint32) {
 	}
 }
 
-func (t *MediaTrackReceiver) GetTemporalLayerForSpatialFps(spatial int32, fps uint32, mime string) int32 {
-	receiver := t.Receiver(mime)
+func (t *MediaTrackReceiver) GetTemporalLayerForSpatialFps(mimeType mime.MimeType, spatial int32, fps uint32) int32 {
+	receiver := t.Receiver(mimeType)
 	if receiver == nil {
 		return buffer.DefaultMaxLayerTemporal
 	}

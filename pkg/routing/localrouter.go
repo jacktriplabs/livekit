@@ -16,14 +16,14 @@ package routing
 
 import (
 	"context"
-	"sync"
 	"time"
 
+	"github.com/frostbyte73/core"
 	"go.uber.org/atomic"
 
+	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
-	"github.com/livekit/protocol/utils"
 )
 
 var _ Router = (*LocalRouter)(nil)
@@ -33,33 +33,33 @@ type LocalRouter struct {
 	currentNode       LocalNode
 	signalClient      SignalClient
 	roomManagerClient RoomManagerClient
+	nodeStatsConfig   config.NodeStatsConfig
 
-	lock sync.RWMutex
 	// channels for each participant
 	requestChannels  map[string]*MessageChannel
 	responseChannels map[string]*MessageChannel
 	isStarted        atomic.Bool
+	stopped          core.Fuse
 }
 
 func NewLocalRouter(
 	currentNode LocalNode,
 	signalClient SignalClient,
 	roomManagerClient RoomManagerClient,
+	nodeStatsConfig config.NodeStatsConfig,
 ) *LocalRouter {
 	return &LocalRouter{
 		currentNode:       currentNode,
 		signalClient:      signalClient,
 		roomManagerClient: roomManagerClient,
+		nodeStatsConfig:   nodeStatsConfig,
 		requestChannels:   make(map[string]*MessageChannel),
 		responseChannels:  make(map[string]*MessageChannel),
 	}
 }
 
 func (r *LocalRouter) GetNodeForRoom(_ context.Context, _ livekit.RoomName) (*livekit.Node, error) {
-	r.lock.Lock()
-	defer r.lock.Unlock()
-	node := utils.CloneProto((*livekit.Node)(r.currentNode))
-	return node, nil
+	return r.currentNode.Clone(), nil
 }
 
 func (r *LocalRouter) SetNodeForRoom(_ context.Context, _ livekit.RoomName, _ livekit.NodeID) error {
@@ -83,20 +83,20 @@ func (r *LocalRouter) RemoveDeadNodes() error {
 }
 
 func (r *LocalRouter) GetNode(nodeID livekit.NodeID) (*livekit.Node, error) {
-	if nodeID == livekit.NodeID(r.currentNode.Id) {
-		return r.currentNode, nil
+	if nodeID == r.currentNode.NodeID() {
+		return r.currentNode.Clone(), nil
 	}
 	return nil, ErrNotFound
 }
 
 func (r *LocalRouter) ListNodes() ([]*livekit.Node, error) {
 	return []*livekit.Node{
-		r.currentNode,
+		r.currentNode.Clone(),
 	}, nil
 }
 
 func (r *LocalRouter) CreateRoom(ctx context.Context, req *livekit.CreateRoomRequest) (res *livekit.Room, err error) {
-	return r.CreateRoomWithNodeID(ctx, req, livekit.NodeID(r.currentNode.Id))
+	return r.CreateRoomWithNodeID(ctx, req, r.currentNode.NodeID())
 }
 
 func (r *LocalRouter) CreateRoomWithNodeID(ctx context.Context, req *livekit.CreateRoomRequest, nodeID livekit.NodeID) (res *livekit.Room, err error) {
@@ -104,13 +104,14 @@ func (r *LocalRouter) CreateRoomWithNodeID(ctx context.Context, req *livekit.Cre
 }
 
 func (r *LocalRouter) StartParticipantSignal(ctx context.Context, roomName livekit.RoomName, pi ParticipantInit) (res StartParticipantSignalResults, err error) {
-	return r.StartParticipantSignalWithNodeID(ctx, roomName, pi, livekit.NodeID(r.currentNode.Id))
+	return r.StartParticipantSignalWithNodeID(ctx, roomName, pi, r.currentNode.NodeID())
 }
 
 func (r *LocalRouter) StartParticipantSignalWithNodeID(ctx context.Context, roomName livekit.RoomName, pi ParticipantInit, nodeID livekit.NodeID) (res StartParticipantSignalResults, err error) {
 	connectionID, reqSink, resSource, err := r.signalClient.StartParticipantSignal(ctx, roomName, pi, nodeID)
 	if err != nil {
-		logger.Errorw("could not handle new participant", err,
+		logger.Errorw(
+			"could not handle new participant", err,
 			"room", roomName,
 			"participant", pi.Identity,
 			"connID", connectionID,
@@ -136,27 +137,25 @@ func (r *LocalRouter) Start() error {
 }
 
 func (r *LocalRouter) Drain() {
-	r.lock.Lock()
-	defer r.lock.Unlock()
-	r.currentNode.State = livekit.NodeState_SHUTTING_DOWN
+	r.currentNode.SetState(livekit.NodeState_SHUTTING_DOWN)
 }
 
-func (r *LocalRouter) Stop() {}
+func (r *LocalRouter) Stop() {
+	r.stopped.Break()
+}
 
 func (r *LocalRouter) GetRegion() string {
-	return r.currentNode.Region
+	return r.currentNode.Region()
 }
 
 func (r *LocalRouter) statsWorker() {
 	for {
-		if !r.isStarted.Load() {
+		select {
+		case <-r.stopped.Watch():
 			return
+		case <-time.After(r.nodeStatsConfig.StatsUpdateInterval):
+			r.currentNode.UpdateNodeStats()
 		}
-		// update every 10 seconds
-		<-time.After(statsUpdateInterval)
-		r.lock.Lock()
-		r.currentNode.Stats.UpdatedAt = time.Now().Unix()
-		r.lock.Unlock()
 	}
 }
 

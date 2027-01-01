@@ -16,17 +16,21 @@ package rtc
 
 import (
 	"errors"
-	"strings"
+	"maps"
+	"slices"
 	"sync"
 
-	"github.com/pion/webrtc/v3"
+	"github.com/pion/webrtc/v4"
 	"go.uber.org/atomic"
-	"golang.org/x/exp/slices"
 
+	"github.com/livekit/mediatransportutil/pkg/codec"
+	protoCodecs "github.com/livekit/protocol/codecs"
+	"github.com/livekit/protocol/codecs/mime"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 
 	"github.com/livekit/livekit-server/pkg/sfu"
+	"github.com/livekit/livekit-server/pkg/sfu/buffer"
 )
 
 // wrapper around WebRTC receiver, overriding its ID
@@ -38,37 +42,34 @@ type WrappedReceiverParams struct {
 	UpstreamCodecs []webrtc.RTPCodecParameters
 	Logger         logger.Logger
 	DisableRed     bool
+	IsEncrypted    bool
 }
 
 type WrappedReceiver struct {
+	lock sync.Mutex
+
 	sfu.TrackReceiver
 	params           WrappedReceiverParams
 	receivers        []sfu.TrackReceiver
 	codecs           []webrtc.RTPCodecParameters
-	determinedCodec  webrtc.RTPCodecCapability
 	onReadyCallbacks []func()
 }
 
 func NewWrappedReceiver(params WrappedReceiverParams) *WrappedReceiver {
 	sfuReceivers := make([]sfu.TrackReceiver, 0, len(params.Receivers))
 	for _, r := range params.Receivers {
-		sfuReceivers = append(sfuReceivers, r.TrackReceiver)
+		sfuReceivers = append(sfuReceivers, r)
 	}
 
 	codecs := params.UpstreamCodecs
 	if len(codecs) == 1 {
-		if strings.EqualFold(codecs[0].MimeType, sfu.MimeTypeAudioRed) {
+		normalizedMimeType := mime.NormalizeMimeType(codecs[0].MimeType)
+		if normalizedMimeType == mime.MimeTypeRED {
 			// if upstream is opus/red, then add opus to match clients that don't support red
-			codecs = append(codecs, webrtc.RTPCodecParameters{
-				RTPCodecCapability: OpusCodecCapability,
-				PayloadType:        111,
-			})
-		} else if !params.DisableRed && strings.EqualFold(codecs[0].MimeType, webrtc.MimeTypeOpus) {
+			codecs = append(codecs, protoCodecs.OpusCodecParameters)
+		} else if !params.DisableRed && normalizedMimeType == mime.MimeTypeOpus {
 			// if upstream is opus only and red enabled, add red to match clients that support red
-			codecs = append(codecs, webrtc.RTPCodecParameters{
-				RTPCodecCapability: RedCodecCapability,
-				PayloadType:        63,
-			})
+			codecs = append(codecs, protoCodecs.RedCodecParameters)
 			// prefer red codec
 			codecs[0], codecs[1] = codecs[1], codecs[0]
 		}
@@ -89,85 +90,134 @@ func (r *WrappedReceiver) StreamID() string {
 	return r.params.StreamId
 }
 
-// DetermineReceiver determines the receiver of negotiated codec and return ready state of the receiver
-func (r *WrappedReceiver) DetermineReceiver(codec webrtc.RTPCodecCapability) bool {
-	r.determinedCodec = codec
-	for _, receiver := range r.receivers {
-		if c := receiver.Codec(); strings.EqualFold(c.MimeType, codec.MimeType) {
-			r.TrackReceiver = receiver
-			break
-		} else if strings.EqualFold(c.MimeType, sfu.MimeTypeAudioRed) && strings.EqualFold(codec.MimeType, webrtc.MimeTypeOpus) {
-			// audio opus/red can match opus only
-			r.TrackReceiver = receiver.GetPrimaryReceiverForRed()
-			break
-		} else if strings.EqualFold(c.MimeType, webrtc.MimeTypeOpus) && strings.EqualFold(codec.MimeType, sfu.MimeTypeAudioRed) {
-			r.TrackReceiver = receiver.GetRedReceiver()
-			break
-		}
-	}
-	if r.TrackReceiver == nil {
-		r.params.Logger.Errorw("can't determine receiver for codec", nil, "codec", codec.MimeType)
-		if len(r.receivers) > 0 {
-			r.TrackReceiver = r.receivers[0]
-		}
-	}
-	if r.TrackReceiver != nil {
-		for _, f := range r.onReadyCallbacks {
-			r.TrackReceiver.AddOnReady(f)
-		}
-		r.onReadyCallbacks = nil
+// DetermineReceiver determines the receiver of negotiated codec and returns
+//
+// isAvailable: returns true if given codec is a potential codec from publisher or if an existing published codec can be translated
+// needsPublish: indicates if the codec is needed from publisher, some combinations can be achieved via codec translation internally,
+//
+//	example: unencrypted opus -> RED translation and vice-versa can be done without the need for publisher to send the other codec.
+func (r *WrappedReceiver) DetermineReceiver(codec webrtc.RTPCodecCapability) (isAvailable bool, needsPublish bool) {
+	r.lock.Lock()
 
-		if d, ok := r.TrackReceiver.(*DummyReceiver); ok {
-			return d.IsReady()
+	reason := "no matching receiver"
+	codecMimeType := mime.NormalizeMimeType(codec.MimeType)
+	var trackReceiver sfu.TrackReceiver
+	for _, receiver := range r.receivers {
+		receiverMimeType := receiver.Mime()
+		if receiverMimeType == codecMimeType {
+			trackReceiver = receiver
+			isAvailable = true
+			needsPublish = true
+			break
 		}
-		return true
+
+		if receiverMimeType == mime.MimeTypeRED && codecMimeType == mime.MimeTypeOpus {
+			// audio opus/red can match opus only
+			if !r.params.IsEncrypted { // cannot match encrypted source
+				trackReceiver = receiver.GetPrimaryReceiverForRed()
+				isAvailable = true
+				break
+			} else {
+				reason = "encrypted source"
+			}
+		} else if receiverMimeType == mime.MimeTypeOpus && codecMimeType == mime.MimeTypeRED {
+			if !r.params.IsEncrypted { // cannot match encrypted source
+				trackReceiver = receiver.GetRedReceiver()
+				isAvailable = true
+				break
+			} else {
+				reason = "encrypted source"
+			}
+		}
+
 	}
-	return false
+	if trackReceiver == nil {
+		r.lock.Unlock()
+		r.params.Logger.Warnw(
+			"can't determine receiver for codec", nil,
+			"codec", codec.MimeType,
+			"reason", reason,
+		)
+		return
+	}
+	r.TrackReceiver = trackReceiver
+
+	onReadyCallbacks := r.onReadyCallbacks
+	r.onReadyCallbacks = nil
+	r.lock.Unlock()
+
+	for _, f := range onReadyCallbacks {
+		trackReceiver.AddOnReady(f)
+	}
+
+	return
 }
 
 func (r *WrappedReceiver) Codecs() []webrtc.RTPCodecParameters {
 	return slices.Clone(r.codecs)
 }
 
+// BindableCodecs returns the codecs a downtrack can bind. An encrypted source cannot
+// be converted between RED and Opus, so only its published codecs bind.
+func (r *WrappedReceiver) BindableCodecs() []webrtc.RTPCodecParameters {
+	if r.params.IsEncrypted {
+		return slices.Clone(r.params.UpstreamCodecs)
+	}
+	return slices.Clone(r.codecs)
+}
+
 func (r *WrappedReceiver) DeleteDownTrack(participantID livekit.ParticipantID) {
-	if r.TrackReceiver != nil {
-		r.TrackReceiver.DeleteDownTrack(participantID)
+	r.lock.Lock()
+	trackReceiver := r.TrackReceiver
+	r.lock.Unlock()
+
+	if trackReceiver != nil {
+		trackReceiver.DeleteDownTrack(participantID)
 	}
 }
 
 func (r *WrappedReceiver) AddOnReady(f func()) {
-	if r.TrackReceiver != nil {
-		r.TrackReceiver.AddOnReady(f)
-	} else {
+	r.lock.Lock()
+	trackReceiver := r.TrackReceiver
+	if trackReceiver == nil {
 		r.onReadyCallbacks = append(r.onReadyCallbacks, f)
+		r.lock.Unlock()
+		return
 	}
+	r.lock.Unlock()
+
+	trackReceiver.AddOnReady(f)
 }
 
 // --------------------------------------------
 
 type DummyReceiver struct {
 	receiver         atomic.Value
-	trackID          livekit.TrackID
+	trackInfo        *livekit.TrackInfo
 	streamId         string
 	codec            webrtc.RTPCodecParameters
 	headerExtensions []webrtc.RTPHeaderExtensionParameter
 
-	downTrackLock    sync.Mutex
-	downTracks       map[livekit.ParticipantID]sfu.TrackSender
-	onReadyCallbacks []func()
+	downTrackLock      sync.Mutex
+	downTracks         map[livekit.ParticipantID]sfu.TrackSender
+	onReadyCallbacks   []func()
+	onCodecStateChange []func(webrtc.RTPCodecParameters, sfu.ReceiverCodecState)
 
 	settingsLock          sync.Mutex
 	maxExpectedLayerValid bool
 	maxExpectedLayer      int32
-	pausedValid           bool
-	paused                bool
 
 	redReceiver, primaryReceiver *DummyRedReceiver
 }
 
-func NewDummyReceiver(trackID livekit.TrackID, streamId string, codec webrtc.RTPCodecParameters, headerExtensions []webrtc.RTPHeaderExtensionParameter) *DummyReceiver {
+func NewDummyReceiver(
+	trackInfo *livekit.TrackInfo,
+	streamId string,
+	codec webrtc.RTPCodecParameters,
+	headerExtensions []webrtc.RTPHeaderExtensionParameter,
+) *DummyReceiver {
 	return &DummyReceiver{
-		trackID:          trackID,
+		trackInfo:        trackInfo,
 		streamId:         streamId,
 		codec:            codec,
 		headerExtensions: headerExtensions,
@@ -181,34 +231,45 @@ func (d *DummyReceiver) Receiver() sfu.TrackReceiver {
 }
 
 func (d *DummyReceiver) Upgrade(receiver sfu.TrackReceiver) {
+	// publish the receiver under downTrackLock: a DeleteDownTrack that saw it before the
+	// pending down tracks moved would delete from the receiver, not the pending map, and
+	// the move below would then register the deleted down track on the receiver
+	d.downTrackLock.Lock()
 	if !d.receiver.CompareAndSwap(nil, receiver) {
+		d.downTrackLock.Unlock()
 		return
 	}
 
-	d.downTrackLock.Lock()
 	for _, t := range d.downTracks {
 		receiver.AddDownTrack(t)
 	}
 	d.downTracks = make(map[livekit.ParticipantID]sfu.TrackSender)
+
 	onReadyCallbacks := d.onReadyCallbacks
 	d.onReadyCallbacks = nil
+
+	codecChange := d.onCodecStateChange
+	d.onCodecStateChange = nil
 	d.downTrackLock.Unlock()
 
 	for _, f := range onReadyCallbacks {
 		receiver.AddOnReady(f)
 	}
 
+	for _, f := range codecChange {
+		receiver.AddOnCodecStateChange(f)
+	}
+
 	d.settingsLock.Lock()
-	if d.maxExpectedLayerValid {
+	maxExpectedLayerValid := d.maxExpectedLayerValid
+	d.maxExpectedLayerValid = false
+	d.settingsLock.Unlock()
+
+	if maxExpectedLayerValid {
 		receiver.SetMaxExpectedSpatialLayer(d.maxExpectedLayer)
 	}
-	d.maxExpectedLayerValid = false
 
-	if d.pausedValid {
-		receiver.SetUpTrackPaused(d.paused)
-	}
-	d.pausedValid = false
-
+	d.settingsLock.Lock()
 	if d.primaryReceiver != nil {
 		d.primaryReceiver.upgrade(receiver)
 	}
@@ -219,7 +280,7 @@ func (d *DummyReceiver) Upgrade(receiver sfu.TrackReceiver) {
 }
 
 func (d *DummyReceiver) TrackID() livekit.TrackID {
-	return d.trackID
+	return livekit.TrackID(d.trackInfo.Sid)
 }
 
 func (d *DummyReceiver) StreamID() string {
@@ -227,67 +288,73 @@ func (d *DummyReceiver) StreamID() string {
 }
 
 func (d *DummyReceiver) Codec() webrtc.RTPCodecParameters {
-	if r, ok := d.receiver.Load().(sfu.TrackReceiver); ok {
-		return r.Codec()
+	if receiver := d.getReceiver(); receiver != nil {
+		return receiver.Codec()
 	}
 	return d.codec
 }
 
+func (d *DummyReceiver) Mime() mime.MimeType {
+	if receiver := d.getReceiver(); receiver != nil {
+		return receiver.Mime()
+	}
+	return mime.NormalizeMimeType(d.codec.MimeType)
+}
+
+func (d *DummyReceiver) VideoLayerMode() livekit.VideoLayer_Mode {
+	if receiver := d.getReceiver(); receiver != nil {
+		return receiver.VideoLayerMode()
+	}
+	return buffer.GetVideoLayerModeForMimeType(d.Mime(), d.TrackInfo())
+}
+
 func (d *DummyReceiver) HeaderExtensions() []webrtc.RTPHeaderExtensionParameter {
-	if r, ok := d.receiver.Load().(sfu.TrackReceiver); ok {
-		return r.HeaderExtensions()
+	if receiver := d.getReceiver(); receiver != nil {
+		return receiver.HeaderExtensions()
 	}
 	return d.headerExtensions
 }
 
-func (d *DummyReceiver) ReadRTP(buf []byte, layer uint8, esn uint64) (int, error) {
-	if r, ok := d.receiver.Load().(sfu.TrackReceiver); ok {
-		return r.ReadRTP(buf, layer, esn)
+func (d *DummyReceiver) ReadRTP(buf []byte, layer uint8, esn uint64, streamGeneration uint64) (int, error) {
+	if receiver := d.getReceiver(); receiver != nil {
+		return receiver.ReadRTP(buf, layer, esn, streamGeneration)
 	}
 	return 0, errors.New("no receiver")
 }
 
 func (d *DummyReceiver) GetLayeredBitrate() ([]int32, sfu.Bitrates) {
-	if r, ok := d.receiver.Load().(sfu.TrackReceiver); ok {
-		return r.GetLayeredBitrate()
+	if receiver := d.getReceiver(); receiver != nil {
+		return receiver.GetLayeredBitrate()
 	}
 	return nil, sfu.Bitrates{}
 }
 
 func (d *DummyReceiver) GetAudioLevel() (float64, bool) {
-	if r, ok := d.receiver.Load().(sfu.TrackReceiver); ok {
-		return r.GetAudioLevel()
+	if receiver := d.getReceiver(); receiver != nil {
+		return receiver.GetAudioLevel()
 	}
 	return 0, false
 }
 
 func (d *DummyReceiver) SendPLI(layer int32, force bool) {
-	if r, ok := d.receiver.Load().(sfu.TrackReceiver); ok {
-		r.SendPLI(layer, force)
-	}
-}
-
-func (d *DummyReceiver) SetUpTrackPaused(paused bool) {
-	d.settingsLock.Lock()
-	defer d.settingsLock.Unlock()
-	if r, ok := d.receiver.Load().(sfu.TrackReceiver); ok {
-		d.pausedValid = false
-		r.SetUpTrackPaused(paused)
-	} else {
-		d.pausedValid = true
-		d.paused = paused
+	if receiver := d.getReceiver(); receiver != nil {
+		receiver.SendPLI(layer, force)
 	}
 }
 
 func (d *DummyReceiver) SetMaxExpectedSpatialLayer(layer int32) {
 	d.settingsLock.Lock()
-	defer d.settingsLock.Unlock()
-	if r, ok := d.receiver.Load().(sfu.TrackReceiver); ok {
+	receiver := d.getReceiver()
+	if receiver != nil {
 		d.maxExpectedLayerValid = false
-		r.SetMaxExpectedSpatialLayer(layer)
 	} else {
 		d.maxExpectedLayerValid = true
 		d.maxExpectedLayer = layer
+	}
+	d.settingsLock.Unlock()
+
+	if receiver != nil {
+		receiver.SetMaxExpectedSpatialLayer(layer)
 	}
 }
 
@@ -295,8 +362,8 @@ func (d *DummyReceiver) AddDownTrack(track sfu.TrackSender) error {
 	d.downTrackLock.Lock()
 	defer d.downTrackLock.Unlock()
 
-	if r, ok := d.receiver.Load().(sfu.TrackReceiver); ok {
-		r.AddDownTrack(track)
+	if receiver := d.getReceiver(); receiver != nil {
+		receiver.AddDownTrack(track)
 	} else {
 		d.downTracks[track.SubscriberID()] = track
 	}
@@ -307,43 +374,53 @@ func (d *DummyReceiver) DeleteDownTrack(subscriberID livekit.ParticipantID) {
 	d.downTrackLock.Lock()
 	defer d.downTrackLock.Unlock()
 
-	if r, ok := d.receiver.Load().(sfu.TrackReceiver); ok {
-		r.DeleteDownTrack(subscriberID)
+	if receiver := d.getReceiver(); receiver != nil {
+		receiver.DeleteDownTrack(subscriberID)
 	} else {
 		delete(d.downTracks, subscriberID)
 	}
 }
 
-func (d *DummyReceiver) DebugInfo() map[string]interface{} {
-	if r, ok := d.receiver.Load().(sfu.TrackReceiver); ok {
-		return r.DebugInfo()
+func (d *DummyReceiver) GetDownTracks() []sfu.TrackSender {
+	d.downTrackLock.Lock()
+	defer d.downTrackLock.Unlock()
+
+	if receiver := d.getReceiver(); receiver != nil {
+		return receiver.GetDownTracks()
+	}
+	return slices.Collect(maps.Values(d.downTracks))
+}
+
+func (d *DummyReceiver) DebugInfo() map[string]any {
+	if receiver := d.getReceiver(); receiver != nil {
+		return receiver.DebugInfo()
 	}
 	return nil
 }
 
 func (d *DummyReceiver) GetTemporalLayerFpsForSpatial(spatial int32) []float32 {
-	if r, ok := d.receiver.Load().(sfu.TrackReceiver); ok {
-		return r.GetTemporalLayerFpsForSpatial(spatial)
+	if receiver := d.getReceiver(); receiver != nil {
+		return receiver.GetTemporalLayerFpsForSpatial(spatial)
 	}
 	return nil
 }
 
 func (d *DummyReceiver) TrackInfo() *livekit.TrackInfo {
-	if r, ok := d.receiver.Load().(sfu.TrackReceiver); ok {
-		return r.TrackInfo()
+	if receiver := d.getReceiver(); receiver != nil {
+		return receiver.TrackInfo()
 	}
-	return nil
+	return d.trackInfo
 }
 
 func (d *DummyReceiver) UpdateTrackInfo(ti *livekit.TrackInfo) {
-	if r, ok := d.receiver.Load().(sfu.TrackReceiver); ok {
-		r.UpdateTrackInfo(ti)
+	if receiver := d.getReceiver(); receiver != nil {
+		receiver.UpdateTrackInfo(ti)
 	}
 }
 
 func (d *DummyReceiver) IsClosed() bool {
-	if r, ok := d.receiver.Load().(sfu.TrackReceiver); ok {
-		return r.IsClosed()
+	if receiver := d.getReceiver(); receiver != nil {
+		return receiver.IsClosed()
 	}
 	return false
 }
@@ -374,18 +451,16 @@ func (d *DummyReceiver) GetRedReceiver() sfu.TrackReceiver {
 }
 
 func (d *DummyReceiver) GetTrackStats() *livekit.RTPStats {
-	if r, ok := d.receiver.Load().(sfu.TrackReceiver); ok {
-		return r.GetTrackStats()
+	if receiver := d.getReceiver(); receiver != nil {
+		return receiver.GetTrackStats()
 	}
 	return nil
 }
 
 func (d *DummyReceiver) AddOnReady(f func()) {
-	var receiver sfu.TrackReceiver
 	d.downTrackLock.Lock()
-	if r, ok := d.receiver.Load().(sfu.TrackReceiver); ok {
-		receiver = r
-	} else {
+	receiver := d.getReceiver()
+	if receiver == nil {
 		d.onReadyCallbacks = append(d.onReadyCallbacks, f)
 	}
 	d.downTrackLock.Unlock()
@@ -394,8 +469,45 @@ func (d *DummyReceiver) AddOnReady(f func()) {
 	}
 }
 
-func (d *DummyReceiver) IsReady() bool {
-	return d.receiver.Load() != nil
+func (d *DummyReceiver) AddOnCodecStateChange(f func(codec webrtc.RTPCodecParameters, state sfu.ReceiverCodecState)) {
+	d.downTrackLock.Lock()
+	receiver := d.getReceiver()
+	if receiver == nil {
+		d.onCodecStateChange = append(d.onCodecStateChange, f)
+	}
+	d.downTrackLock.Unlock()
+	if receiver != nil {
+		receiver.AddOnCodecStateChange(f)
+	}
+}
+
+func (d *DummyReceiver) CodecState() sfu.ReceiverCodecState {
+	if receiver := d.getReceiver(); receiver != nil {
+		return receiver.CodecState()
+	}
+	return sfu.ReceiverCodecStateNormal
+}
+
+func (d *DummyReceiver) VideoSizes() []codec.VideoSize {
+	if receiver := d.getReceiver(); receiver != nil {
+		return receiver.VideoSizes()
+	}
+
+	return nil
+}
+
+func (d *DummyReceiver) Restart(reason string) {
+	if receiver := d.getReceiver(); receiver != nil {
+		receiver.Restart(reason)
+	}
+}
+
+func (d *DummyReceiver) getReceiver() sfu.TrackReceiver {
+	if receiver, ok := d.receiver.Load().(sfu.TrackReceiver); ok {
+		return receiver
+	}
+
+	return nil
 }
 
 // --------------------------------------------
@@ -442,9 +554,19 @@ func (d *DummyRedReceiver) DeleteDownTrack(subscriberID livekit.ParticipantID) {
 	}
 }
 
-func (d *DummyRedReceiver) ReadRTP(buf []byte, layer uint8, esn uint64) (int, error) {
+func (d *DummyRedReceiver) GetDownTracks() []sfu.TrackSender {
+	d.downTrackLock.Lock()
+	defer d.downTrackLock.Unlock()
+
 	if r, ok := d.redReceiver.Load().(sfu.TrackReceiver); ok {
-		return r.ReadRTP(buf, layer, esn)
+		return r.GetDownTracks()
+	}
+	return slices.Collect(maps.Values(d.downTracks))
+}
+
+func (d *DummyRedReceiver) ReadRTP(buf []byte, layer uint8, esn uint64, streamGeneration uint64) (int, error) {
+	if r, ok := d.redReceiver.Load().(sfu.TrackReceiver); ok {
+		return r.ReadRTP(buf, layer, esn, streamGeneration)
 	}
 	return 0, errors.New("no receiver")
 }
@@ -456,9 +578,11 @@ func (d *DummyRedReceiver) upgrade(receiver sfu.TrackReceiver) {
 	} else {
 		redReceiver = receiver.GetPrimaryReceiverForRed()
 	}
+	// same as DummyReceiver.Upgrade, publish under downTrackLock so that a concurrent
+	// DeleteDownTrack can't miss a down track that is about to move
+	d.downTrackLock.Lock()
 	d.redReceiver.Store(redReceiver)
 
-	d.downTrackLock.Lock()
 	for _, t := range d.downTracks {
 		redReceiver.AddDownTrack(t)
 	}

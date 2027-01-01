@@ -25,6 +25,7 @@ import (
 
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/telemetry/prometheus"
+	"github.com/livekit/livekit-server/pkg/utils"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/rpc"
@@ -35,8 +36,6 @@ import (
 
 var ErrSignalWriteFailed = errors.New("signal write failed")
 var ErrSignalMessageDropped = errors.New("signal message dropped")
-
-//go:generate go run github.com/maxbrunsfeld/counterfeiter/v6 -generate
 
 //counterfeiter:generate . SignalClient
 type SignalClient interface {
@@ -52,7 +51,7 @@ type signalClient struct {
 }
 
 func NewSignalClient(nodeID livekit.NodeID, bus psrpc.MessageBus, config config.SignalRelayConfig) (SignalClient, error) {
-	c, err := rpc.NewTypedSignalClient(
+	client, err := rpc.NewTypedSignalClient(
 		nodeID,
 		bus,
 		middleware.WithClientMetrics(rpc.PSRPCMetricsObserver{}),
@@ -65,7 +64,7 @@ func NewSignalClient(nodeID livekit.NodeID, bus psrpc.MessageBus, config config.
 	return &signalClient{
 		nodeID: nodeID,
 		config: config,
-		client: c,
+		client: client,
 	}, nil
 }
 
@@ -90,26 +89,35 @@ func (r *signalClient) StartParticipantSignal(
 		return
 	}
 
-	l := logger.GetLogger().WithValues(
+	l := utils.GetLogger(ctx).WithValues(
 		"room", roomName,
 		"reqNodeID", nodeID,
 		"participant", pi.Identity,
 		"connID", connectionID,
+		"participantInit", &pi,
+		"startSession", logger.Proto(ss),
 	)
 
 	l.Debugw("starting signal connection")
 
 	stream, err := r.client.RelaySignal(ctx, nodeID)
 	if err != nil {
-		prometheus.MessageCounter.WithLabelValues("signal", "failure").Add(1)
+		prometheus.RecordSignalRequestFailure()
 		return
 	}
 
+	var resChan *MessageChannel
 	err = stream.Send(&rpc.RelaySignalRequest{StartSession: ss})
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
-		stream.Close(err)
-		prometheus.MessageCounter.WithLabelValues("signal", "failure").Add(1)
-		return
+		resChan = r.readStartFailureResponses(ctx, stream, connectionID, err)
+		if resChan == nil {
+			stream.Close(err)
+			prometheus.RecordSignalRequestFailure()
+			return
+		}
 	}
 
 	sink := NewSignalMessageSink(SignalSinkParams[*rpc.RelaySignalRequest, *rpc.RelaySignalResponse]{
@@ -121,7 +129,10 @@ func (r *signalClient) StartParticipantSignal(
 		BlockOnClose:   true,
 		ConnectionID:   connectionID,
 	})
-	resChan := NewDefaultMessageChannel(connectionID)
+	if resChan != nil {
+		return connectionID, sink, resChan, nil
+	}
+	resChan = NewDefaultMessageChannel(connectionID)
 
 	go func() {
 		r.active.Inc()
@@ -132,6 +143,8 @@ func (r *signalClient) StartParticipantSignal(
 			resChan,
 			signalResponseMessageReader{},
 			r.config,
+			prometheus.RecordSignalResponseSuccess,
+			prometheus.RecordSignalResponseFailure,
 		)
 		l.Debugw("signal stream closed", "error", err)
 
@@ -140,6 +153,66 @@ func (r *signalClient) StartParticipantSignal(
 
 	return connectionID, sink, resChan, nil
 }
+
+// readStartFailureResponses preserves parting responses when the peer closes
+// before acknowledging StartSession. psrpc enqueues responses before processing
+// the peer's close, but a pending Send may still report "stream closed". Only
+// inspect frames already received: cancellation, timeouts, and an empty close
+// must remain startup failures.
+func (r *signalClient) readStartFailureResponses(
+	ctx context.Context,
+	stream psrpc.ClientStream[*rpc.RelaySignalRequest, *rpc.RelaySignalResponse],
+	connectionID livekit.ConnectionID,
+	startErr error,
+) *MessageChannel {
+	var streamErr psrpc.Error
+	if ctx.Err() != nil || stream.Context().Err() == nil ||
+		!errors.As(startErr, &streamErr) || streamErr.Code() != psrpc.ErrStreamClosed.Code() ||
+		streamErr.Error() != psrpc.ErrStreamClosed.Error() {
+		return nil
+	}
+
+	ch := NewDefaultMessageChannel(connectionID)
+	defer ch.Close()
+	reader := signalMessageReader[*rpc.RelaySignalRequest, *rpc.RelaySignalResponse]{
+		reader: signalResponseMessageReader{},
+		config: r.config,
+	}
+read:
+	for range len(stream.Channel()) {
+		select {
+		case msg, ok := <-stream.Channel():
+			if !ok {
+				break read
+			}
+			if msg == nil {
+				return nil
+			}
+			responses, err := reader.Read(msg)
+			if err != nil {
+				return nil
+			}
+			for _, response := range responses {
+				res := response.(*livekit.SignalResponse)
+				if res == nil || res.Message == nil || ch.WriteMessage(res) != nil {
+					return nil
+				}
+				prometheus.RecordSignalResponseSuccess()
+			}
+			if msg.GetClose() {
+				break read
+			}
+		default:
+			break read
+		}
+	}
+	if ctx.Err() != nil || len(ch.ReadChan()) == 0 {
+		return nil
+	}
+	return ch
+}
+
+// ------------------------------
 
 type signalRequestMessageWriter struct{}
 
@@ -155,6 +228,8 @@ func (e signalRequestMessageWriter) Write(seq uint64, close bool, msgs []proto.M
 	return r
 }
 
+// -------------------------------
+
 type signalResponseMessageReader struct{}
 
 func (e signalResponseMessageReader) Read(rm *rpc.RelaySignalResponse) ([]proto.Message, error) {
@@ -164,6 +239,8 @@ func (e signalResponseMessageReader) Read(rm *rpc.RelaySignalResponse) ([]proto.
 	}
 	return msgs, nil
 }
+
+// -----------------------------------------
 
 type RelaySignalMessage interface {
 	proto.Message
@@ -184,6 +261,8 @@ func CopySignalStreamToMessageChannel[SendType, RecvType RelaySignalMessage](
 	ch *MessageChannel,
 	reader SignalMessageReader[RecvType],
 	config config.SignalRelayConfig,
+	promSignalSuccess func(),
+	promSignalFailure func(),
 ) error {
 	r := &signalMessageReader[SendType, RecvType]{
 		reader: reader,
@@ -192,16 +271,16 @@ func CopySignalStreamToMessageChannel[SendType, RecvType RelaySignalMessage](
 	for msg := range stream.Channel() {
 		res, err := r.Read(msg)
 		if err != nil {
-			prometheus.MessageCounter.WithLabelValues("signal", "failure").Add(1)
+			promSignalFailure()
 			return err
 		}
 
 		for _, r := range res {
 			if err = ch.WriteMessage(r); err != nil {
-				prometheus.MessageCounter.WithLabelValues("signal", "failure").Add(1)
+				promSignalFailure()
 				return err
 			}
-			prometheus.MessageCounter.WithLabelValues("signal", "success").Add(1)
+			promSignalSuccess()
 		}
 
 		if msg.GetClose() {
@@ -210,6 +289,8 @@ func CopySignalStreamToMessageChannel[SendType, RecvType RelaySignalMessage](
 	}
 	return stream.Err()
 }
+
+// ----------------------------------------
 
 type signalMessageReader[SendType, RecvType RelaySignalMessage] struct {
 	seq    uint64
@@ -237,6 +318,8 @@ func (r *signalMessageReader[SendType, RecvType]) Read(msg RecvType) ([]proto.Me
 
 	return res, nil
 }
+
+// ----------------------------------------
 
 type SignalSinkParams[SendType, RecvType RelaySignalMessage] struct {
 	Stream         psrpc.Stream[SendType, RecvType]

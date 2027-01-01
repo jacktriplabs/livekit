@@ -18,33 +18,66 @@ package types
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
-	"github.com/pion/ice/v2"
-	"github.com/pion/webrtc/v3"
-	"golang.org/x/exp/slices"
+	"github.com/pion/ice/v4"
+	"github.com/pion/webrtc/v4"
 
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
+	"github.com/livekit/protocol/observability/roomobs"
 )
 
-type ICEConnectionType string
+type ICEConnectionType int
 
 const (
-	ICEConnectionTypeUDP     ICEConnectionType = "udp"
-	ICEConnectionTypeTCP     ICEConnectionType = "tcp"
-	ICEConnectionTypeTURN    ICEConnectionType = "turn"
-	ICEConnectionTypeUnknown ICEConnectionType = "unknown"
+	// this is in ICE priority highest -> lowest ordering
+	// WARNING: Keep this ordering as it is used to find lowest priority connection type.
+	ICEConnectionTypeUnknown ICEConnectionType = iota
+	ICEConnectionTypeUDP
+	ICEConnectionTypeTCP
+	ICEConnectionTypeTURN
 )
 
+func (i ICEConnectionType) String() string {
+	switch i {
+	case ICEConnectionTypeUnknown:
+		return "unknown"
+	case ICEConnectionTypeUDP:
+		return "udp"
+	case ICEConnectionTypeTCP:
+		return "tcp"
+	case ICEConnectionTypeTURN:
+		return "turn"
+	default:
+		return "unknown"
+	}
+}
+
+func (i ICEConnectionType) ReporterType() roomobs.ConnectionType {
+	switch i {
+	case ICEConnectionTypeUnknown:
+		return roomobs.ConnectionTypeUndefined
+	case ICEConnectionTypeUDP:
+		return roomobs.ConnectionTypeUDP
+	case ICEConnectionTypeTCP:
+		return roomobs.ConnectionTypeTCP
+	case ICEConnectionTypeTURN:
+		return roomobs.ConnectionTypeTurn
+	default:
+		return roomobs.ConnectionTypeUndefined
+	}
+}
+
+// --------------------------------------------
+
 type ICECandidateExtended struct {
-	// only one of local or remote is set. This is due to type foo in Pion
-	Local    *webrtc.ICECandidate
-	Remote   ice.Candidate
-	Selected bool
-	Filtered bool
-	Trickle  bool
+	Candidate     *webrtc.ICECandidate
+	SelectedOrder int
+	Filtered      bool
+	Trickle       bool
 }
 
 // --------------------------------------------
@@ -60,12 +93,22 @@ func (i *ICEConnectionInfo) HasCandidates() bool {
 	return len(i.Local) > 0 || len(i.Remote) > 0
 }
 
+func ICEConnectionInfosType(infos []*ICEConnectionInfo) ICEConnectionType {
+	for _, info := range infos {
+		if info.Type != ICEConnectionTypeUnknown {
+			return info.Type
+		}
+	}
+	return ICEConnectionTypeUnknown
+}
+
 // --------------------------------------------
 
 type ICEConnectionDetails struct {
 	ICEConnectionInfo
-	lock   sync.Mutex
-	logger logger.Logger
+	lock          sync.Mutex
+	selectedCount int
+	logger        logger.Logger
 }
 
 func NewICEConnectionDetails(transport livekit.SignalTarget, l logger.Logger) *ICEConnectionDetails {
@@ -90,36 +133,43 @@ func (d *ICEConnectionDetails) GetInfo() *ICEConnectionInfo {
 	}
 	for _, c := range d.Local {
 		info.Local = append(info.Local, &ICECandidateExtended{
-			Local:    c.Local,
-			Filtered: c.Filtered,
-			Selected: c.Selected,
-			Trickle:  c.Trickle,
+			Candidate:     c.Candidate,
+			Filtered:      c.Filtered,
+			SelectedOrder: c.SelectedOrder,
+			Trickle:       c.Trickle,
 		})
 	}
 	for _, c := range d.Remote {
 		info.Remote = append(info.Remote, &ICECandidateExtended{
-			Remote:   c.Remote,
-			Filtered: c.Filtered,
-			Selected: c.Selected,
-			Trickle:  c.Trickle,
+			Candidate:     c.Candidate,
+			Filtered:      c.Filtered,
+			SelectedOrder: c.SelectedOrder,
+			Trickle:       c.Trickle,
 		})
 	}
 	return info
+}
+
+func (d *ICEConnectionDetails) GetConnectionType() ICEConnectionType {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+
+	return d.Type
 }
 
 func (d *ICEConnectionDetails) AddLocalCandidate(c *webrtc.ICECandidate, filtered, trickle bool) {
 	d.lock.Lock()
 	defer d.lock.Unlock()
 	compFn := func(e *ICECandidateExtended) bool {
-		return isCandidateEqualTo(e.Local, c)
+		return isCandidateEqualTo(e.Candidate, c)
 	}
 	if slices.ContainsFunc(d.Local, compFn) {
 		return
 	}
 	d.Local = append(d.Local, &ICECandidateExtended{
-		Local:    c,
-		Filtered: filtered,
-		Trickle:  trickle,
+		Candidate: c,
+		Filtered:  filtered,
+		Trickle:   trickle,
 	})
 }
 
@@ -133,34 +183,45 @@ func (d *ICEConnectionDetails) AddLocalICECandidate(c ice.Candidate, filtered, t
 	d.AddLocalCandidate(candidate, filtered, trickle)
 }
 
-func (d *ICEConnectionDetails) AddRemoteCandidate(c webrtc.ICECandidateInit, filtered, trickle bool) {
-	candidate, err := unmarshalICECandidate(c)
+func (d *ICEConnectionDetails) AddRemoteCandidate(c webrtc.ICECandidateInit, filtered, trickle, canUpdate bool) {
+	iceCandidate, err := unmarshalICECandidate(c)
 	if err != nil {
 		d.logger.Errorw("could not unmarshal candidate", err, "candidate", c)
 		return
 	}
-	d.AddRemoteICECandidate(candidate, filtered, trickle)
+	d.AddRemoteICECandidate(iceCandidate, filtered, trickle, canUpdate)
 }
 
-func (d *ICEConnectionDetails) AddRemoteICECandidate(candidate ice.Candidate, filtered, trickle bool) {
-	if candidate == nil {
+func (d *ICEConnectionDetails) AddRemoteICECandidate(iceCandidate ice.Candidate, filtered, trickle, canUpdate bool) {
+	if iceCandidate == nil {
 		// end-of-candidates candidate
+		return
+	}
+
+	candidate, err := unmarshalCandidate(iceCandidate)
+	if err != nil {
+		d.logger.Errorw("could not unmarshal ice candidate", err, "candidate", iceCandidate)
 		return
 	}
 
 	d.lock.Lock()
 	defer d.lock.Unlock()
-	compFn := func(e *ICECandidateExtended) bool {
-		return isICECandidateEqualTo(e.Remote, candidate)
+	indexFn := func(e *ICECandidateExtended) bool {
+		return isCandidateEqualTo(e.Candidate, candidate)
 	}
-	if slices.ContainsFunc(d.Remote, compFn) {
+	if idx := slices.IndexFunc(d.Remote, indexFn); idx != -1 {
+		if canUpdate {
+			d.Remote[idx].Filtered = filtered
+			d.Remote[idx].Trickle = trickle
+		}
 		return
 	}
 	d.Remote = append(d.Remote, &ICECandidateExtended{
-		Remote:   candidate,
-		Filtered: filtered,
-		Trickle:  trickle,
+		Candidate: candidate,
+		Filtered:  filtered,
+		Trickle:   trickle,
 	})
+	d.updateConnectionTypeLocked()
 }
 
 func (d *ICEConnectionDetails) Clear() {
@@ -174,57 +235,82 @@ func (d *ICEConnectionDetails) Clear() {
 func (d *ICEConnectionDetails) SetSelectedPair(pair *webrtc.ICECandidatePair) {
 	d.lock.Lock()
 	defer d.lock.Unlock()
+
+	d.selectedCount++
+
 	remoteIdx := slices.IndexFunc(d.Remote, func(e *ICECandidateExtended) bool {
-		return isICECandidateEqualToCandidate(e.Remote, pair.Remote)
+		return isCandidateEqualTo(e.Candidate, pair.Remote)
 	})
 	if remoteIdx < 0 {
 		// it's possible for prflx candidates to be generated by Pion, we'll add them
-		candidate, err := unmarshalICECandidate(pair.Remote.ToJSON())
-		if err != nil {
-			d.logger.Errorw("could not unmarshal remote candidate", err, "candidate", pair.Remote)
-			return
-		}
-		if candidate == nil {
-			return
-		}
 		d.Remote = append(d.Remote, &ICECandidateExtended{
-			Remote:   candidate,
-			Filtered: false,
-			Trickle:  true,
+			Candidate: pair.Remote,
+			Filtered:  false,
+			Trickle:   false,
 		})
 		remoteIdx = len(d.Remote) - 1
 	}
-	remote := d.Remote[remoteIdx]
-	remote.Selected = true
+	d.Remote[remoteIdx].SelectedOrder = d.selectedCount
+	d.updateConnectionTypeLocked()
 
 	localIdx := slices.IndexFunc(d.Local, func(e *ICECandidateExtended) bool {
-		return isCandidateEqualTo(e.Local, pair.Local)
+		return isCandidateEqualTo(e.Candidate, pair.Local)
 	})
 	if localIdx < 0 {
 		d.logger.Errorw("could not match local candidate", nil, "local", pair.Local)
 		// should not happen
 		return
 	}
-	local := d.Local[localIdx]
-	local.Selected = true
+	d.Local[localIdx].SelectedOrder = d.selectedCount
+}
 
-	d.Type = ICEConnectionTypeUDP
-	if pair.Remote.Protocol == webrtc.ICEProtocolTCP {
+func (d *ICEConnectionDetails) updateConnectionTypeLocked() {
+	highestSelectedOrder := -1
+	var selectedRemoteCandidate *ICECandidateExtended
+	for _, remote := range d.Remote {
+		if remote.SelectedOrder == 0 {
+			continue
+		}
+
+		if remote.SelectedOrder > highestSelectedOrder {
+			highestSelectedOrder = remote.SelectedOrder
+			selectedRemoteCandidate = remote
+		}
+	}
+
+	if selectedRemoteCandidate == nil {
+		return
+	}
+
+	remoteCandidate := selectedRemoteCandidate.Candidate
+	switch remoteCandidate.Protocol {
+	case webrtc.ICEProtocolUDP:
+		d.Type = ICEConnectionTypeUDP
+
+	case webrtc.ICEProtocolTCP:
 		d.Type = ICEConnectionTypeTCP
 	}
-	if pair.Remote.Typ == webrtc.ICECandidateTypeRelay {
+
+	switch remoteCandidate.Typ {
+	case webrtc.ICECandidateTypeRelay:
 		d.Type = ICEConnectionTypeTURN
-	} else if pair.Remote.Typ == webrtc.ICECandidateTypePrflx {
+
+	case webrtc.ICECandidateTypePrflx:
 		// if the remote relay candidate pings us *before* we get a relay candidate,
 		// Pion would have created a prflx candidate with the same address as the relay candidate.
 		// to report an accurate connection type, we'll compare to see if existing relay candidates match
 		for _, other := range d.Remote {
-			or := other.Remote
-			if or.Type() == ice.CandidateTypeRelay &&
-				pair.Remote.Address == or.Address() &&
-				pair.Remote.Port == uint16(or.Port()) &&
-				pair.Remote.Protocol.String() == or.NetworkType().NetworkShort() {
+			or := other.Candidate
+			if or.Typ == webrtc.ICECandidateTypeRelay &&
+				remoteCandidate.Address == or.Address &&
+				// NOTE: port is not compared as relayed address  reported by TURN ALLOCATE from
+				// pion/turn server -> client and later sent from client -> server via ICE Trickle does not
+				// match port of `prflx` candidate learnt via TURN path. TODO-INVESTIGATE: how and why doesn't
+				// port match?
+				// remoteCandidate.Port == or.Port &&
+				remoteCandidate.Protocol == or.Protocol {
 				d.Type = ICEConnectionTypeTURN
+				break
 			}
 		}
 	}
@@ -250,39 +336,6 @@ func isCandidateEqualTo(c1, c2 *webrtc.ICECandidate) bool {
 		c1.TCPType == c2.TCPType
 }
 
-func isICECandidateEqualTo(c1, c2 ice.Candidate) bool {
-	if c1 == nil && c2 == nil {
-		return true
-	}
-	if (c1 == nil && c2 != nil) || (c1 != nil && c2 == nil) {
-		return false
-	}
-	return c1.Type() == c2.Type() &&
-		c1.NetworkType() == c2.NetworkType() &&
-		c1.Address() == c2.Address() &&
-		c1.Port() == c2.Port() &&
-		c1.Foundation() == c2.Foundation() &&
-		c1.Priority() == c2.Priority() &&
-		c1.RelatedAddress().Equal(c2.RelatedAddress()) &&
-		c1.TCPType() == c2.TCPType()
-}
-
-func isICECandidateEqualToCandidate(c1 ice.Candidate, c2 *webrtc.ICECandidate) bool {
-	if c1 == nil && c2 == nil {
-		return true
-	}
-	if (c1 == nil && c2 != nil) || (c1 != nil && c2 == nil) {
-		return false
-	}
-	return c1.Type().String() == c2.Typ.String() &&
-		c1.NetworkType().NetworkShort() == c2.Protocol.String() &&
-		c1.Address() == c2.Address &&
-		c1.Port() == int(c2.Port) &&
-		c1.Foundation() == c2.Foundation &&
-		c1.Priority() == c2.Priority &&
-		c1.TCPType().String() == c2.TCPType
-}
-
 func unmarshalICECandidate(c webrtc.ICECandidateInit) (ice.Candidate, error) {
 	candidateValue := strings.TrimPrefix(c.Candidate, "candidate:")
 	if candidateValue == "" {
@@ -298,28 +351,14 @@ func unmarshalICECandidate(c webrtc.ICECandidateInit) (ice.Candidate, error) {
 }
 
 func unmarshalCandidate(i ice.Candidate) (*webrtc.ICECandidate, error) {
-	var typ webrtc.ICECandidateType
-	switch i.Type() {
-	case ice.CandidateTypeHost:
-		typ = webrtc.ICECandidateTypeHost
-	case ice.CandidateTypeServerReflexive:
-		typ = webrtc.ICECandidateTypeSrflx
-	case ice.CandidateTypePeerReflexive:
-		typ = webrtc.ICECandidateTypePrflx
-	case ice.CandidateTypeRelay:
-		typ = webrtc.ICECandidateTypeRelay
-	default:
-		return nil, fmt.Errorf("unknown candidate type: %s", i.Type())
+	typ, err := convertTypeFromICE(i.Type())
+	if err != nil {
+		return nil, err
 	}
 
-	var protocol webrtc.ICEProtocol
-	switch strings.ToLower(i.NetworkType().NetworkShort()) {
-	case "udp":
-		protocol = webrtc.ICEProtocolUDP
-	case "tcp":
-		protocol = webrtc.ICEProtocolTCP
-	default:
-		return nil, fmt.Errorf("unknown network type: %s", i.NetworkType())
+	protocol, err := webrtc.NewICEProtocol(i.NetworkType().NetworkShort())
+	if err != nil {
+		return nil, err
 	}
 
 	c := webrtc.ICECandidate{
@@ -341,6 +380,21 @@ func unmarshalCandidate(i ice.Candidate) (*webrtc.ICECandidate, error) {
 	return &c, nil
 }
 
+func convertTypeFromICE(t ice.CandidateType) (webrtc.ICECandidateType, error) {
+	switch t {
+	case ice.CandidateTypeHost:
+		return webrtc.ICECandidateTypeHost, nil
+	case ice.CandidateTypeServerReflexive:
+		return webrtc.ICECandidateTypeSrflx, nil
+	case ice.CandidateTypePeerReflexive:
+		return webrtc.ICECandidateTypePrflx, nil
+	case ice.CandidateTypeRelay:
+		return webrtc.ICECandidateTypeRelay, nil
+	default:
+		return webrtc.ICECandidateType(t), fmt.Errorf("unknown ice candidate type: %s", t)
+	}
+}
+
 func IsCandidateMDNS(candidate webrtc.ICECandidateInit) bool {
 	c, err := unmarshalICECandidate(candidate)
 	if err != nil {
@@ -356,5 +410,5 @@ func IsICECandidateMDNS(candidate ice.Candidate) bool {
 		return false
 	}
 
-	return strings.HasSuffix(candidate.Address(), ".local")
+	return strings.HasSuffix(candidate.Address(), ".local") || strings.HasSuffix(candidate.Address(), ".invalid")
 }

@@ -15,15 +15,27 @@
 package service
 
 import (
+	"container/list"
 	"context"
 	"sync"
 	"time"
 
-	"github.com/thoas/go-funk"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/utils"
 )
+
+var _ OSSServiceStore = (*LocalStore)(nil)
+
+const tokenRevocationCleanupInterval = time.Minute
+
+type tokenRevocation struct {
+	id        string
+	notBefore time.Time
+	expiresAt time.Time
+	expireEle *list.Element
+}
 
 // encapsulates CRUD operations for room settings
 type LocalStore struct {
@@ -36,24 +48,35 @@ type LocalStore struct {
 	agentDispatches map[livekit.RoomName]map[string]*livekit.AgentDispatch
 	agentJobs       map[livekit.RoomName]map[string]*livekit.Job
 
+	revocationLock   sync.RWMutex
+	tokenRevocations map[string]*tokenRevocation
+	// ordered by expiresAt
+	tokenRevocationQueue  list.List
+	lastRevocationCleanup time.Time
+
 	lock       sync.RWMutex
 	globalLock sync.Mutex
 }
 
 func NewLocalStore() *LocalStore {
 	return &LocalStore{
-		rooms:           make(map[livekit.RoomName]*livekit.Room),
-		roomInternal:    make(map[livekit.RoomName]*livekit.RoomInternal),
-		participants:    make(map[livekit.RoomName]map[livekit.ParticipantIdentity]*livekit.ParticipantInfo),
-		agentDispatches: make(map[livekit.RoomName]map[string]*livekit.AgentDispatch),
-		agentJobs:       make(map[livekit.RoomName]map[string]*livekit.Job),
-		lock:            sync.RWMutex{},
+		rooms:                 make(map[livekit.RoomName]*livekit.Room),
+		roomInternal:          make(map[livekit.RoomName]*livekit.RoomInternal),
+		participants:          make(map[livekit.RoomName]map[livekit.ParticipantIdentity]*livekit.ParticipantInfo),
+		agentDispatches:       make(map[livekit.RoomName]map[string]*livekit.AgentDispatch),
+		agentJobs:             make(map[livekit.RoomName]map[string]*livekit.Job),
+		tokenRevocations:      make(map[string]*tokenRevocation),
+		lastRevocationCleanup: time.Now(),
+
+		lock: sync.RWMutex{},
 	}
 }
 
 func (s *LocalStore) StoreRoom(_ context.Context, room *livekit.Room, internal *livekit.RoomInternal) error {
 	if room.CreationTime == 0 {
-		room.CreationTime = time.Now().Unix()
+		now := time.Now()
+		room.CreationTime = now.Unix()
+		room.CreationTimeMs = now.UnixMilli()
 	}
 	roomName := livekit.RoomName(room.Name)
 
@@ -82,12 +105,27 @@ func (s *LocalStore) LoadRoom(_ context.Context, roomName livekit.RoomName, incl
 	return room, internal, nil
 }
 
+func (s *LocalStore) RoomExists(ctx context.Context, roomName livekit.RoomName) (bool, error) {
+	_, _, err := s.LoadRoom(ctx, roomName, false)
+	if err == ErrRoomNotFound {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (s *LocalStore) ListRooms(_ context.Context, roomNames []livekit.RoomName) ([]*livekit.Room, error) {
+	names := make(map[livekit.RoomName]struct{}, len(roomNames))
+	for _, name := range roomNames {
+		names[name] = struct{}{}
+	}
 	s.lock.RLock()
 	defer s.lock.RUnlock()
 	rooms := make([]*livekit.Room, 0, len(s.rooms))
 	for _, r := range s.rooms {
-		if roomNames == nil || funk.Contains(roomNames, livekit.RoomName(r.Name)) {
+		_, found := names[livekit.RoomName(r.Name)]
+		if roomNames == nil || found {
 			rooms = append(rooms, r)
 		}
 	}
@@ -151,6 +189,11 @@ func (s *LocalStore) LoadParticipant(_ context.Context, roomName livekit.RoomNam
 	return participant, nil
 }
 
+func (s *LocalStore) HasParticipant(ctx context.Context, roomName livekit.RoomName, identity livekit.ParticipantIdentity) (bool, error) {
+	p, err := s.LoadParticipant(ctx, roomName, identity)
+	return p != nil, utils.ScreenError(err, ErrParticipantNotFound)
+}
+
 func (s *LocalStore) ListParticipants(_ context.Context, roomName livekit.RoomName) ([]*livekit.ParticipantInfo, error) {
 	s.lock.RLock()
 	defer s.lock.RUnlock()
@@ -184,7 +227,7 @@ func (s *LocalStore) StoreAgentDispatch(ctx context.Context, dispatch *livekit.A
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	clone := utils.CloneProto(dispatch)
+	clone := proto.CloneOf(dispatch)
 	if clone.State != nil {
 		clone.State.Jobs = nil
 	}
@@ -222,16 +265,14 @@ func (s *LocalStore) ListAgentDispatches(ctx context.Context, roomName livekit.R
 	agentJobs := s.agentJobs[roomName]
 
 	var js []*livekit.Job
-	if agentJobs != nil {
-		for _, j := range agentJobs {
-			js = append(js, utils.CloneProto(j))
-		}
+	for _, j := range agentJobs {
+		js = append(js, proto.CloneOf(j))
 	}
 	var ds []*livekit.AgentDispatch
 
 	m := make(map[string]*livekit.AgentDispatch)
 	for _, d := range agentDispatches {
-		clone := utils.CloneProto(d)
+		clone := proto.CloneOf(d)
 		m[d.Id] = clone
 		ds = append(ds, clone)
 	}
@@ -239,7 +280,7 @@ func (s *LocalStore) ListAgentDispatches(ctx context.Context, roomName livekit.R
 	for _, j := range js {
 		d := m[j.DispatchId]
 		if d != nil {
-			d.State.Jobs = append(d.State.Jobs, utils.CloneProto(j))
+			d.State.Jobs = append(d.State.Jobs, proto.CloneOf(j))
 		}
 	}
 
@@ -250,7 +291,7 @@ func (s *LocalStore) StoreAgentJob(ctx context.Context, job *livekit.Job) error 
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	clone := utils.CloneProto(job)
+	clone := proto.CloneOf(job)
 	clone.Room = nil
 	if clone.Participant != nil {
 		clone.Participant = &livekit.ParticipantInfo{
@@ -278,4 +319,86 @@ func (s *LocalStore) DeleteAgentJob(ctx context.Context, job *livekit.Job) error
 	}
 
 	return nil
+}
+
+func (s *LocalStore) RevokeRoomParticipant(ctx context.Context, room livekit.RoomName, identity livekit.ParticipantIdentity, notBefore time.Time, ttl time.Duration) error {
+	now := time.Now()
+	notBefore = time.Unix(notBefore.Unix(), 0)
+	expiresAt := now.Add(ttl)
+
+	s.revocationLock.Lock()
+	defer s.revocationLock.Unlock()
+
+	s.cleanupRevokedTokensLocked(now)
+
+	id := GenRoomParticipantRevocationIdentifier(identity, room)
+	r, ok := s.tokenRevocations[id]
+	if !ok {
+		r = &tokenRevocation{id: id, notBefore: notBefore, expiresAt: expiresAt}
+		s.tokenRevocations[id] = r
+		s.queueTokenRevocationLocked(r)
+		return nil
+	}
+
+	// an expired revocation that was not cleaned up yet is replaced
+	if !now.Before(r.expiresAt) || notBefore.After(r.notBefore) {
+		r.notBefore = notBefore
+	}
+	if expiresAt.After(r.expiresAt) {
+		r.expiresAt = expiresAt
+		s.tokenRevocationQueue.Remove(r.expireEle)
+		s.queueTokenRevocationLocked(r)
+	}
+	return nil
+}
+
+func (s *LocalStore) IsRoomParticipantRevoked(ctx context.Context, identity livekit.ParticipantIdentity, room livekit.RoomName) (bool, *time.Time, error) {
+	now := time.Now()
+
+	s.revocationLock.RLock()
+	var notBefore *time.Time
+	if r, ok := s.tokenRevocations[GenRoomParticipantRevocationIdentifier(identity, room)]; ok && now.Before(r.expiresAt) {
+		nb := r.notBefore
+		notBefore = &nb
+	}
+	cleanupDue := s.isRevokedTokensCleanupDueLocked(now)
+	s.revocationLock.RUnlock()
+
+	if cleanupDue {
+		s.revocationLock.Lock()
+		s.cleanupRevokedTokensLocked(now)
+		s.revocationLock.Unlock()
+	}
+
+	return notBefore != nil, notBefore, nil
+}
+
+func (s *LocalStore) queueTokenRevocationLocked(r *tokenRevocation) {
+	for e := s.tokenRevocationQueue.Back(); e != nil; e = e.Prev() {
+		if !e.Value.(*tokenRevocation).expiresAt.After(r.expiresAt) {
+			r.expireEle = s.tokenRevocationQueue.InsertAfter(r, e)
+			return
+		}
+	}
+	r.expireEle = s.tokenRevocationQueue.PushFront(r)
+}
+
+func (s *LocalStore) isRevokedTokensCleanupDueLocked(now time.Time) bool {
+	return s.tokenRevocationQueue.Len() > 0 && now.Sub(s.lastRevocationCleanup) >= tokenRevocationCleanupInterval
+}
+
+func (s *LocalStore) cleanupRevokedTokensLocked(now time.Time) {
+	if !s.isRevokedTokensCleanupDueLocked(now) {
+		return
+	}
+	s.lastRevocationCleanup = now
+
+	for e := s.tokenRevocationQueue.Front(); e != nil; e = s.tokenRevocationQueue.Front() {
+		r := e.Value.(*tokenRevocation)
+		if now.Before(r.expiresAt) {
+			break
+		}
+		s.tokenRevocationQueue.Remove(e)
+		delete(s.tokenRevocations, r.id)
+	}
 }

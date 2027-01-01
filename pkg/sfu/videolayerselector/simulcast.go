@@ -29,9 +29,30 @@ func NewSimulcast(logger logger.Logger) *Simulcast {
 	}
 }
 
-func NewSimulcastFromNull(vls VideoLayerSelector) *Simulcast {
-	return &Simulcast{
-		Base: vls.(*Null).Base,
+func NewSimulcastFromOther(vls VideoLayerSelector) *Simulcast {
+	switch vls := vls.(type) {
+	case *Null:
+		return &Simulcast{
+			Base: vls.Base,
+		}
+
+	case *Simulcast:
+		return &Simulcast{
+			Base: vls.Base,
+		}
+
+	case *DependencyDescriptor:
+		return &Simulcast{
+			Base: vls.Base,
+		}
+
+	case *VP9:
+		return &Simulcast{
+			Base: vls.Base,
+		}
+
+	default:
+		return nil
 	}
 }
 
@@ -72,15 +93,33 @@ func (s *Simulcast) Select(extPkt *buffer.ExtPacket, layer int32) (result VideoL
 		isActive := s.currentLayer.IsValid()
 		found := false
 		reason := ""
-		if extPkt.KeyFrame {
-			if layer > s.currentLayer.Spatial && layer <= s.targetLayer.Spatial {
-				reason = "upgrading layer"
-				found = true
-			}
+		if extPkt.IsKeyFrame {
+			if s.enableStartAtDesiredQuality && !isActive {
+				// Initial acquisition: latch directly onto the target layer instead of
+				// opportunistically latching onto the first key frame of any lower layer that
+				// happens to arrive first. This avoids a visible low-quality -> high-quality ramp
+				// (e.g. briefly decoding layer 0 before settling on a requested layer 2) for a
+				// subscriber that requested the higher layer.
+				//
+				// The target is chosen by the allocator: during the initial-acquisition grace it
+				// points at the requested layer (so we wait for it); if that layer never shows
+				// up the grace expires and the allocator drops the target to the highest layer
+				// actually seen, so we always end up latching onto a layer that is flowing.
+				if layer == s.targetLayer.Spatial {
+					reason = "acquiring target layer"
+					found = true
+				}
+			} else {
+				// default: opportunistically latch on to / step towards the target layer
+				if layer > s.currentLayer.Spatial && layer <= s.targetLayer.Spatial {
+					reason = "upgrading layer"
+					found = true
+				}
 
-			if layer < s.currentLayer.Spatial && layer >= s.targetLayer.Spatial {
-				reason = "downgrading layer"
-				found = true
+				if layer < s.currentLayer.Spatial && layer >= s.targetLayer.Spatial {
+					reason = "downgrading layer"
+					found = true
+				}
 			}
 
 			if found {
@@ -103,7 +142,7 @@ func (s *Simulcast) Select(extPkt *buffer.ExtPacket, layer int32) (result VideoL
 	}
 
 	// if locked to higher than max layer due to overshoot, check if it can be dialed back
-	if s.currentLayer.Spatial > s.maxLayer.Spatial && layer <= s.maxLayer.Spatial && extPkt.KeyFrame {
+	if s.currentLayer.Spatial > s.maxLayer.Spatial && layer <= s.maxLayer.Spatial && extPkt.IsKeyFrame {
 		s.previousLayer = s.currentLayer
 		s.currentLayer.Spatial = layer
 

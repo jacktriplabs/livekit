@@ -15,6 +15,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
 	"net"
@@ -25,15 +26,17 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/urfave/cli/v2"
+	"github.com/urfave/cli/v3"
 
-	"github.com/livekit/livekit-server/pkg/rtc"
-	"github.com/livekit/livekit-server/pkg/telemetry/prometheus"
 	"github.com/livekit/protocol/logger"
+	"github.com/livekit/protocol/tracer/jaeger"
+	"github.com/livekit/protocol/utils/hwstats"
 
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/routing"
+	"github.com/livekit/livekit-server/pkg/rtc"
 	"github.com/livekit/livekit-server/pkg/service"
+	"github.com/livekit/livekit-server/pkg/telemetry/prometheus"
 	"github.com/livekit/livekit-server/version"
 )
 
@@ -49,7 +52,7 @@ var baseFlags = []cli.Flag{
 	&cli.StringFlag{
 		Name:    "config-body",
 		Usage:   "LiveKit config in YAML, typically passed in as an environment var in a container",
-		EnvVars: []string{"LIVEKIT_CONFIG"},
+		Sources: cli.EnvVars("LIVEKIT_CONFIG"),
 	},
 	&cli.StringFlag{
 		Name:  "key-file",
@@ -58,44 +61,47 @@ var baseFlags = []cli.Flag{
 	&cli.StringFlag{
 		Name:    "keys",
 		Usage:   "api keys (key: secret\\n)",
-		EnvVars: []string{"LIVEKIT_KEYS"},
+		Sources: cli.EnvVars("LIVEKIT_KEYS"),
 	},
 	&cli.StringFlag{
 		Name:    "region",
 		Usage:   "region of the current node. Used by regionaware node selector",
-		EnvVars: []string{"LIVEKIT_REGION"},
+		Sources: cli.EnvVars("LIVEKIT_REGION"),
 	},
 	&cli.StringFlag{
 		Name:    "node-ip",
 		Usage:   "IP address of the current node, used to advertise to clients. Automatically determined by default",
-		EnvVars: []string{"NODE_IP"},
+		Sources: cli.EnvVars("NODE_IP"),
 	},
 	&cli.StringFlag{
 		Name:    "udp-port",
 		Usage:   "UDP port(s) to use for WebRTC traffic",
-		EnvVars: []string{"UDP_PORT"},
+		Sources: cli.EnvVars("UDP_PORT"),
 	},
 	&cli.StringFlag{
 		Name:    "redis-host",
 		Usage:   "host (incl. port) to redis server",
-		EnvVars: []string{"REDIS_HOST"},
+		Sources: cli.EnvVars("REDIS_HOST"),
 	},
 	&cli.StringFlag{
 		Name:    "redis-password",
 		Usage:   "password to redis",
-		EnvVars: []string{"REDIS_PASSWORD"},
+		Sources: cli.EnvVars("REDIS_PASSWORD"),
 	},
 	&cli.StringFlag{
 		Name:    "turn-cert",
 		Usage:   "tls cert file for TURN server",
-		EnvVars: []string{"LIVEKIT_TURN_CERT"},
+		Sources: cli.EnvVars("LIVEKIT_TURN_CERT"),
 	},
 	&cli.StringFlag{
 		Name:    "turn-key",
 		Usage:   "tls key file for TURN server",
-		EnvVars: []string{"LIVEKIT_TURN_KEY"},
+		Sources: cli.EnvVars("LIVEKIT_TURN_KEY"),
 	},
-	// debugging flags
+	&cli.StringFlag{
+		Name:  "cpuprofile",
+		Usage: "write CPU profile to `file`",
+	},
 	&cli.StringFlag{
 		Name:  "memprofile",
 		Usage: "write memory profile to `file`",
@@ -127,7 +133,7 @@ func main() {
 		fmt.Println(err)
 	}
 
-	app := &cli.App{
+	cmd := &cli.Command{
 		Name:        "livekit-server",
 		Usage:       "High performance WebRTC server",
 		Description: "run without subcommands to start the server",
@@ -182,21 +188,19 @@ func main() {
 		Version: version.Version,
 	}
 
-	if err := app.Run(os.Args); err != nil {
+	if err := cmd.Run(context.Background(), os.Args); err != nil {
 		fmt.Println(err)
+		os.Exit(1)
 	}
 }
 
-func getConfig(c *cli.Context) (*config.Config, error) {
+func getConfig(c *cli.Command) (*config.Config, error) {
 	confString, err := getConfigString(c.String("config"), c.String("config-body"))
 	if err != nil {
 		return nil, err
 	}
 
-	strictMode := true
-	if c.Bool("disable-strict-config") {
-		strictMode = false
-	}
+	strictMode := !c.Bool("disable-strict-config")
 
 	conf, err := config.NewConfig(confString, strictMode, c, baseFlags)
 	if err != nil {
@@ -242,16 +246,38 @@ func getConfig(c *cli.Context) (*config.Config, error) {
 	return conf, nil
 }
 
-func startServer(c *cli.Context) error {
+func startServer(ctx context.Context, c *cli.Command) error {
 	conf, err := getConfig(c)
 	if err != nil {
 		return err
+	}
+	if url := conf.Trace.JaegerURL; url != "" {
+		jaeger.Configure(ctx, url, "livekit")
 	}
 
 	// validate API key length
 	err = conf.ValidateKeys()
 	if err != nil {
 		return err
+	}
+
+	if err = conf.LoadTURNSecrets(); err != nil {
+		return err
+	}
+
+	if cpuProfile := c.String("cpuprofile"); cpuProfile != "" {
+		if f, err := os.Create(cpuProfile); err != nil {
+			return err
+		} else {
+			if err := pprof.StartCPUProfile(f); err != nil {
+				f.Close()
+				return err
+			}
+			defer func() {
+				pprof.StopCPUProfile()
+				f.Close()
+			}()
+		}
 	}
 
 	if memProfile := c.String("memprofile"); memProfile != "" {
@@ -272,8 +298,15 @@ func startServer(c *cli.Context) error {
 		return err
 	}
 
-	if err := prometheus.Init(currentNode.Id, currentNode.Type); err != nil {
+	var cpuStatsOpts []hwstats.CPUStatsOption
+	if conf.NodeStats.HostCPU {
+		cpuStatsOpts = append(cpuStatsOpts, hwstats.WithHostCPU())
+	}
+	if err := prometheus.Init(string(currentNode.NodeID()), currentNode.NodeType(), cpuStatsOpts...); err != nil {
 		return err
+	}
+	if err := prometheus.InitRoomIncludedStats(string(currentNode.NodeID()), currentNode.NodeType(), conf.Prometheus.RoomExcludeRegex); err != nil {
+		return fmt.Errorf("invalid prometheus.room_exclude_regex: %w", err)
 	}
 
 	server, err := service.InitializeServer(conf, currentNode)
@@ -285,7 +318,7 @@ func startServer(c *cli.Context) error {
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
 
 	go func() {
-		for i := 0; i < 2; i++ {
+		for i := range 2 {
 			sig := <-sigChan
 			force := i > 0
 			logger.Infow("exit requested, shutting down", "signal", sig, "force", force)
