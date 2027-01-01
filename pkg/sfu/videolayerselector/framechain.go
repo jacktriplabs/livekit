@@ -54,7 +54,7 @@ func (fc *FrameChain) OnFrame(extFrameNum uint64, fd *dd.FrameDependencyTemplate
 	if fd.ChainDiffs[fc.chainIdx] == 0 {
 		if fc.broken {
 			fc.broken = false
-			fc.logger.Debugw("frame chain intact", "chanIdx", fc.chainIdx, "frame", extFrameNum)
+			// fc.logger.Debugw("frame chain intact", "chanIdx", fc.chainIdx, "frame", extFrameNum)
 		}
 		fc.expectFrames = fc.expectFrames[:0]
 		return true
@@ -71,13 +71,20 @@ func (fc *FrameChain) OnFrame(extFrameNum uint64, fd *dd.FrameDependencyTemplate
 	}
 
 	var intact bool
-	switch {
-	case sd == selectorDecisionForwarded:
+	switch sd {
+	case selectorDecisionForwarded:
 		intact = true
 
-	case sd == selectorDecisionUnknown:
+	case selectorDecisionUnknown:
 		// If the previous frame is unknown, means it has not arrived but could be recovered by NACK / out-of-order arrival,
 		// set up a expected callback here to determine if the chain is broken or intact
+		// Selection runs per packet, so every packet of a frame can wait on the
+		// same predecessor. Keep a single expectation per chain and predecessor.
+		for _, expected := range fc.expectFrames {
+			if expected == prevFrameInChain {
+				return true
+			}
+		}
 		if fc.decisions.ExpectDecision(prevFrameInChain, fc.OnExpectFrameChanged) {
 			intact = true
 			fc.expectFrames = append(fc.expectFrames, prevFrameInChain)
@@ -86,7 +93,7 @@ func (fc *FrameChain) OnFrame(extFrameNum uint64, fd *dd.FrameDependencyTemplate
 
 	if !intact {
 		fc.broken = true
-		fc.logger.Debugw("frame chain broken", "chanIdx", fc.chainIdx, "sd", sd, "frame", extFrameNum, "prevFrame", prevFrameInChain)
+		// fc.logger.Debugw("frame chain broken", "chanIdx", fc.chainIdx, "sd", sd, "frame", extFrameNum, "prevFrame", prevFrameInChain)
 	}
 	return intact
 }
@@ -100,7 +107,7 @@ func (fc *FrameChain) OnExpectFrameChanged(frameNum uint64, decision selectorDec
 		if f == frameNum {
 			if decision != selectorDecisionForwarded {
 				fc.broken = true
-				fc.logger.Debugw("frame chain broken", "chanIdx", fc.chainIdx, "sd", decision, "frame", frameNum)
+				// fc.logger.Debugw("frame chain broken", "chanIdx", fc.chainIdx, "sd", decision, "frame", frameNum)
 			}
 			fc.expectFrames[i] = fc.expectFrames[len(fc.expectFrames)-1]
 			fc.expectFrames = fc.expectFrames[:len(fc.expectFrames)-1]

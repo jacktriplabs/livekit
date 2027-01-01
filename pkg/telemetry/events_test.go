@@ -21,7 +21,10 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/livekit/livekit-server/pkg/telemetry"
+	"github.com/livekit/livekit-server/pkg/telemetry/telemetryfakes"
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/webhook"
 )
 
 func Test_OnParticipantJoin_EventIsSent(t *testing.T) {
@@ -46,9 +49,10 @@ func Test_OnParticipantJoin_EventIsSent(t *testing.T) {
 		ClientConnectTime: 420,
 	}
 	participantInfo := &livekit.ParticipantInfo{Sid: partSID}
+	guard := &telemetry.ReferenceGuard{}
 
 	// do
-	fixture.sut.ParticipantJoined(context.Background(), room, participantInfo, clientInfo, clientMeta, true)
+	fixture.sut.ParticipantJoined(context.Background(), room, participantInfo, clientInfo, clientMeta, true, guard)
 	time.Sleep(time.Millisecond * 500)
 
 	// test
@@ -81,10 +85,11 @@ func Test_OnParticipantLeft_EventIsSent(t *testing.T) {
 	room := &livekit.Room{Sid: "RoomSid", Name: "RoomName"}
 	partSID := "part1"
 	participantInfo := &livekit.ParticipantInfo{Sid: partSID}
+	guard := &telemetry.ReferenceGuard{}
 
 	// do
-	fixture.sut.ParticipantActive(context.Background(), room, participantInfo, &livekit.AnalyticsClientMeta{}, false)
-	fixture.sut.ParticipantLeft(context.Background(), room, participantInfo, true)
+	fixture.sut.ParticipantActive(context.Background(), room, participantInfo, &livekit.AnalyticsClientMeta{}, false, false, guard)
+	fixture.sut.ParticipantLeft(context.Background(), room, participantInfo, true, guard)
 	time.Sleep(time.Millisecond * 500)
 
 	// test
@@ -100,6 +105,8 @@ func Test_OnTrackUpdate_EventIsSent(t *testing.T) {
 	fixture := createFixture()
 
 	// prepare
+	roomID := "room1"
+	roomName := "RoomName"
 	partID := "part1"
 	trackID := "track1"
 	layer := &livekit.VideoLayer{
@@ -119,7 +126,7 @@ func Test_OnTrackUpdate_EventIsSent(t *testing.T) {
 	}
 
 	// do
-	fixture.sut.TrackPublishedUpdate(context.Background(), livekit.ParticipantID(partID), trackInfo)
+	fixture.sut.TrackPublishedUpdate(context.Background(), &livekit.Room{Sid: roomID, Name: roomName}, livekit.ParticipantID(partID), trackInfo)
 	time.Sleep(time.Millisecond * 500)
 
 	// test
@@ -158,9 +165,10 @@ func Test_OnParticipantActive_EventIsSent(t *testing.T) {
 		ClientAddr: "127.0.0.1",
 	}
 	participantInfo := &livekit.ParticipantInfo{Sid: partSID}
+	guard := &telemetry.ReferenceGuard{}
 
 	// do
-	fixture.sut.ParticipantJoined(context.Background(), room, participantInfo, clientInfo, clientMeta, true)
+	fixture.sut.ParticipantJoined(context.Background(), room, participantInfo, clientInfo, clientMeta, true, guard)
 	time.Sleep(time.Millisecond * 500)
 
 	// test
@@ -173,7 +181,7 @@ func Test_OnParticipantActive_EventIsSent(t *testing.T) {
 		ClientConnectTime: 420,
 	}
 
-	fixture.sut.ParticipantActive(context.Background(), room, participantInfo, clientMetaConnect, false)
+	fixture.sut.ParticipantActive(context.Background(), room, participantInfo, clientMetaConnect, false, false, guard)
 	time.Sleep(time.Millisecond * 500)
 
 	require.Equal(t, 2, fixture.analytics.SendEventCallCount())
@@ -210,9 +218,10 @@ func Test_OnTrackSubscribed_EventIsSent(t *testing.T) {
 		ClientAddr: "127.0.0.1",
 	}
 	participantInfo := &livekit.ParticipantInfo{Sid: partSID}
+	guard := &telemetry.ReferenceGuard{}
 
 	// do
-	fixture.sut.ParticipantJoined(context.Background(), room, participantInfo, clientInfo, clientMeta, true)
+	fixture.sut.ParticipantJoined(context.Background(), room, participantInfo, clientInfo, clientMeta, true, guard)
 	time.Sleep(time.Millisecond * 500)
 
 	// test
@@ -221,7 +230,7 @@ func Test_OnTrackSubscribed_EventIsSent(t *testing.T) {
 	require.Equal(t, room, event.Room)
 
 	// do
-	fixture.sut.TrackSubscribed(context.Background(), livekit.ParticipantID(partSID), trackInfo, publisherInfo, true)
+	fixture.sut.TrackSubscribed(context.Background(), room, livekit.ParticipantID(partSID), trackInfo, publisherInfo, true)
 	time.Sleep(time.Millisecond * 500)
 
 	require.Eventually(t, func() bool {
@@ -235,4 +244,52 @@ func Test_OnTrackSubscribed_EventIsSent(t *testing.T) {
 	require.Equal(t, publisherInfo.Sid, eventTrackSubscribed.Publisher.Sid)
 	require.Equal(t, publisherInfo.Identity, eventTrackSubscribed.Publisher.Identity)
 
+}
+
+func Test_OnRoomEnded_ReasonIsSent(t *testing.T) {
+	fixture := createFixture()
+
+	room := &livekit.Room{Sid: "RoomSid", Name: "RoomName"}
+	fixture.sut.RoomEnded(context.Background(), room, livekit.RoomEndReason_ROOM_END_API_DELETE)
+
+	fixture.flush()
+
+	require.Equal(t, 1, fixture.analytics.SendEventCallCount())
+	_, event := fixture.analytics.SendEventArgsForCall(0)
+	require.Equal(t, livekit.AnalyticsEventType_ROOM_ENDED, event.Type)
+	require.Equal(t, room.Sid, event.RoomId)
+	require.Equal(t, livekit.RoomEndReason_ROOM_END_API_DELETE, event.RoomEndReason)
+}
+
+// drainingNotifier sends the queued webhook on Stop(false) and reports it to the processed hook
+type drainingNotifier struct {
+	hook func(ctx context.Context, whi *livekit.WebhookInfo)
+}
+
+func (n *drainingNotifier) RegisterProcessedHook(f func(ctx context.Context, whi *livekit.WebhookInfo)) {
+	n.hook = f
+}
+func (n *drainingNotifier) SetKeys(apiKey, apiSecret string)      {}
+func (n *drainingNotifier) SetFilter(params webhook.FilterParams) {}
+func (n *drainingNotifier) QueueNotify(ctx context.Context, event *livekit.WebhookEvent, opts ...webhook.NotifyOption) error {
+	return nil
+}
+func (n *drainingNotifier) Stop(force bool) {
+	if !force {
+		n.hook(context.Background(), &livekit.WebhookInfo{Event: "room_finished"})
+	}
+}
+
+func Test_Stop_SendsWebhookEventsOfDrainedWebhooks(t *testing.T) {
+	analytics := &telemetryfakes.FakeAnalyticsService{}
+	notifier := &drainingNotifier{}
+	sut := telemetry.NewTelemetryService(notifier, analytics)
+	notifier.RegisterProcessedHook(sut.Webhook)
+
+	sut.Stop()
+
+	require.Equal(t, 1, analytics.SendEventCallCount())
+	_, event := analytics.SendEventArgsForCall(0)
+	require.Equal(t, livekit.AnalyticsEventType_WEBHOOK, event.Type)
+	require.Equal(t, "room_finished", event.Webhook.Event)
 }

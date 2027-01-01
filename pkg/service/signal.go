@@ -16,6 +16,7 @@ package service
 
 import (
 	"context"
+	"time"
 
 	"github.com/pkg/errors"
 	"google.golang.org/protobuf/proto"
@@ -23,6 +24,7 @@ import (
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/livekit-server/pkg/telemetry/prometheus"
+	"github.com/livekit/livekit-server/pkg/utils"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/rpc"
@@ -31,15 +33,12 @@ import (
 	"github.com/livekit/psrpc/pkg/middleware"
 )
 
-//go:generate go run github.com/maxbrunsfeld/counterfeiter/v6 -generate
-
 //counterfeiter:generate . SessionHandler
 type SessionHandler interface {
 	Logger(ctx context.Context) logger.Logger
 
 	HandleSession(
 		ctx context.Context,
-		createRoom *livekit.CreateRoomRequest,
 		pi routing.ParticipantInit,
 		connectionID livekit.ConnectionID,
 		requestSource routing.MessageSource,
@@ -79,7 +78,7 @@ func NewDefaultSignalServer(
 	router routing.Router,
 	roomManager *RoomManager,
 ) (r *SignalServer, err error) {
-	return NewSignalServer(livekit.NodeID(currentNode.Id), currentNode.Region, bus, config, &defaultSessionHandler{currentNode, router, roomManager})
+	return NewSignalServer(currentNode.NodeID(), currentNode.Region(), bus, config, &defaultSessionHandler{currentNode, router, roomManager})
 }
 
 type defaultSessionHandler struct {
@@ -89,12 +88,11 @@ type defaultSessionHandler struct {
 }
 
 func (s *defaultSessionHandler) Logger(ctx context.Context) logger.Logger {
-	return logger.GetLogger()
+	return utils.GetLogger(ctx)
 }
 
 func (s *defaultSessionHandler) HandleSession(
 	ctx context.Context,
-	createRoom *livekit.CreateRoomRequest,
 	pi routing.ParticipantInit,
 	connectionID livekit.ConnectionID,
 	requestSource routing.MessageSource,
@@ -102,12 +100,12 @@ func (s *defaultSessionHandler) HandleSession(
 ) error {
 	prometheus.IncrementParticipantRtcInit(1)
 
-	rtcNode, err := s.router.GetNodeForRoom(ctx, livekit.RoomName(createRoom.Name))
+	rtcNode, err := s.router.GetNodeForRoom(ctx, livekit.RoomName(pi.CreateRoom.Name))
 	if err != nil {
 		return err
 	}
 
-	if rtcNode.Id != s.currentNode.Id {
+	if livekit.NodeID(rtcNode.Id) != s.currentNode.NodeID() {
 		err = routing.ErrIncorrectRTCNode
 		logger.Errorw("called participant on incorrect node", err,
 			"rtcNode", rtcNode,
@@ -115,7 +113,7 @@ func (s *defaultSessionHandler) HandleSession(
 		return err
 	}
 
-	return s.roomManager.StartSession(ctx, createRoom, pi, requestSource, responseSink)
+	return s.roomManager.StartSession(ctx, pi, requestSource, responseSink, false)
 }
 
 func (s *SignalServer) Start() error {
@@ -123,8 +121,8 @@ func (s *SignalServer) Start() error {
 	return s.server.RegisterAllNodeTopics(s.nodeID)
 }
 
-func (r *SignalServer) Stop() {
-	r.server.Kill()
+func (s *SignalServer) Stop() {
+	s.server.Kill()
 }
 
 type signalService struct {
@@ -134,9 +132,17 @@ type signalService struct {
 }
 
 func (r *signalService) RelaySignal(stream psrpc.ServerStream[*rpc.RelaySignalResponse, *rpc.RelaySignalRequest]) (err error) {
-	req, ok := <-stream.Channel()
-	if !ok {
-		return nil
+	var req *rpc.RelaySignalRequest
+	var ok bool
+	select {
+	case req, ok = <-stream.Channel():
+		if !ok {
+			return nil
+		}
+	case <-stream.Context().Done():
+		return stream.Context().Err()
+	case <-time.After(r.config.RetryTimeout):
+		return errors.New("timeout waiting for start session")
 	}
 
 	ss := req.StartSession
@@ -171,6 +177,8 @@ func (r *signalService) RelaySignal(stream psrpc.ServerStream[*rpc.RelaySignalRe
 			reqChan,
 			signalRequestMessageReader{},
 			r.config,
+			prometheus.RecordSignalRequestSuccess,
+			prometheus.RecordSignalRequestFailure,
 		)
 		l.Debugw("signal stream closed", "error", err)
 
@@ -181,19 +189,7 @@ func (r *signalService) RelaySignal(stream psrpc.ServerStream[*rpc.RelaySignalRe
 	// and the delivery of any parting messages from the client. take care to
 	// copy the incoming rpc headers to avoid dropping any session vars.
 	ctx := metadata.NewContextWithIncomingHeader(context.Background(), metadata.IncomingHeader(stream.Context()))
-
-	createRoom := ss.CreateRoom
-	if createRoom == nil {
-		createRoom = &livekit.CreateRoomRequest{
-			Name: ss.RoomName,
-		}
-
-		if pi.Grants != nil && pi.Grants.Video != nil {
-			createRoom.ConfigName = pi.Grants.Video.RoomConfiguration
-		}
-	}
-
-	err = r.sessionHandler.HandleSession(ctx, createRoom, *pi, livekit.ConnectionID(ss.ConnectionId), reqChan, sink)
+	err = r.sessionHandler.HandleSession(ctx, *pi, livekit.ConnectionID(ss.ConnectionId), reqChan, sink)
 	if err != nil {
 		sink.Close()
 		l.Errorw("could not handle new participant", err)

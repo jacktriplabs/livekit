@@ -3,11 +3,12 @@ package typesfakes
 
 import (
 	"sync"
+	"time"
 
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu"
 	"github.com/livekit/protocol/livekit"
-	webrtc "github.com/pion/webrtc/v3"
+	webrtc "github.com/pion/webrtc/v4"
 )
 
 type FakeSubscribedTrack struct {
@@ -85,6 +86,11 @@ type FakeSubscribedTrack struct {
 	onCloseMutex       sync.RWMutex
 	onCloseArgsForCall []struct {
 		arg1 func(isExpectedToResume bool)
+	}
+	OnSubscribeStreamStartedStub        func(func(elapsed time.Duration))
+	onSubscribeStreamStartedMutex       sync.RWMutex
+	onSubscribeStreamStartedArgsForCall []struct {
+		arg1 func(elapsed time.Duration)
 	}
 	PublisherIDStub        func() livekit.ParticipantID
 	publisherIDMutex       sync.RWMutex
@@ -589,6 +595,38 @@ func (fake *FakeSubscribedTrack) OnCloseArgsForCall(i int) func(isExpectedToResu
 	return argsForCall.arg1
 }
 
+func (fake *FakeSubscribedTrack) OnSubscribeStreamStarted(arg1 func(elapsed time.Duration)) {
+	fake.onSubscribeStreamStartedMutex.Lock()
+	fake.onSubscribeStreamStartedArgsForCall = append(fake.onSubscribeStreamStartedArgsForCall, struct {
+		arg1 func(elapsed time.Duration)
+	}{arg1})
+	stub := fake.OnSubscribeStreamStartedStub
+	fake.recordInvocation("OnSubscribeStreamStarted", []interface{}{arg1})
+	fake.onSubscribeStreamStartedMutex.Unlock()
+	if stub != nil {
+		fake.OnSubscribeStreamStartedStub(arg1)
+	}
+}
+
+func (fake *FakeSubscribedTrack) OnSubscribeStreamStartedCallCount() int {
+	fake.onSubscribeStreamStartedMutex.RLock()
+	defer fake.onSubscribeStreamStartedMutex.RUnlock()
+	return len(fake.onSubscribeStreamStartedArgsForCall)
+}
+
+func (fake *FakeSubscribedTrack) OnSubscribeStreamStartedCalls(stub func(func(elapsed time.Duration))) {
+	fake.onSubscribeStreamStartedMutex.Lock()
+	defer fake.onSubscribeStreamStartedMutex.Unlock()
+	fake.OnSubscribeStreamStartedStub = stub
+}
+
+func (fake *FakeSubscribedTrack) OnSubscribeStreamStartedArgsForCall(i int) func(elapsed time.Duration) {
+	fake.onSubscribeStreamStartedMutex.RLock()
+	defer fake.onSubscribeStreamStartedMutex.RUnlock()
+	argsForCall := fake.onSubscribeStreamStartedArgsForCall[i]
+	return argsForCall.arg1
+}
+
 func (fake *FakeSubscribedTrack) PublisherID() livekit.ParticipantID {
 	fake.publisherIDMutex.Lock()
 	ret, specificReturn := fake.publisherIDReturnsOnCall[len(fake.publisherIDArgsForCall)]
@@ -1052,44 +1090,6 @@ func (fake *FakeSubscribedTrack) UpdateVideoLayerCalls(stub func()) {
 func (fake *FakeSubscribedTrack) Invocations() map[string][][]interface{} {
 	fake.invocationsMutex.RLock()
 	defer fake.invocationsMutex.RUnlock()
-	fake.addOnBindMutex.RLock()
-	defer fake.addOnBindMutex.RUnlock()
-	fake.closeMutex.RLock()
-	defer fake.closeMutex.RUnlock()
-	fake.downTrackMutex.RLock()
-	defer fake.downTrackMutex.RUnlock()
-	fake.iDMutex.RLock()
-	defer fake.iDMutex.RUnlock()
-	fake.isBoundMutex.RLock()
-	defer fake.isBoundMutex.RUnlock()
-	fake.isMutedMutex.RLock()
-	defer fake.isMutedMutex.RUnlock()
-	fake.mediaTrackMutex.RLock()
-	defer fake.mediaTrackMutex.RUnlock()
-	fake.needsNegotiationMutex.RLock()
-	defer fake.needsNegotiationMutex.RUnlock()
-	fake.onCloseMutex.RLock()
-	defer fake.onCloseMutex.RUnlock()
-	fake.publisherIDMutex.RLock()
-	defer fake.publisherIDMutex.RUnlock()
-	fake.publisherIdentityMutex.RLock()
-	defer fake.publisherIdentityMutex.RUnlock()
-	fake.publisherVersionMutex.RLock()
-	defer fake.publisherVersionMutex.RUnlock()
-	fake.rTPSenderMutex.RLock()
-	defer fake.rTPSenderMutex.RUnlock()
-	fake.setPublisherMutedMutex.RLock()
-	defer fake.setPublisherMutedMutex.RUnlock()
-	fake.subscriberMutex.RLock()
-	defer fake.subscriberMutex.RUnlock()
-	fake.subscriberIDMutex.RLock()
-	defer fake.subscriberIDMutex.RUnlock()
-	fake.subscriberIdentityMutex.RLock()
-	defer fake.subscriberIdentityMutex.RUnlock()
-	fake.updateSubscriberSettingsMutex.RLock()
-	defer fake.updateSubscriberSettingsMutex.RUnlock()
-	fake.updateVideoLayerMutex.RLock()
-	defer fake.updateVideoLayerMutex.RUnlock()
 	copiedInvocations := map[string][][]interface{}{}
 	for key, value := range fake.invocations {
 		copiedInvocations[key] = value

@@ -24,6 +24,11 @@ import (
 	"github.com/livekit/protocol/logger"
 )
 
+const (
+	decisionCacheMaxElements = 256
+	decisionCacheNackEntries = 80
+)
+
 type DependencyDescriptor struct {
 	*Base
 
@@ -40,21 +45,30 @@ type DependencyDescriptor struct {
 	decodeTargetsLock sync.RWMutex
 	decodeTargets     []*DecodeTarget
 	fnWrapper         FrameNumberWrapper
+
+	// per packet copy of the descriptor when the frame number or the active
+	// decode targets are rewritten, owned here so it does not allocate
+	ddClone dede.DependencyDescriptor
+
+	restartGeneration int
+
+	// highest RTP timestamp of a temporal unit whose marker was forwarded
+	markerExtTS uint64
 }
 
 func NewDependencyDescriptor(logger logger.Logger) *DependencyDescriptor {
 	return &DependencyDescriptor{
 		Base:      NewBase(logger),
-		decisions: NewSelectorDecisionCache(256, 80),
+		decisions: NewSelectorDecisionCache(decisionCacheMaxElements, decisionCacheNackEntries),
 		fnWrapper: FrameNumberWrapper{logger: logger},
 	}
 }
 
-func NewDependencyDescriptorFromNull(vls VideoLayerSelector) *DependencyDescriptor {
+func NewDependencyDescriptorFromOther(vls VideoLayerSelector) *DependencyDescriptor {
 	return &DependencyDescriptor{
-		Base:      vls.(*Null).Base,
+		Base:      vls.getBase(),
 		decisions: NewSelectorDecisionCache(256, 80),
-		fnWrapper: FrameNumberWrapper{logger: vls.(*Null).logger},
+		fnWrapper: FrameNumberWrapper{logger: vls.getLogger()},
 	}
 }
 
@@ -73,6 +87,21 @@ func (d *DependencyDescriptor) Select(extPkt *buffer.ExtPacket, _layer int32) (r
 		// packet doesn't have dependency descriptor
 		// d.logger.Debugw(fmt.Sprintf("drop packet, no DD, incoming %v, sn: %d, isKeyFrame: %v", extPkt.VideoLayer, extPkt.Packet.SequenceNumber, extPkt.KeyFrame))
 		return
+	}
+
+	if ddwdt.RestartGeneration > d.restartGeneration {
+		d.logger.Debugw(
+			"stream restarted",
+			"packet", ddwdt.RestartGeneration,
+			"current", d.restartGeneration,
+			"structureKeyFrame", d.extKeyFrameNum,
+			"efn", ddwdt.ExtFrameNum,
+			"lastEfn", d.fnWrapper.LastOrigin(),
+		)
+		d.restart(ddwdt.RestartGeneration)
+	} else if ddwdt.RestartGeneration < d.restartGeneration {
+		// must not happen
+		d.logger.Warnw("packet from old generation", nil, "packet", ddwdt.RestartGeneration, "current", d.restartGeneration)
 	}
 
 	dd := ddwdt.Descriptor
@@ -102,17 +131,8 @@ func (d *DependencyDescriptor) Select(extPkt *buffer.ExtPacket, _layer int32) (r
 		// ), "err", err)
 		return
 	}
-	switch sd {
-	case selectorDecisionDropped:
-		// a packet of an alreadty dropped frame, maintain decision
-		// d.logger.Debugw(fmt.Sprintf("drop packet already dropped, incoming %v, fn: %d/%d, sn: %d",
-		//	incomingLayer,
-		//	dd.FrameNumber,
-		//	extFrameNum,
-		//	extPkt.Packet.SequenceNumber,
-		// ))
-		return
-	}
+	// A first packet carrying the structure can arrive after another packet
+	// of its frame was dropped. Apply its state before preserving that decision.
 
 	if ddwdt.StructureUpdated {
 		// d.logger.Debugw("update dependency structure",
@@ -128,16 +148,28 @@ func (d *DependencyDescriptor) Select(extPkt *buffer.ExtPacket, _layer int32) (r
 		d.updateDependencyStructure(dd.AttachedStructure, ddwdt.DecodeTargets, extFrameNum)
 	}
 
+	if ddwdt.ActiveDecodeTargetsUpdated {
+		d.updateActiveDecodeTargets(*dd.ActiveDecodeTargetsBitmask)
+	}
+
+	switch sd {
+	case selectorDecisionDropped:
+		// a packet of an alreadty dropped frame, maintain decision
+		// d.logger.Debugw(fmt.Sprintf("drop packet already dropped, incoming %v, fn: %d/%d, sn: %d",
+		//	incomingLayer,
+		//	dd.FrameNumber,
+		//	extFrameNum,
+		//	extPkt.Packet.SequenceNumber,
+		// ))
+		return
+	}
+
 	if ddwdt.ExtKeyFrameNum != d.extKeyFrameNum {
 		// keyframe mismatch, drop and reset chains
 		d.logger.Debugw("drop packet for keyframe mismatch", "incoming", incomingLayer, "efn", extFrameNum, "sn", extPkt.Packet.SequenceNumber, "requiredKeyFrame", ddwdt.ExtKeyFrameNum, "structureKeyFrame", d.extKeyFrameNum)
 		d.decisions.AddDropped(extFrameNum)
 		d.invalidateKeyFrame()
 		return
-	}
-
-	if ddwdt.ActiveDecodeTargetsUpdated {
-		d.updateActiveDecodeTargets(*dd.ActiveDecodeTargetsBitmask)
 	}
 
 	if len(fd.ChainDiffs) != len(d.chains) {
@@ -253,6 +285,12 @@ func (d *DependencyDescriptor) Select(extPkt *buffer.ExtPacket, _layer int32) (r
 		return
 	}
 
+	if d.currentLayer.IsValid() && incomingLayer.Spatial > d.currentLayer.Spatial && extPkt.ExtTimestamp <= d.markerExtTS {
+		// the marker of this temporal unit is out, switch at the next key frame
+		d.decisions.AddDropped(extFrameNum)
+		return
+	}
+
 	if d.currentLayer != highestDecodeTarget.Layer {
 		result.IsSwitching = true
 		if !d.currentLayer.IsValid() {
@@ -269,7 +307,7 @@ func (d *DependencyDescriptor) Select(extPkt *buffer.ExtPacket, _layer int32) (r
 				"fn", dd.FrameNumber,
 				"efn", extFrameNum,
 				"sn", extPkt.Packet.SequenceNumber,
-				"isKeyFrame", extPkt.KeyFrame,
+				"isKeyFrame", extPkt.IsKeyFrame,
 			)
 		}
 
@@ -286,7 +324,7 @@ func (d *DependencyDescriptor) Select(extPkt *buffer.ExtPacket, _layer int32) (r
 			"fn", dd.FrameNumber,
 			"efn", extFrameNum,
 			"sn", extPkt.Packet.SequenceNumber,
-			"isKeyFrame", extPkt.KeyFrame,
+			"isKeyFrame", extPkt.IsKeyFrame,
 		)
 
 		result.IsRelevant = true
@@ -300,8 +338,8 @@ func (d *DependencyDescriptor) Select(extPkt *buffer.ExtPacket, _layer int32) (r
 	unWrapFn := uint16(d.fnWrapper.UpdateAndGet(extFrameNum, ddwdt.StructureUpdated))
 	var ddClone *dede.DependencyDescriptor
 	if unWrapFn != dd.FrameNumber {
-		clone := *dd
-		ddClone = &clone
+		d.ddClone = *dd
+		ddClone = &d.ddClone
 		ddClone.FrameNumber = unWrapFn
 		ddExtension.Descriptor = ddClone
 	}
@@ -311,8 +349,8 @@ func (d *DependencyDescriptor) Select(extPkt *buffer.ExtPacket, _layer int32) (r
 			if ddClone == nil {
 				// clone and override activebitmask
 				// DD-TODO: if the packet that contains the bitmask is acknowledged by RR, then we don't need it until it changed.
-				clone := *dd
-				ddClone = &clone
+				d.ddClone = *dd
+				ddClone = &d.ddClone
 				ddExtension.Descriptor = ddClone
 			}
 			ddClone.ActiveDecodeTargetsBitmask = d.activeDecodeTargetsBitmask
@@ -333,11 +371,9 @@ func (d *DependencyDescriptor) Select(extPkt *buffer.ExtPacket, _layer int32) (r
 					"stack", string(debug.Stack()))
 			}
 		}()
-		bytes, err := ddExtension.Marshal()
-		if err != nil {
+		if err := result.marshalDependencyDescriptorExtension(ddExtension); err != nil {
 			d.logger.Warnw("error marshalling dependency descriptor extension", err)
 		} else {
-			result.DependencyDescriptorExtension = bytes
 			ddMarshaled = true
 		}
 	}()
@@ -352,6 +388,9 @@ func (d *DependencyDescriptor) Select(extPkt *buffer.ExtPacket, _layer int32) (r
 		d.decisions.AddForwarded(extFrameNum)
 	}
 	result.RTPMarker = extPkt.Packet.Header.Marker || (dd.LastPacketInFrame && d.currentLayer.Spatial == int32(fd.SpatialId))
+	if result.RTPMarker && extPkt.ExtTimestamp > d.markerExtTS {
+		d.markerExtTS = extPkt.ExtTimestamp
+	}
 	result.IsSelected = true
 	return
 }
@@ -433,4 +472,11 @@ func (d *DependencyDescriptor) CheckSync() (locked bool, layer int32) {
 	}
 
 	return false, layer
+}
+
+func (d *DependencyDescriptor) restart(generation int) {
+	d.restartGeneration = generation
+	d.markerExtTS = 0
+	d.invalidateKeyFrame()
+	d.decisions = NewSelectorDecisionCache(decisionCacheMaxElements, decisionCacheNackEntries)
 }

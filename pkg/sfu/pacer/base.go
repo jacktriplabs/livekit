@@ -19,18 +19,29 @@ import (
 	"io"
 	"time"
 
+	"github.com/livekit/livekit-server/pkg/sfu/bwe"
+	"github.com/livekit/mediatransportutil"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/utils/mono"
 	"github.com/pion/rtp"
+	"go.uber.org/atomic"
 )
 
 type Base struct {
 	logger logger.Logger
+
+	bwe bwe.BWE
+
+	lastPacketSentAt atomic.Int64
+
+	*ProbeObserver
 }
 
-func NewBase(logger logger.Logger) *Base {
+func NewBase(logger logger.Logger, bwe bwe.BWE) *Base {
 	return &Base{
-		logger: logger,
+		logger:        logger,
+		bwe:           bwe,
+		ProbeObserver: NewProbeObserver(logger),
 	}
 }
 
@@ -40,16 +51,32 @@ func (b *Base) SetInterval(_interval time.Duration) {
 func (b *Base) SetBitrate(_bitrate int) {
 }
 
+func (b *Base) TimeSinceLastSentPacket() time.Duration {
+	return time.Duration(mono.UnixNano() - b.lastPacketSentAt.Load())
+}
+
 func (b *Base) SendPacket(p *Packet) (int, error) {
 	defer func() {
+		if p.HeaderPool != nil && p.Header != nil {
+			// keep Extensions capacity so the next user does not allocate on SetExtension
+			exts := p.Header.Extensions
+			clear(exts)
+			*p.Header = rtp.Header{}
+			p.Header.Extensions = exts[:0]
+			p.HeaderPool.Put(p.Header)
+		}
+
 		if p.Pool != nil && p.PoolEntity != nil {
 			p.Pool.Put(p.PoolEntity)
 		}
+
+		*p = Packet{}
+		PacketFactory.Put(p)
 	}()
 
-	_, err := b.writeRTPHeaderExtensions(p)
+	err := b.patchRTPHeaderExtensions(p)
 	if err != nil {
-		b.logger.Errorw("writing rtp header extensions err", err)
+		b.logger.Errorw("patching rtp header extensions err", err)
 		return 0, err
 	}
 
@@ -62,39 +89,104 @@ func (b *Base) SendPacket(p *Packet) (int, error) {
 		return 0, err
 	}
 
+	if p.FEC != nil && written > 0 && !p.IsRTX && !p.IsProbe {
+		// libwebrtc generates FEC before the sender fills in abs-send-time and
+		// the transport-wide sequence number, and its FlexFEC receiver zeroes
+		// both in media packets before recovery. Protect them as zeros too, or
+		// recovered packets get wrong bytes there, and in the payload when the
+		// header lengths in a group differ. The media is already written.
+		// A send-side BWE interceptor writes transport-cc in WriteRTP, when
+		// TransportWideExtID is zero, so zero the negotiated ID as well.
+		zeroHeaderExtension(p.Header, p.AbsSendTimeExtID)
+		zeroHeaderExtension(p.Header, p.TransportWideExtID)
+		if p.FECTransportWideExtID != p.TransportWideExtID {
+			zeroHeaderExtension(p.Header, p.FECTransportWideExtID)
+		}
+		repair := p.FEC.Encode(p.Header, p.Payload, p.IsKeyFrame)
+		sent, payloadBytes, rtpBytes := 0, 0, 0
+		for i := range repair {
+			packet := &repair[i]
+			fec := PacketFactory.Get().(*Packet)
+			*fec = Packet{
+				Header:             &packet.Header,
+				Payload:            packet.Payload,
+				AbsSendTimeExtID:   p.AbsSendTimeExtID,
+				TransportWideExtID: p.TransportWideExtID,
+				WriteStream:        p.WriteStream,
+				ProbeClusterId:     p.ProbeClusterId,
+			}
+			// Include extension space in BWE/probe accounting before patching.
+			if fec.AbsSendTimeExtID != 0 {
+				_ = fec.Header.SetExtension(fec.AbsSendTimeExtID, []byte{0, 0, 0})
+			}
+			if fec.TransportWideExtID != 0 {
+				_ = fec.Header.SetExtension(fec.TransportWideExtID, []byte{0, 0})
+			}
+			fec.HeaderSize = fec.Header.MarshalSize()
+			// Charge repair bytes to this send's pacer budget. Repairs immediately
+			// follow their media group even when there is a long media queue.
+			n, fecErr := b.SendPacket(fec)
+			written += n
+			if fecErr == nil && n > 0 {
+				sent++
+				payloadBytes += len(packet.Payload)
+				rtpBytes += packet.MarshalSize()
+			}
+		}
+		p.FEC.RecordSent(sent, payloadBytes, rtpBytes)
+	}
 	return written, nil
 }
 
-// writes RTP header extensions of track
-func (b *Base) writeRTPHeaderExtensions(p *Packet) (time.Time, error) {
-	// clear out extensions that may have been in the forwarded header
-	p.Header.Extension = false
-	p.Header.ExtensionProfile = 0
-	p.Header.Extensions = []rtp.Extension{}
-
-	for _, ext := range p.Extensions {
-		if ext.ID == 0 || len(ext.Payload) == 0 {
-			continue
-		}
-
-		p.Header.SetExtension(ext.ID, ext.Payload)
+func zeroHeaderExtension(header *rtp.Header, id uint8) {
+	if id != 0 {
+		clear(header.GetExtension(id))
 	}
+}
 
+// patch just abs-send-time and transport-cc extensions if applicable
+func (b *Base) patchRTPHeaderExtensions(p *Packet) error {
 	sendingAt := mono.Now()
 	if p.AbsSendTimeExtID != 0 {
-		sendTime := rtp.NewAbsSendTimeExtension(sendingAt)
-		b, err := sendTime.Marshal()
-		if err != nil {
-			return time.Time{}, err
+		absSendTimeExt := rtp.AbsSendTimeExtension{
+			Timestamp: uint64(mediatransportutil.ToNtpTime(sendingAt) >> 14),
+		}
+		if _, err := absSendTimeExt.MarshalTo(p.absSendTimeBuf[:]); err != nil {
+			return err
 		}
 
-		err = p.Header.SetExtension(p.AbsSendTimeExtID, b)
-		if err != nil {
-			return time.Time{}, err
+		if err := p.Header.SetExtension(p.AbsSendTimeExtID, p.absSendTimeBuf[:]); err != nil {
+			return err
 		}
+
+		b.lastPacketSentAt.Store(sendingAt.UnixNano())
 	}
 
-	return sendingAt, nil
+	packetSize := p.HeaderSize + len(p.Payload) + int(p.Header.PaddingSize)
+	if p.TransportWideExtID != 0 && b.bwe != nil {
+		twccSN := b.bwe.RecordPacketSendAndGetSequenceNumber(
+			sendingAt.UnixMicro(),
+			packetSize,
+			p.IsRTX,
+			p.ProbeClusterId,
+			p.IsProbe,
+		)
+		twccExt := rtp.TransportCCExtension{
+			TransportSequence: twccSN,
+		}
+		if _, err := twccExt.MarshalTo(p.twccBuf[:]); err != nil {
+			return err
+		}
+
+		if err := p.Header.SetExtension(p.TransportWideExtID, p.twccBuf[:]); err != nil {
+			return err
+		}
+
+		b.lastPacketSentAt.Store(sendingAt.UnixNano())
+	}
+
+	b.ProbeObserver.RecordPacket(packetSize, p.IsRTX, p.ProbeClusterId, p.IsProbe)
+	return nil
 }
 
 // ------------------------------------------------

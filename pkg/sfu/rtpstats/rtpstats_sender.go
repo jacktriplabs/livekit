@@ -21,16 +21,13 @@ import (
 	"time"
 
 	"github.com/pion/rtcp"
+	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/livekit/mediatransportutil"
 	"github.com/livekit/protocol/livekit"
-)
-
-const (
-	cSnInfoSize = 4096
-	cSnInfoMask = cSnInfoSize - 1
+	"github.com/livekit/protocol/utils/mono"
 )
 
 // -------------------------------------------------------------------
@@ -43,6 +40,15 @@ const (
 	snInfoFlagOutOfOrder
 )
 
+// max number of receiver reports kept per sender snapshot for logging
+const cMaxProcessedReceptionReports = 64
+
+// publisher sender reports that advance slower than the clock rate by this factor are not used
+const cPublisherClockRateOffFactor = 2.0
+
+// publisher reports closer than this do not give a reliable rate
+const cPublisherClockRateMinElapsed = time.Second
+
 type snInfo struct {
 	pktSize uint16
 	hdrSize uint8
@@ -52,16 +58,16 @@ type snInfo struct {
 // -------------------------------------------------------------------
 
 type intervalStats struct {
-	packets            uint64
-	bytes              uint64
-	headerBytes        uint64
-	packetsPadding     uint64
-	bytesPadding       uint64
-	headerBytesPadding uint64
-	packetsLost        uint64
-	packetsOutOfOrder  uint64
-	frames             uint32
-	packetsNotFound    uint64
+	packets                 uint64
+	bytes                   uint64
+	headerBytes             uint64
+	packetsPadding          uint64
+	bytesPadding            uint64
+	headerBytesPadding      uint64
+	packetsLostFeed         uint64
+	packetsOutOfOrderFeed   uint64
+	frames                  uint32
+	packetsNotFoundMetadata uint64
 }
 
 func (is *intervalStats) aggregate(other *intervalStats) {
@@ -75,10 +81,10 @@ func (is *intervalStats) aggregate(other *intervalStats) {
 	is.packetsPadding += other.packetsPadding
 	is.bytesPadding += other.bytesPadding
 	is.headerBytesPadding += other.headerBytesPadding
-	is.packetsLost += other.packetsLost
-	is.packetsOutOfOrder += other.packetsOutOfOrder
+	is.packetsLostFeed += other.packetsLostFeed
+	is.packetsOutOfOrderFeed += other.packetsOutOfOrderFeed
 	is.frames += other.frames
-	is.packetsNotFound += other.packetsNotFound
+	is.packetsNotFoundMetadata += other.packetsNotFoundMetadata
 }
 
 func (is *intervalStats) MarshalLogObject(e zapcore.ObjectEncoder) error {
@@ -91,20 +97,37 @@ func (is *intervalStats) MarshalLogObject(e zapcore.ObjectEncoder) error {
 	e.AddUint64("packetsPadding", is.packetsPadding)
 	e.AddUint64("bytesPadding", is.bytesPadding)
 	e.AddUint64("headerBytesPadding", is.headerBytesPadding)
-	e.AddUint64("packetsLost", is.packetsLost)
-	e.AddUint64("packetsOutOfOrder", is.packetsOutOfOrder)
+	e.AddUint64("packetsLostFeed", is.packetsLostFeed)
+	e.AddUint64("packetsOutOfOrderFeed", is.packetsOutOfOrderFeed)
 	e.AddUint32("frames", is.frames)
-	e.AddUint64("packetsNotFound", is.packetsNotFound)
+	e.AddUint64("packetsNotFoundMetadata", is.packetsNotFoundMetadata)
 
 	return nil
 }
 
 // -------------------------------------------------------------------
 
-type senderSnapshot struct {
+type wrappedReceptionReportsLogger struct {
+	*senderSnapshotReceiverView
+}
+
+func (w wrappedReceptionReportsLogger) MarshalLogObject(e zapcore.ObjectEncoder) error {
+	// head is the next slot to write, the oldest report is size slots behind it
+	oldest := w.processedReceptionReportsHead - w.processedReceptionReportsSize + cMaxProcessedReceptionReports
+	for i := 0; i < w.processedReceptionReportsSize; i++ {
+		rr := w.processedReceptionReports[(oldest+i)%cMaxProcessedReceptionReports]
+		e.AddReflected(fmt.Sprintf("%d", i), rr)
+	}
+
+	return nil
+}
+
+// -------------------------------------------------------------------
+
+type senderSnapshotWindow struct {
 	isValid bool
 
-	startTime time.Time
+	startTime int64
 
 	extStartSN  uint64
 	bytes       uint64
@@ -118,77 +141,308 @@ type senderSnapshot struct {
 	bytesDuplicate       uint64
 	headerBytesDuplicate uint64
 
-	packetsOutOfOrder uint64
+	packetsOutOfOrderFeed uint64
 
 	packetsLostFeed uint64
-	packetsLost     uint64
 
 	frames uint32
 
-	nacks uint32
-	plis  uint32
-	firs  uint32
+	nacks        uint32
+	nackRepeated uint32
+	plis         uint32
+	firs         uint32
 
-	maxRtt        uint32
 	maxJitterFeed float64
-	maxJitter     float64
+}
+
+func (s *senderSnapshotWindow) MarshalLogObject(e zapcore.ObjectEncoder) error {
+	if s == nil {
+		return nil
+	}
+
+	e.AddBool("isValid", s.isValid)
+	e.AddTime("startTime", time.Unix(0, s.startTime))
+	e.AddUint64("extStartSN", s.extStartSN)
+	e.AddUint64("bytes", s.bytes)
+	e.AddUint64("headerBytes", s.headerBytes)
+	e.AddUint64("packetsPadding", s.packetsPadding)
+	e.AddUint64("bytesPadding", s.bytesPadding)
+	e.AddUint64("headerBytesPadding", s.headerBytesPadding)
+	e.AddUint64("packetsDuplicate", s.packetsDuplicate)
+	e.AddUint64("bytesDuplicate", s.bytesDuplicate)
+	e.AddUint64("headerBytesDuplicate", s.headerBytesDuplicate)
+	e.AddUint64("packetsOutOfOrderFeed", s.packetsOutOfOrderFeed)
+	e.AddUint64("packetsLostFeed", s.packetsLostFeed)
+	e.AddUint32("frames", s.frames)
+	e.AddUint32("nacks", s.nacks)
+	e.AddUint32("nackRepeated", s.nackRepeated)
+	e.AddUint32("plis", s.plis)
+	e.AddUint32("firs", s.firs)
+	e.AddFloat64("maxJitterFeed", s.maxJitterFeed)
+	return nil
+}
+
+func (s *senderSnapshotWindow) maybeReinit(oldESN uint64, newESN uint64) {
+	if s.extStartSN == oldESN {
+		s.extStartSN = newESN
+	}
+}
+
+func (s *senderSnapshotWindow) maybeUpdateMaxJitterFeed(jitter float64) {
+	if jitter > s.maxJitterFeed {
+		s.maxJitterFeed = jitter
+	}
+}
+
+// ---------
+
+type senderSnapshotReceiverView struct {
+	senderSnapshotWindow
+
+	packetsLost uint64
+
+	maxRtt    uint32
+	maxJitter float64
 
 	extLastRRSN   uint64
 	intervalStats intervalStats
+
+	processedReceptionReports     [cMaxProcessedReceptionReports]rtcp.ReceptionReport
+	processedReceptionReportsHead int
+	processedReceptionReportsSize int
+
+	metadataCacheOverflowCount int
 }
 
+func (s *senderSnapshotReceiverView) MarshalLogObject(e zapcore.ObjectEncoder) error {
+	if s == nil {
+		return nil
+	}
+
+	s.senderSnapshotWindow.MarshalLogObject(e)
+	e.AddUint64("packetsLost", s.packetsLost)
+	e.AddUint32("maxRtt", s.maxRtt)
+	e.AddFloat64("maxJitter", s.maxJitter)
+	e.AddUint64("extLastRRSN", s.extLastRRSN)
+	e.AddObject("intervalStats", &s.intervalStats)
+	e.AddObject("processedReceptionReports", wrappedReceptionReportsLogger{s})
+	e.AddInt("metadataCacheOverflowCount", s.metadataCacheOverflowCount)
+	return nil
+}
+
+func (s *senderSnapshotReceiverView) maybeReinit(oldESN uint64, newESN uint64) {
+	if s.extStartSN == oldESN {
+		s.extStartSN = newESN
+		if s.extLastRRSN == (oldESN - 1) {
+			s.extLastRRSN = newESN - 1
+		}
+	}
+}
+
+func (s *senderSnapshotReceiverView) maybeUpdateMaxRTT(rtt uint32) {
+	if rtt > s.maxRtt {
+		s.maxRtt = rtt
+	}
+}
+
+func (s *senderSnapshotReceiverView) maybeUpdateMaxJitter(jitter float64) {
+	if jitter > s.maxJitter {
+		s.maxJitter = jitter
+	}
+}
+
+// ---------
+
+type senderSnapshot struct {
+	senderView   senderSnapshotWindow
+	receiverView senderSnapshotReceiverView
+}
+
+func (s *senderSnapshot) MarshalLogObject(e zapcore.ObjectEncoder) error {
+	if s == nil {
+		return nil
+	}
+
+	e.AddObject("senderView", &s.senderView)
+	e.AddObject("receiverView", &s.receiverView)
+	return nil
+}
+
+func (s *senderSnapshot) maybeReinit(oldESN uint64, newESN uint64) {
+	s.senderView.maybeReinit(oldESN, newESN)
+	s.receiverView.maybeReinit(oldESN, newESN)
+}
+
+func (s *senderSnapshot) maybeUpdateMaxJitterFeed(jitter float64) {
+	s.senderView.maybeUpdateMaxJitterFeed(jitter)
+	s.receiverView.maybeUpdateMaxJitterFeed(jitter)
+}
+
+func (s *senderSnapshot) maybeUpdateMaxRTT(rtt uint32) {
+	s.receiverView.maybeUpdateMaxRTT(rtt)
+}
+
+func (s *senderSnapshot) maybeUpdateMaxJitter(jitter float64) {
+	s.receiverView.maybeUpdateMaxJitter(jitter)
+}
+
+// -------------------------------------------------------------------
+
+type senderUpdateLoggingFields struct {
+	packetTime        int64
+	extSequenceNumber uint64
+	extTimestamp      uint64
+	marker            bool
+	hdrSize           int
+	payloadSize       int
+	paddingSize       int
+	gapSN             int64
+	gapTS             int64
+	timeSinceHighest  int64
+	rtpStats          *RTPStatsSender
+}
+
+func (sulf *senderUpdateLoggingFields) MarshalLogObject(e zapcore.ObjectEncoder) error {
+	if sulf != nil {
+		e.AddUint64("currSN", sulf.extSequenceNumber)
+		e.AddInt64("gapSN", sulf.gapSN)
+		e.AddUint64("currTS", sulf.extTimestamp)
+		e.AddInt64("gapTS", sulf.gapTS)
+		e.AddTime("packetTime", time.Unix(0, sulf.packetTime))
+		e.AddDuration("timeSinceHighest", time.Duration(sulf.timeSinceHighest))
+		e.AddBool("marker", sulf.marker)
+		e.AddInt("hdrSize", sulf.hdrSize)
+		e.AddInt("payloadSize", sulf.payloadSize)
+		e.AddInt("paddingSize", sulf.paddingSize)
+		e.AddObject("rtpStats", lockedRTPStatsSenderLogEncoder{sulf.rtpStats})
+	}
+	return nil
+}
+
+// -------------------------------------------------------------------
+
+type senderReportLoggingFields struct {
+	srData             *livekit.RTCPSenderReportState
+	publisherSRData    *livekit.RTCPSenderReportState
+	tsOffset           uint64
+	reportTimeAdjusted int64
+	nowNano            int64
+	nowRTPExt          uint64
+	rtpStats           *RTPStatsSender
+}
+
+func (srlf *senderReportLoggingFields) MarshalLogObject(e zapcore.ObjectEncoder) error {
+	if srlf != nil {
+		e.AddObject("curr", WrappedRTCPSenderReportStateLogger{srlf.srData})
+		e.AddObject("feed", WrappedRTCPSenderReportStateLogger{srlf.publisherSRData})
+		e.AddUint64("tsOffset", srlf.tsOffset)
+		e.AddTime("timeNow", time.Now())
+		e.AddInt64("reportTimeAdjusted", srlf.reportTimeAdjusted)
+		e.AddDuration("timeSinceHighest", time.Duration(srlf.nowNano-srlf.rtpStats.highestTime))
+		e.AddDuration("timeSinceFirst", time.Duration(srlf.nowNano-srlf.rtpStats.firstTime))
+		e.AddDuration("timeSincePublisherSRAdjusted", time.Duration(srlf.nowNano-srlf.publisherSRData.AtAdjusted))
+		e.AddDuration("timeSincePublisherSR", time.Duration(srlf.nowNano-srlf.publisherSRData.At))
+		e.AddUint64("nowRTPExt", srlf.nowRTPExt)
+		e.AddObject("rtpStats", lockedRTPStatsSenderLogEncoder{srlf.rtpStats})
+	}
+	return nil
+}
+
+// -------------------------------------------------------------------
+
+type rttMarker struct {
+	ntpTime mediatransportutil.NtpTime
+	sentAt  time.Time
+}
+
+// -------------------------------------------------------------------
+
 type RTPStatsSender struct {
-	*rtpStatsBase
+	rtpStatsBase
 
-	extStartSN         uint64
-	extHighestSN       uint64
-	extHighestSNFromRR uint64
-
-	lastRRTime time.Time
-	lastRR     rtcp.ReceptionReport
+	// fields that every packet updates are together
+	extStartSN   uint64
+	extHighestSN uint64
 
 	extStartTS   uint64
 	extHighestTS uint64
+
+	snInfos []snInfo
+
+	nextSenderSnapshotID uint32
+	senderSnapshots      []senderSnapshot
+
+	timeReversedCount int
+
+	extHighestSNFromRR uint64
+
+	rttMarker rttMarker
+
+	lastRRTime int64
+	lastRR     rtcp.ReceptionReport
 
 	packetsLostFromRR uint64
 
 	jitterFromRR    float64
 	maxJitterFromRR float64
 
-	snInfos [cSnInfoSize]snInfo
-
 	layerLockPlis    uint32
 	lastLayerLockPli time.Time
 
-	nextSenderSnapshotID uint32
-	senderSnapshots      []senderSnapshot
+	clockSkewCount int
 
-	clockSkewCount             int
-	metadataCacheOverflowCount int
-	largeJumpNegativeCount     int
-	largeJumpCount             int
-	timeReversedCount          int
+	// last publisher sender report seen, time stamp is in the time stamp space of this sender
+	publisherSRNTP             uint64
+	publisherSRRTPExt          uint64
+	publisherClockRate         float64
+	isPublisherClockRateKnown  bool
+	publisherClockRateOffCount int
 }
 
-func NewRTPStatsSender(params RTPStatsParams) *RTPStatsSender {
-	return &RTPStatsSender{
-		rtpStatsBase:         newRTPStatsBase(params),
+func NewRTPStatsSender(params RTPStatsParams, cacheSize int) *RTPStatsSender {
+	r := &RTPStatsSender{
+		snInfos:              make([]snInfo, cacheSize),
 		nextSenderSnapshotID: cFirstSnapshotID,
 		senderSnapshots:      make([]senderSnapshot, 2),
 	}
+	r.rtpStatsBase.init(params)
+	return r
 }
 
 func (r *RTPStatsSender) Seed(from *RTPStatsSender) {
-	r.lock.Lock()
-	defer r.lock.Unlock()
-
-	if !r.seed(from.rtpStatsBase) {
+	if from == nil || from == r {
 		return
 	}
+	// The previous sender's final stats callback can still update snapshots
+	// after Stop, so copy its state under its own lock first. Then apply the
+	// copy under this sender's lock, never holding both: two senders seeding
+	// from each other would otherwise deadlock.
+	staged := &RTPStatsSender{}
+	from.lock.Lock()
+	ok := staged.seedLocked(from)
+	from.lock.Unlock()
+	if !ok {
+		return
+	}
+
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	r.seedLocked(staged)
+}
+
+// seedLocked copies the state of from, both locked by the caller or private.
+func (r *RTPStatsSender) seedLocked(from *RTPStatsSender) bool {
+	if !r.seed(&from.rtpStatsBase) {
+		return false
+	}
+
+	// publisher clock rate is not seeded, a pair of publisher reports across nodes does not give a valid rate
 
 	r.extStartSN = from.extStartSN
 	r.extHighestSN = from.extHighestSN
 	r.extHighestSNFromRR = from.extHighestSNFromRR
+
+	r.rttMarker = from.rttMarker
 
 	r.lastRRTime = from.lastRRTime
 	r.lastRR = from.lastRR
@@ -201,14 +455,16 @@ func (r *RTPStatsSender) Seed(from *RTPStatsSender) {
 	r.jitterFromRR = from.jitterFromRR
 	r.maxJitterFromRR = from.maxJitterFromRR
 
-	r.snInfos = from.snInfos
+	r.snInfos = make([]snInfo, len(from.snInfos))
+	copy(r.snInfos, from.snInfos)
+
+	r.layerLockPlis = from.layerLockPlis
+	r.lastLayerLockPli = from.lastLayerLockPli
 
 	r.nextSenderSnapshotID = from.nextSenderSnapshotID
 	r.senderSnapshots = make([]senderSnapshot, cap(from.senderSnapshots))
 	copy(r.senderSnapshots, from.senderSnapshots)
-
-	r.layerLockPlis = from.layerLockPlis
-	r.lastLayerLockPli = from.lastLayerLockPli
+	return true
 }
 
 func (r *RTPStatsSender) NewSnapshotId() uint32 {
@@ -232,7 +488,7 @@ func (r *RTPStatsSender) NewSenderSnapshotId() uint32 {
 	}
 
 	if r.initialized {
-		r.senderSnapshots[id-cFirstSnapshotID] = initSenderSnapshot(time.Now(), r.extHighestSN)
+		r.senderSnapshots[id-cFirstSnapshotID] = initSenderSnapshot(mono.UnixNano(), r.extHighestSN)
 	}
 	return id
 }
@@ -250,19 +506,19 @@ func (r *RTPStatsSender) Update(
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
-	if !r.endTime.IsZero() {
+	if r.endTime != 0 || r.clockRate == 0 {
 		return
 	}
 
 	if !r.initialized {
-		if payloadSize == 0 {
+		if payloadSize == 0 && !r.params.IsRTX {
 			// do not start on a padding only packet
 			return
 		}
 
 		r.initialized = true
 
-		r.startTime = time.Now()
+		r.startTime = mono.UnixNano()
 
 		r.highestTime = packetTime
 
@@ -295,26 +551,29 @@ func (r *RTPStatsSender) Update(
 	pktSize := uint64(hdrSize + payloadSize + paddingSize)
 	isDuplicate := false
 	gapSN := int64(extSequenceNumber - r.extHighestSN)
-	logger := r.logger.WithUnlikelyValues(
-		"currSN", extSequenceNumber,
-		"gapSN", gapSN,
-		"currTS", extTimestamp,
-		"gapTS", int64(extTimestamp-r.extHighestTS),
-		"packetTime", packetTime,
-		"marker", marker,
-		"hdrSize", hdrSize,
-		"payloadSize", payloadSize,
-		"paddingSize", paddingSize,
-		"rtpStats", lockedRTPStatsSenderLogEncoder{r},
-	)
+	loggingFields := func() *senderUpdateLoggingFields {
+		return &senderUpdateLoggingFields{
+			packetTime:        packetTime,
+			extSequenceNumber: extSequenceNumber,
+			extTimestamp:      extTimestamp,
+			marker:            marker,
+			hdrSize:           hdrSize,
+			payloadSize:       payloadSize,
+			paddingSize:       paddingSize,
+			gapSN:             gapSN,
+			gapTS:             int64(extTimestamp - r.extHighestTS),
+			timeSinceHighest:  packetTime - r.highestTime,
+			rtpStats:          r,
+		}
+	}
 	if gapSN <= 0 { // duplicate OR out-of-order
-		if payloadSize == 0 && extSequenceNumber < r.extStartSN {
+		if payloadSize == 0 && extSequenceNumber < r.extStartSN && !r.params.IsRTX {
 			// do not start on a padding only packet
 			return
 		}
 
 		if extSequenceNumber < r.extStartSN {
-			r.packetsLost += r.extStartSN - extSequenceNumber
+			r.packetsLost += r.extStartSN - extSequenceNumber - 1
 
 			// adjust start of snapshots
 			for i := uint32(0); i < r.nextSnapshotID-cFirstSnapshotID; i++ {
@@ -324,17 +583,12 @@ func (r *RTPStatsSender) Update(
 				}
 			}
 			for i := uint32(0); i < r.nextSenderSnapshotID-cFirstSnapshotID; i++ {
-				s := &r.senderSnapshots[i]
-				if s.extStartSN == r.extStartSN {
-					s.extStartSN = extSequenceNumber
-					if s.extLastRRSN == (r.extStartSN - 1) {
-						s.extLastRRSN = extSequenceNumber - 1
-					}
-				}
+				r.senderSnapshots[i].maybeReinit(r.extStartSN, extSequenceNumber)
 			}
 
-			logger.Infow(
+			r.logger.Infow(
 				"adjusting start sequence number",
+				zap.Inline(loggingFields()),
 				"snAfter", extSequenceNumber,
 				"tsAfter", extTimestamp,
 			)
@@ -354,32 +608,13 @@ func (r *RTPStatsSender) Update(
 			r.packetsLost--
 			r.setSnInfo(extSequenceNumber, r.extHighestSN, uint16(pktSize), uint8(hdrSize), uint16(payloadSize), marker, true)
 		}
-
-		if !isDuplicate && -gapSN >= cSequenceNumberLargeJumpThreshold {
-			r.largeJumpNegativeCount++
-			if (r.largeJumpNegativeCount-1)%100 == 0 {
-				logger.Warnw(
-					"large sequence number gap negative", nil,
-					"count", r.largeJumpNegativeCount,
-				)
-			}
-		}
 	} else { // in-order
-		if gapSN >= cSequenceNumberLargeJumpThreshold {
-			r.largeJumpCount++
-			if (r.largeJumpCount-1)%100 == 0 {
-				logger.Warnw(
-					"large sequence number gap", nil,
-					"count", r.largeJumpCount,
-				)
-			}
-		}
-
 		if extTimestamp < r.extHighestTS {
 			r.timeReversedCount++
-			if (r.timeReversedCount-1)%100 == 0 {
-				logger.Warnw(
+			if shouldLog(r.timeReversedCount) {
+				r.logger.Warnw(
 					"time reversed", nil,
+					zap.Inline(loggingFields()),
 					"count", r.timeReversedCount,
 				)
 			}
@@ -398,8 +633,9 @@ func (r *RTPStatsSender) Update(
 	}
 
 	if extTimestamp < r.extStartTS {
-		logger.Infow(
+		r.logger.Infow(
 			"adjusting start timestamp",
+			zap.Inline(loggingFields()),
 			"snAfter", extSequenceNumber,
 			"tsAfter", extTimestamp,
 		)
@@ -431,10 +667,7 @@ func (r *RTPStatsSender) Update(
 
 			jitter := r.updateJitter(extTimestamp, packetTime)
 			for i := uint32(0); i < r.nextSenderSnapshotID-cFirstSnapshotID; i++ {
-				s := &r.senderSnapshots[i]
-				if jitter > s.maxJitterFeed {
-					s.maxJitterFeed = jitter
-				}
+				r.senderSnapshots[i].maybeUpdateMaxJitterFeed(jitter)
 			}
 		}
 	}
@@ -444,7 +677,7 @@ func (r *RTPStatsSender) UpdateLayerLockPliAndTime(pliCount uint32) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
-	if !r.endTime.IsZero() {
+	if r.endTime != 0 {
 		return
 	}
 
@@ -453,8 +686,8 @@ func (r *RTPStatsSender) UpdateLayerLockPliAndTime(pliCount uint32) {
 }
 
 func (r *RTPStatsSender) GetPacketsSeenMinusPadding() uint64 {
-	r.lock.RLock()
-	defer r.lock.RUnlock()
+	r.lock.Lock()
+	defer r.lock.Unlock()
 
 	return r.getPacketsSeenMinusPadding(r.extStartSN, r.extHighestSN)
 }
@@ -463,37 +696,64 @@ func (r *RTPStatsSender) UpdateFromReceiverReport(rr rtcp.ReceptionReport) (rtt 
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
-	if !r.initialized || !r.endTime.IsZero() {
+	if !r.initialized || r.endTime != 0 {
 		return
 	}
 
-	extHighestSNFromRR := r.extHighestSNFromRR&0xFFFF_FFFF_0000_0000 + uint64(rr.LastSequenceNumber)
-	if !r.lastRRTime.IsZero() {
-		if (rr.LastSequenceNumber-r.lastRR.LastSequenceNumber) < (1<<31) && rr.LastSequenceNumber < r.lastRR.LastSequenceNumber {
-			extHighestSNFromRR += (1 << 32)
-		}
-	}
-	if (extHighestSNFromRR + (r.extStartSN & 0xFFFF_FFFF_FFFF_0000)) < r.extStartSN {
-		// it is possible that the `LastSequenceNumber` in the receiver report is before the starting
-		// sequence number when dummy packets are used to trigger Pion's OnTrack path.
-		return
-	}
-
-	if !r.lastRRTime.IsZero() && r.extHighestSNFromRR > extHighestSNFromRR {
-		r.logger.Debugw(
-			fmt.Sprintf("receiver report potentially out of order, highestSN: existing: %d, received: %d", r.extHighestSNFromRR, extHighestSNFromRR),
-			"sinceLastRR", time.Since(r.lastRRTime),
+	// The remote can report a wrong cycle count. Cases seen
+	//   - no report for minutes, a roll over in that interval is missed
+	//   - cycle count one below the actual, 0xFFFF when the actual is 0
+	// Use the low 16 bits only, the report is for the latest such sequence number at or before the highest sent.
+	extStartCycles := r.extStartSN & 0xFFFF_FFFF_FFFF_0000
+	behind := uint16(r.extHighestSN) - uint16(rr.LastSequenceNumber)
+	extReceivedRRSN := r.extHighestSN - uint64(behind)
+	if r.lastRRTime != 0 && uint16(rr.LastSequenceNumber) == uint16(r.extHighestSNFromRR) {
+		// there are clients that never update the last received sequence number,
+		// do not let those move with the highest sent
+		extReceivedRRSN = r.extHighestSNFromRR + extStartCycles
+	} else if behind >= (1 << 15) {
+		// ahead of the highest sent, or too far behind to tell the two apart
+		r.logger.Infow(
+			"receiver report runaway, dropping",
 			"receivedRR", rr,
 			"rtpStats", lockedRTPStatsSenderLogEncoder{r},
 		)
 		return
 	}
+	if extReceivedRRSN < r.extStartSN || extReceivedRRSN > r.extHighestSN {
+		// it is possible that the `LastSequenceNumber` in the receiver report is before the starting
+		// sequence number when dummy packets are used to trigger Pion's OnTrack path.
+		return
+	}
+	extHighestSNFromRR := extReceivedRRSN - extStartCycles
 
+	nowNano := mono.UnixNano()
+	defer func() {
+		r.lastRRTime = nowNano
+		r.lastRR = rr
+	}()
+
+	timeSinceLastRR := time.Duration(nowNano - r.startTime)
+	if r.lastRRTime != 0 {
+		timeSinceLastRR = time.Duration(nowNano - r.lastRRTime)
+	}
+
+	if r.extHighestSNFromRR > extHighestSNFromRR {
+		r.logger.Debugw(
+			"receiver report out-of-order, dropping",
+			"timeSinceLastRR", timeSinceLastRR,
+			"receivedRR", rr,
+			"extHighestSNFromRR", extHighestSNFromRR,
+			"extReceivedRRSN", extReceivedRRSN,
+			"rtpStats", lockedRTPStatsSenderLogEncoder{r},
+		)
+		return
+	}
 	r.extHighestSNFromRR = extHighestSNFromRR
 
 	if r.srNewest != nil {
 		var err error
-		rtt, err = mediatransportutil.GetRttMs(&rr, mediatransportutil.NtpTime(r.srNewest.NtpTimestamp), time.Unix(0, r.srNewest.At))
+		rtt, err = mediatransportutil.GetRttMs(&rr, r.rttMarker.ntpTime, r.rttMarker.sentAt)
 		if err == nil {
 			isRttChanged = rtt != r.rtt
 		} else {
@@ -501,12 +761,8 @@ func (r *RTPStatsSender) UpdateFromReceiverReport(rr rtcp.ReceptionReport) (rtt 
 		}
 	}
 
-	// This is 24-bit max in the protocol. So, technically doesn't need extended type. But, done for consistency.
-	packetsLostFromRR := r.packetsLostFromRR&0xFFFF_FFFF_0000_0000 + uint64(rr.TotalLost)
-	if (rr.TotalLost-r.lastRR.TotalLost) < (1<<31) && rr.TotalLost < r.lastRR.TotalLost {
-		packetsLostFromRR += (1 << 32)
-	}
-	r.packetsLostFromRR = packetsLostFromRR
+	// cumulative loss is a signed 24-bit value, a remote that counts duplicates as received reports it negative
+	r.packetsLostFromRR = uint64(max(int32(rr.TotalLost<<8)>>8, 0))
 
 	if isRttChanged {
 		r.rtt = rtt
@@ -521,75 +777,60 @@ func (r *RTPStatsSender) UpdateFromReceiverReport(rr rtcp.ReceptionReport) (rtt 
 	}
 
 	// update snapshots
-	for i := uint32(0); i < r.nextSnapshotID-cFirstSnapshotID; i++ {
-		s := &r.snapshots[i]
-		if isRttChanged && rtt > s.maxRtt {
-			s.maxRtt = rtt
+	if isRttChanged {
+		for i := uint32(0); i < r.nextSnapshotID-cFirstSnapshotID; i++ {
+			r.snapshots[i].maybeUpdateMaxRTT(rtt)
 		}
 	}
 
-	extReceivedRRSN := r.extHighestSNFromRR + (r.extStartSN & 0xFFFF_FFFF_FFFF_0000)
 	for i := uint32(0); i < r.nextSenderSnapshotID-cFirstSnapshotID; i++ {
 		s := &r.senderSnapshots[i]
-		if isRttChanged && rtt > s.maxRtt {
-			s.maxRtt = rtt
+		if isRttChanged {
+			s.maybeUpdateMaxRTT(rtt)
 		}
 
-		if r.jitterFromRR > s.maxJitter {
-			s.maxJitter = r.jitterFromRR
-		}
-
-		if int64(extReceivedRRSN-s.extLastRRSN) < 0 || (extReceivedRRSN-s.extLastRRSN) > (1<<15) {
-			timeSinceLastRR := time.Since(r.lastRRTime)
-			if r.lastRRTime.IsZero() {
-				timeSinceLastRR = time.Since(r.startTime)
-			}
-			r.logger.Infow(
-				"rr interval too big, skipping",
-				"timeSinceLastRR", timeSinceLastRR,
-				"receivedRR", rr,
-				"extReceivedRRSN", extReceivedRRSN,
-				"packetsInInterval", extReceivedRRSN-s.extLastRRSN,
-				"rtpStats", lockedRTPStatsSenderLogEncoder{r},
-			)
-			continue
-		}
+		s.maybeUpdateMaxJitter(r.jitterFromRR)
 
 		// on every RR, calculate delta since last RR using packet metadata cache
-		is := r.getIntervalStats(s.extLastRRSN+1, extReceivedRRSN+1, r.extHighestSN)
-		eis := &s.intervalStats
+		is := r.getIntervalStats(s.receiverView.extLastRRSN+1, extReceivedRRSN+1, r.extHighestSN)
+		eis := &s.receiverView.intervalStats
 		eis.aggregate(&is)
-		if is.packetsNotFound != 0 {
-			timeSinceLastRR := time.Since(r.lastRRTime)
-			if r.lastRRTime.IsZero() {
-				timeSinceLastRR = time.Since(r.startTime)
-			}
-			r.metadataCacheOverflowCount++
-			if (r.metadataCacheOverflowCount-1)%10 == 0 {
+		if is.packetsNotFoundMetadata != 0 {
+			s.receiverView.metadataCacheOverflowCount++
+			if (s.receiverView.metadataCacheOverflowCount-1)%10 == 0 {
 				r.logger.Infow(
 					"metadata cache overflow",
+					"senderSnapshotID", i+cFirstSnapshotID,
+					"senderSnapshot", s,
 					"timeSinceLastRR", timeSinceLastRR,
 					"receivedRR", rr,
 					"extReceivedRRSN", extReceivedRRSN,
-					"packetsInInterval", extReceivedRRSN-s.extLastRRSN,
+					"packetsInInterval", extReceivedRRSN-s.receiverView.extLastRRSN,
 					"intervalStats", &is,
 					"aggregateIntervalStats", eis,
-					"count", r.metadataCacheOverflowCount,
 					"rtpStats", lockedRTPStatsSenderLogEncoder{r},
 				)
 			}
 		}
-		s.extLastRRSN = extReceivedRRSN
+		s.receiverView.extLastRRSN = extReceivedRRSN
+
+		s.receiverView.processedReceptionReports[s.receiverView.processedReceptionReportsHead] = rr
+		s.receiverView.processedReceptionReportsHead++
+		if s.receiverView.processedReceptionReportsHead >= cMaxProcessedReceptionReports {
+			s.receiverView.processedReceptionReportsHead = 0
+		}
+		s.receiverView.processedReceptionReportsSize++
+		if s.receiverView.processedReceptionReportsSize > cMaxProcessedReceptionReports {
+			s.receiverView.processedReceptionReportsSize = cMaxProcessedReceptionReports
+		}
 	}
 
-	r.lastRRTime = time.Now()
-	r.lastRR = rr
 	return
 }
 
-func (r *RTPStatsSender) LastReceiverReportTime() time.Time {
-	r.lock.RLock()
-	defer r.lock.RUnlock()
+func (r *RTPStatsSender) LastReceiverReportTime() int64 {
+	r.lock.Lock()
+	defer r.lock.Unlock()
 
 	return r.lastRRTime
 }
@@ -598,27 +839,26 @@ func (r *RTPStatsSender) MaybeAdjustFirstPacketTime(publisherSRData *livekit.RTC
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
-	if !r.initialized || publisherSRData == nil {
+	if !r.initialized || publisherSRData == nil || r.clockRate == 0 {
 		return
 	}
 
-	if err, loggingFields := r.maybeAdjustFirstPacketTime(publisherSRData, tsOffset, r.extStartTS); err != nil {
+	if _, loggingFields, err := r.maybeAdjustFirstPacketTime(publisherSRData, tsOffset, r.extStartTS); err != nil {
 		r.logger.Infow(err.Error(), append(loggingFields, "rtpStats", lockedRTPStatsSenderLogEncoder{r})...)
 	}
 }
 
-func (r *RTPStatsSender) GetExpectedRTPTimestamp(at time.Time) (expectedTSExt uint64, err error) {
-	r.lock.RLock()
-	defer r.lock.RUnlock()
+func (r *RTPStatsSender) GetExpectedRTPTimestamp(atNano int64) (expectedTSExt uint64, err error) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
 
-	if r.firstTime == 0 {
+	if r.firstTime == 0 || r.clockRate == 0 {
 		err = errors.New("uninitialized")
 		return
 	}
 
-	timeDiff := at.Sub(time.Unix(0, r.firstTime))
-	expectedRTPDiff := timeDiff.Nanoseconds() * int64(r.params.ClockRate) / 1e9
-	expectedTSExt = r.extStartTS + uint64(expectedRTPDiff)
+	timeDiff := time.Duration(atNano - r.firstTime)
+	expectedTSExt = r.extStartTS + r.rtpConverter.ToRTPExt(timeDiff)
 	return
 }
 
@@ -626,22 +866,27 @@ func (r *RTPStatsSender) GetRtcpSenderReport(ssrc uint32, publisherSRData *livek
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
-	if !r.initialized || publisherSRData == nil {
+	if !r.initialized || publisherSRData == nil || r.clockRate == 0 {
 		return nil
 	}
 
-	timeSincePublisherSRAdjusted := time.Since(time.Unix(0, publisherSRData.AtAdjusted))
-	now := publisherSRData.AtAdjusted + timeSincePublisherSRAdjusted.Nanoseconds()
 	var (
 		nowNTP    mediatransportutil.NtpTime
 		nowRTPExt uint64
 	)
+	nowNano := mono.UnixNano()
+	reportTimeAdjusted := nowNano
 	if passThrough {
-		nowNTP = mediatransportutil.NtpTime(publisherSRData.NtpTimestamp)
-		nowRTPExt = publisherSRData.RtpTimestampExt - tsOffset
+		timeSincePublisherSR := time.Duration(nowNano - publisherSRData.At)
+		reportTimeAdjusted = publisherSRData.AtAdjusted + timeSincePublisherSR.Nanoseconds()
+
+		nowNTP = mediatransportutil.ToNtpTime(mediatransportutil.NtpTime(publisherSRData.NtpTimestamp).Time().Add(timeSincePublisherSR))
+		nowRTPExt = publisherSRData.RtpTimestampExt - tsOffset + r.rtpConverter.ToRTPExt(timeSincePublisherSR)
 	} else {
-		nowNTP = mediatransportutil.ToNtpTime(time.Unix(0, now))
-		nowRTPExt = publisherSRData.RtpTimestampExt - tsOffset + uint64(timeSincePublisherSRAdjusted.Nanoseconds()*int64(r.params.ClockRate)/1e9)
+		timeSincePublisherSRAdjusted := time.Duration(nowNano - publisherSRData.AtAdjusted)
+
+		nowNTP = mediatransportutil.ToNtpTime(time.Unix(0, nowNano))
+		nowRTPExt = publisherSRData.RtpTimestampExt - tsOffset + r.rtpConverter.ToRTPExt(timeSincePublisherSRAdjusted)
 	}
 
 	packetCount := uint32(r.getPacketsSeenPlusDuplicates(r.extStartSN, r.extHighestSN))
@@ -650,35 +895,52 @@ func (r *RTPStatsSender) GetRtcpSenderReport(ssrc uint32, publisherSRData *livek
 		NtpTimestamp:    uint64(nowNTP),
 		RtpTimestamp:    uint32(nowRTPExt),
 		RtpTimestampExt: nowRTPExt,
-		At:              now,
-		AtAdjusted:      now,
+		At:              nowNano,
+		AtAdjusted:      reportTimeAdjusted,
 		Packets:         packetCount,
 		Octets:          octetCount,
 	}
 
-	logger := r.logger.WithUnlikelyValues(
-		"curr", WrappedRTCPSenderReportStateLogger{srData},
-		"feed", WrappedRTCPSenderReportStateLogger{publisherSRData},
-		"tsOffset", tsOffset,
-		"timeNow", time.Now(),
-		"now", time.Unix(0, now),
-		"timeSinceHighest", time.Duration(now-r.highestTime),
-		"timeSinceFirst", time.Duration(now-r.firstTime),
-		"timeSincePublisherSRAdjusted", timeSincePublisherSRAdjusted,
-		"timeSincePublisherSR", time.Since(time.Unix(0, publisherSRData.At)),
-		"nowRTPExt", nowRTPExt,
-		"rtpStats", lockedRTPStatsSenderLogEncoder{r},
-	)
+	loggingFields := func() *senderReportLoggingFields {
+		return &senderReportLoggingFields{
+			srData:             srData,
+			publisherSRData:    publisherSRData,
+			tsOffset:           tsOffset,
+			reportTimeAdjusted: reportTimeAdjusted,
+			nowNano:            nowNano,
+			nowRTPExt:          nowRTPExt,
+			rtpStats:           r,
+		}
+	}
+
+	r.updatePublisherClockRate(publisherSRData, tsOffset)
+	if r.isPublisherClockRateOff() {
+		// Extrapolating such a report at the clock rate does not match the publisher time line.
+		// Seen with audio RED while muted, the publisher report advances at 8 kHz for a 48 kHz clock.
+		r.publisherClockRateOffCount++
+		if shouldLog(r.publisherClockRateOffCount) {
+			r.logger.Infow(
+				"sending sender report, publisher clock rate off, skipping",
+				zap.Inline(loggingFields()),
+				"publisherClockRate", r.publisherClockRate,
+				"count", r.publisherClockRateOffCount,
+			)
+		}
+		return nil
+	}
 
 	if r.srNewest != nil && nowRTPExt >= r.srNewest.RtpTimestampExt {
-		timeSinceLastReport := nowNTP.Time().Sub(mediatransportutil.NtpTime(r.srNewest.NtpTimestamp).Time())
+		nowTime := nowNTP.Time()
+		srNewestTime := mediatransportutil.NtpTime(r.srNewest.NtpTimestamp).Time()
+		timeSinceLastReport := nowTime.Sub(srNewestTime)
 		rtpDiffSinceLastReport := nowRTPExt - r.srNewest.RtpTimestampExt
 		windowClockRate := float64(rtpDiffSinceLastReport) / timeSinceLastReport.Seconds()
-		if timeSinceLastReport.Seconds() > 0.2 && math.Abs(float64(r.params.ClockRate)-windowClockRate) > 0.2*float64(r.params.ClockRate) {
+		if timeSinceLastReport.Seconds() > 0.2 && math.Abs(float64(r.clockRate)-windowClockRate) > 0.2*float64(r.clockRate) {
 			r.clockSkewCount++
-			if (r.clockSkewCount-1)%100 == 0 {
-				logger.Infow(
+			if shouldLog(r.clockSkewCount) {
+				r.logger.Infow(
 					"sending sender report, clock skew",
+					zap.Inline(loggingFields()),
 					"timeSinceLastReport", timeSinceLastReport,
 					"rtpDiffSinceLastReport", rtpDiffSinceLastReport,
 					"windowClockRate", windowClockRate,
@@ -689,15 +951,24 @@ func (r *RTPStatsSender) GetRtcpSenderReport(ssrc uint32, publisherSRData *livek
 	}
 
 	if r.srNewest != nil && nowRTPExt < r.srNewest.RtpTimestampExt {
-		// If report being generated is behind the last report, skip it.
-		// Should not happen.
-		logger.Infow("sending sender report, out-of-order, skipping")
+		// Skip a report that is behind the last report. Cases seen
+		//   - publisher report arrives late, its receive time is far from its adjusted receive time
+		//   - media is paused and the publisher report time stamp does not advance with its clock
+		r.logger.Infow(
+			"sending sender report, out-of-order, skipping",
+			zap.Inline(loggingFields()),
+		)
 		return nil
 	}
 
 	r.srNewest = srData
 	if r.srFirst == nil {
 		r.srFirst = r.srNewest
+	}
+
+	r.rttMarker = rttMarker{
+		ntpTime: nowNTP,
+		sentAt:  time.Now(),
 	}
 
 	return &rtcp.SenderReport{
@@ -709,11 +980,44 @@ func (r *RTPStatsSender) GetRtcpSenderReport(ssrc uint32, publisherSRData *livek
 	}
 }
 
+// updatePublisherClockRate measures the rate at which publisher sender reports advance.
+func (r *RTPStatsSender) updatePublisherClockRate(publisherSRData *livekit.RTCPSenderReportState, tsOffset uint64) {
+	if publisherSRData.NtpTimestamp == r.publisherSRNTP {
+		return
+	}
+
+	rtpExt := publisherSRData.RtpTimestampExt - tsOffset
+	if r.publisherSRNTP != 0 {
+		elapsed := mediatransportutil.NtpTime(publisherSRData.NtpTimestamp).Time().Sub(mediatransportutil.NtpTime(r.publisherSRNTP).Time())
+		if elapsed > 0 && elapsed < cPublisherClockRateMinElapsed {
+			return
+		}
+		// an older report comes with a publisher restart or a layer switch, measure again from that report
+		r.isPublisherClockRateKnown = elapsed > 0
+		if elapsed > 0 {
+			r.publisherClockRate = float64(int64(rtpExt-r.publisherSRRTPExt)) / elapsed.Seconds()
+		}
+	}
+	r.publisherSRNTP = publisherSRData.NtpTimestamp
+	r.publisherSRRTPExt = rtpExt
+}
+
+func (r *RTPStatsSender) isPublisherClockRateOff() bool {
+	if !r.isPublisherClockRateKnown {
+		return false
+	}
+
+	// a high rate is not off
+	//   - the pair of reports across an unmute reads high and the report after unmute is correct
+	//   - a publisher with a fast clock stamps media at that rate too, its report is the correct mapping
+	return r.publisherClockRate < float64(r.clockRate)/cPublisherClockRateOffFactor
+}
+
 func (r *RTPStatsSender) DeltaInfo(snapshotID uint32) *RTPDeltaInfo {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
-	deltaInfo, err, loggingFields := r.deltaInfo(
+	deltaInfo, loggingFields, err := r.deltaInfo(
 		snapshotID,
 		r.extStartSN,
 		r.extHighestSN,
@@ -725,93 +1029,149 @@ func (r *RTPStatsSender) DeltaInfo(snapshotID uint32) *RTPDeltaInfo {
 	return deltaInfo
 }
 
-func (r *RTPStatsSender) DeltaInfoSender(senderSnapshotID uint32) *RTPDeltaInfo {
+func (r *RTPStatsSender) DeltaInfoSender(senderSnapshotID uint32) (*RTPDeltaInfo, *RTPDeltaInfo) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
-	if r.lastRRTime.IsZero() {
-		return nil
+
+	if r.clockRate == 0 {
+		return nil, nil
 	}
 
-	then, now := r.getAndResetSenderSnapshot(senderSnapshotID)
-	if now == nil || then == nil {
-		return nil
+	var deltaStatsSenderView *RTPDeltaInfo
+	thenSenderView, nowSenderView, ok := r.getAndResetSenderSnapshotWindow(senderSnapshotID)
+	if ok {
+		startTime := thenSenderView.startTime
+		endTime := nowSenderView.startTime
+
+		packetsExpected := uint32(nowSenderView.extStartSN - thenSenderView.extStartSN)
+		if packetsExpected > cNumSequenceNumbers {
+			r.logger.Warnw(
+				"too many packets expected in delta (sender)", nil,
+				"senderSnapshotID", senderSnapshotID,
+				"senderSnapshotNow", &nowSenderView,
+				"senderSnapshotThen", &thenSenderView,
+				"packetsExpected", packetsExpected,
+				"duration", time.Duration(endTime-startTime),
+				"rtpStats", lockedRTPStatsSenderLogEncoder{r},
+			)
+		} else if packetsExpected != 0 {
+			packetsLostFeed := uint32(nowSenderView.packetsLostFeed - thenSenderView.packetsLostFeed)
+			if int32(packetsLostFeed) < 0 {
+				packetsLostFeed = 0
+			}
+			if packetsLostFeed > packetsExpected {
+				r.logger.Warnw(
+					"unexpected number of packets lost", nil,
+					"senderSnapshotID", senderSnapshotID,
+					"senderSnapshotNow", &nowSenderView,
+					"senderSnapshotThen", &thenSenderView,
+					"packetsExpected", packetsExpected,
+					"packetsLostFeed", packetsLostFeed,
+					"duration", time.Duration(endTime-startTime),
+					"rtpStats", lockedRTPStatsSenderLogEncoder{r},
+				)
+				packetsLostFeed = packetsExpected
+			}
+
+			maxJitterTime := thenSenderView.maxJitterFeed / float64(r.clockRate) * 1e6
+
+			deltaStatsSenderView = &RTPDeltaInfo{
+				StartTime:            time.Unix(0, startTime),
+				EndTime:              time.Unix(0, endTime),
+				Packets:              packetsExpected - uint32(nowSenderView.packetsPadding-thenSenderView.packetsPadding),
+				Bytes:                nowSenderView.bytes - thenSenderView.bytes,
+				HeaderBytes:          nowSenderView.headerBytes - thenSenderView.headerBytes,
+				PacketsDuplicate:     uint32(nowSenderView.packetsDuplicate - thenSenderView.packetsDuplicate),
+				BytesDuplicate:       nowSenderView.bytesDuplicate - thenSenderView.bytesDuplicate,
+				HeaderBytesDuplicate: nowSenderView.headerBytesDuplicate - thenSenderView.headerBytesDuplicate,
+				PacketsPadding:       uint32(nowSenderView.packetsPadding - thenSenderView.packetsPadding),
+				BytesPadding:         nowSenderView.bytesPadding - thenSenderView.bytesPadding,
+				HeaderBytesPadding:   nowSenderView.headerBytesPadding - thenSenderView.headerBytesPadding,
+				PacketsMissing:       packetsLostFeed,
+				PacketsOutOfOrder:    uint32(nowSenderView.packetsOutOfOrderFeed - thenSenderView.packetsOutOfOrderFeed),
+				Frames:               nowSenderView.frames - thenSenderView.frames,
+				JitterMax:            maxJitterTime,
+				Nacks:                nowSenderView.nacks - thenSenderView.nacks,
+				NackRepeated:         nowSenderView.nackRepeated - thenSenderView.nackRepeated,
+				Plis:                 nowSenderView.plis - thenSenderView.plis,
+				Firs:                 nowSenderView.firs - thenSenderView.firs,
+			}
+		}
 	}
 
-	startTime := then.startTime
-	endTime := now.startTime
+	var deltaStatsReceiverView *RTPDeltaInfo
+	if r.lastRRTime != 0 {
+		thenReceiverView, nowReceiverView, ok := r.getAndResetSenderSnapshotReceiverView(senderSnapshotID)
+		if ok {
+			startTime := thenReceiverView.startTime
+			endTime := nowReceiverView.startTime
 
-	packetsExpected := uint32(now.extStartSN - then.extStartSN)
-	if packetsExpected > cNumSequenceNumbers {
-		r.logger.Warnw(
-			"too many packets expected in delta (sender)", nil,
-			"startSN", then.extStartSN,
-			"endSN", now.extStartSN,
-			"packetsExpected", packetsExpected,
-			"startTime", startTime,
-			"endTime", endTime,
-			"duration", endTime.Sub(startTime),
-			"rtpStats", lockedRTPStatsSenderLogEncoder{r},
-		)
-		return nil
-	}
-	if packetsExpected == 0 {
-		// not received RTCP RR (OR) publisher is not producing any data
-		return nil
+			packetsExpected := uint32(nowReceiverView.extStartSN - thenReceiverView.extStartSN)
+			if packetsExpected > cNumSequenceNumbers {
+				r.logger.Warnw(
+					"too many packets expected in delta (sender - receiver view)", nil,
+					"senderSnapshotID", senderSnapshotID,
+					"senderSnapshotNow", &nowReceiverView,
+					"senderSnapshotThen", &thenReceiverView,
+					"packetsExpected", packetsExpected,
+					"duration", time.Duration(endTime-startTime),
+					"rtpStats", lockedRTPStatsSenderLogEncoder{r},
+				)
+			} else if packetsExpected != 0 {
+				// do not process if no RTCP RR (OR) publisher is not producing any data
+				packetsLost := uint32(nowReceiverView.packetsLost - thenReceiverView.packetsLost)
+				if int32(packetsLost) < 0 {
+					packetsLost = 0
+				}
+				packetsLostFeed := uint32(nowReceiverView.packetsLostFeed - thenReceiverView.packetsLostFeed)
+				if int32(packetsLostFeed) < 0 {
+					packetsLostFeed = 0
+				}
+				if packetsLost > packetsExpected {
+					r.logger.Warnw(
+						"unexpected number of packets lost (sender - receiver view)", nil,
+						"senderSnapshotID", senderSnapshotID,
+						"senderSnapshotNow", &nowReceiverView,
+						"senderSnapshotThen", &thenReceiverView,
+						"packetsExpected", packetsExpected,
+						"packetsLost", packetsLost,
+						"packetsLostFeed", packetsLostFeed,
+						"duration", time.Duration(endTime-startTime),
+						"rtpStats", lockedRTPStatsSenderLogEncoder{r},
+					)
+					packetsLost = packetsExpected
+				}
+
+				maxJitterTime := thenReceiverView.maxJitter / float64(r.clockRate) * 1e6
+
+				deltaStatsReceiverView = &RTPDeltaInfo{
+					StartTime:            time.Unix(0, startTime),
+					EndTime:              time.Unix(0, endTime),
+					Packets:              packetsExpected - uint32(nowReceiverView.packetsPadding-thenReceiverView.packetsPadding),
+					Bytes:                nowReceiverView.bytes - thenReceiverView.bytes,
+					HeaderBytes:          nowReceiverView.headerBytes - thenReceiverView.headerBytes,
+					PacketsDuplicate:     uint32(nowReceiverView.packetsDuplicate - thenReceiverView.packetsDuplicate),
+					BytesDuplicate:       nowReceiverView.bytesDuplicate - thenReceiverView.bytesDuplicate,
+					HeaderBytesDuplicate: nowReceiverView.headerBytesDuplicate - thenReceiverView.headerBytesDuplicate,
+					PacketsPadding:       uint32(nowReceiverView.packetsPadding - thenReceiverView.packetsPadding),
+					BytesPadding:         nowReceiverView.bytesPadding - thenReceiverView.bytesPadding,
+					HeaderBytesPadding:   nowReceiverView.headerBytesPadding - thenReceiverView.headerBytesPadding,
+					PacketsLost:          packetsLost,
+					PacketsMissing:       packetsLostFeed,
+					PacketsOutOfOrder:    uint32(nowReceiverView.packetsOutOfOrderFeed - thenReceiverView.packetsOutOfOrderFeed),
+					Frames:               nowReceiverView.frames - thenReceiverView.frames,
+					RttMax:               thenReceiverView.maxRtt,
+					JitterMax:            maxJitterTime,
+					Nacks:                nowReceiverView.nacks - thenReceiverView.nacks,
+					NackRepeated:         nowReceiverView.nackRepeated - thenReceiverView.nackRepeated,
+					Plis:                 nowReceiverView.plis - thenReceiverView.plis,
+					Firs:                 nowReceiverView.firs - thenReceiverView.firs,
+				}
+			}
+		}
 	}
 
-	packetsLost := uint32(now.packetsLost - then.packetsLost)
-	if int32(packetsLost) < 0 {
-		packetsLost = 0
-	}
-	packetsLostFeed := uint32(now.packetsLostFeed - then.packetsLostFeed)
-	if int32(packetsLostFeed) < 0 {
-		packetsLostFeed = 0
-	}
-	if packetsLost > packetsExpected {
-		r.logger.Warnw(
-			"unexpected number of packets lost",
-			fmt.Errorf(
-				"start: %d, end: %d, expected: %d, lost: report: %d, feed: %d",
-				then.extStartSN,
-				now.extStartSN,
-				packetsExpected,
-				packetsLost,
-				packetsLostFeed,
-			),
-			"rtpStats", lockedRTPStatsSenderLogEncoder{r},
-		)
-		packetsLost = packetsExpected
-	}
-
-	// discount jitter from publisher side + internal processing
-	maxJitter := then.maxJitter - then.maxJitterFeed
-	if maxJitter < 0.0 {
-		maxJitter = 0.0
-	}
-	maxJitterTime := maxJitter / float64(r.params.ClockRate) * 1e6
-
-	return &RTPDeltaInfo{
-		StartTime:            startTime,
-		EndTime:              endTime,
-		Packets:              packetsExpected - uint32(now.packetsPadding-then.packetsPadding),
-		Bytes:                now.bytes - then.bytes,
-		HeaderBytes:          now.headerBytes - then.headerBytes,
-		PacketsDuplicate:     uint32(now.packetsDuplicate - then.packetsDuplicate),
-		BytesDuplicate:       now.bytesDuplicate - then.bytesDuplicate,
-		HeaderBytesDuplicate: now.headerBytesDuplicate - then.headerBytesDuplicate,
-		PacketsPadding:       uint32(now.packetsPadding - then.packetsPadding),
-		BytesPadding:         now.bytesPadding - then.bytesPadding,
-		HeaderBytesPadding:   now.headerBytesPadding - then.headerBytesPadding,
-		PacketsLost:          packetsLost,
-		PacketsMissing:       packetsLostFeed,
-		PacketsOutOfOrder:    uint32(now.packetsOutOfOrder - then.packetsOutOfOrder),
-		Frames:               now.frames - then.frames,
-		RttMax:               then.maxRtt,
-		JitterMax:            maxJitterTime,
-		Nacks:                now.nacks - then.nacks,
-		Plis:                 now.plis - then.plis,
-		Firs:                 now.firs - then.firs,
-	}
+	return deltaStatsSenderView, deltaStatsReceiverView
 }
 
 func (r *RTPStatsSender) MarshalLogObject(e zapcore.ObjectEncoder) error {
@@ -819,15 +1179,15 @@ func (r *RTPStatsSender) MarshalLogObject(e zapcore.ObjectEncoder) error {
 		return nil
 	}
 
-	r.lock.RLock()
-	defer r.lock.RUnlock()
+	r.lock.Lock()
+	defer r.lock.Unlock()
 
 	return lockedRTPStatsSenderLogEncoder{r}.MarshalLogObject(e)
 }
 
 func (r *RTPStatsSender) ToProto() *livekit.RTPStats {
-	r.lock.RLock()
-	defer r.lock.RUnlock()
+	r.lock.Lock()
+	defer r.lock.Unlock()
 
 	p := r.toProto(
 		getPacketsExpected(r.extStartSN, r.extHighestSN),
@@ -846,63 +1206,107 @@ func (r *RTPStatsSender) ToProto() *livekit.RTPStats {
 	return p
 }
 
-func (r *RTPStatsSender) getAndResetSenderSnapshot(senderSnapshotID uint32) (*senderSnapshot, *senderSnapshot) {
-	if !r.initialized || r.lastRRTime.IsZero() {
-		return nil, nil
+func (r *RTPStatsSender) getAndResetSenderSnapshotWindow(senderSnapshotID uint32) (senderSnapshotWindow, senderSnapshotWindow, bool) {
+	if !r.initialized || senderSnapshotID < cFirstSnapshotID {
+		return senderSnapshotWindow{}, senderSnapshotWindow{}, false
 	}
 
 	idx := senderSnapshotID - cFirstSnapshotID
 	then := r.senderSnapshots[idx]
-	if !then.isValid {
-		then = initSenderSnapshot(r.startTime, r.extStartSN)
+	if !then.senderView.isValid {
+		then.senderView = initSenderSnapshotWindow(r.startTime, r.extStartSN)
 		r.senderSnapshots[idx] = then
 	}
 
 	// snapshot now
-	now := r.getSenderSnapshot(r.lastRRTime, &then)
-	r.senderSnapshots[idx] = now
-	return &then, &now
+	r.senderSnapshots[idx].senderView = r.getSenderSnapshotWindow(mono.UnixNano())
+	return then.senderView, r.senderSnapshots[idx].senderView, true
 }
 
-func (r *RTPStatsSender) getSenderSnapshot(startTime time.Time, s *senderSnapshot) senderSnapshot {
-	if s == nil {
-		return senderSnapshot{}
+func (r *RTPStatsSender) getSenderSnapshotWindow(startTime int64) senderSnapshotWindow {
+	return senderSnapshotWindow{
+		isValid:               true,
+		startTime:             startTime,
+		extStartSN:            r.extHighestSN + 1,
+		bytes:                 r.bytes,
+		headerBytes:           r.headerBytes,
+		packetsPadding:        r.packetsPadding,
+		bytesPadding:          r.bytesPadding,
+		headerBytesPadding:    r.headerBytesPadding,
+		packetsDuplicate:      r.packetsDuplicate,
+		bytesDuplicate:        r.bytesDuplicate,
+		headerBytesDuplicate:  r.headerBytesDuplicate,
+		packetsOutOfOrderFeed: r.packetsOutOfOrder,
+		packetsLostFeed:       r.packetsLost,
+		frames:                r.frames,
+		nacks:                 r.nacks,
+		nackRepeated:          r.nackRepeated,
+		plis:                  r.plis,
+		firs:                  r.firs,
+		maxJitterFeed:         r.jitter,
+	}
+}
+
+func (r *RTPStatsSender) getAndResetSenderSnapshotReceiverView(senderSnapshotID uint32) (senderSnapshotReceiverView, senderSnapshotReceiverView, bool) {
+	if !r.initialized || r.lastRRTime == 0 || senderSnapshotID < cFirstSnapshotID {
+		return senderSnapshotReceiverView{}, senderSnapshotReceiverView{}, false
 	}
 
-	return senderSnapshot{
-		isValid:              true,
-		startTime:            startTime,
-		extStartSN:           s.extLastRRSN + 1,
-		bytes:                s.bytes + s.intervalStats.bytes,
-		headerBytes:          s.headerBytes + s.intervalStats.headerBytes,
-		packetsPadding:       s.packetsPadding + s.intervalStats.packetsPadding,
-		bytesPadding:         s.bytesPadding + s.intervalStats.bytesPadding,
-		headerBytesPadding:   s.headerBytesPadding + s.intervalStats.headerBytesPadding,
-		packetsDuplicate:     r.packetsDuplicate,
-		bytesDuplicate:       r.bytesDuplicate,
-		headerBytesDuplicate: r.headerBytesDuplicate,
-		packetsOutOfOrder:    s.packetsOutOfOrder + s.intervalStats.packetsOutOfOrder,
-		packetsLostFeed:      r.packetsLost,
-		packetsLost:          r.packetsLostFromRR,
-		frames:               s.frames + s.intervalStats.frames,
-		nacks:                r.nacks,
-		plis:                 r.plis,
-		firs:                 r.firs,
-		maxRtt:               r.rtt,
-		maxJitterFeed:        r.jitter,
-		maxJitter:            r.jitterFromRR,
-		extLastRRSN:          s.extLastRRSN,
+	idx := senderSnapshotID - cFirstSnapshotID
+	then := r.senderSnapshots[idx]
+	if !then.receiverView.isValid {
+		then.receiverView = initSenderSnapshotReceiverView(r.startTime, r.extStartSN)
+		r.senderSnapshots[idx] = then
+	}
+
+	// snapshot now
+	r.senderSnapshots[idx].receiverView = r.getSenderSnapshotReceiverView(r.lastRRTime, &then.receiverView)
+	return then.receiverView, r.senderSnapshots[idx].receiverView, true
+}
+
+func (r *RTPStatsSender) getSenderSnapshotReceiverView(startTime int64, s *senderSnapshotReceiverView) senderSnapshotReceiverView {
+	if s == nil {
+		return senderSnapshotReceiverView{}
+	}
+
+	return senderSnapshotReceiverView{
+		senderSnapshotWindow: senderSnapshotWindow{
+			isValid:               true,
+			startTime:             startTime,
+			extStartSN:            s.extLastRRSN + 1,
+			bytes:                 s.bytes + s.intervalStats.bytes,
+			headerBytes:           s.headerBytes + s.intervalStats.headerBytes,
+			packetsPadding:        s.packetsPadding + s.intervalStats.packetsPadding,
+			bytesPadding:          s.bytesPadding + s.intervalStats.bytesPadding,
+			headerBytesPadding:    s.headerBytesPadding + s.intervalStats.headerBytesPadding,
+			packetsDuplicate:      r.packetsDuplicate,
+			bytesDuplicate:        r.bytesDuplicate,
+			headerBytesDuplicate:  r.headerBytesDuplicate,
+			packetsOutOfOrderFeed: s.packetsOutOfOrderFeed + s.intervalStats.packetsOutOfOrderFeed,
+			packetsLostFeed:       s.packetsLostFeed + s.intervalStats.packetsLostFeed,
+			frames:                s.frames + s.intervalStats.frames,
+			nacks:                 r.nacks,
+			nackRepeated:          r.nackRepeated,
+			plis:                  r.plis,
+			firs:                  r.firs,
+			maxJitterFeed:         r.jitter,
+		},
+		packetsLost:                r.packetsLostFromRR,
+		maxRtt:                     r.rtt,
+		maxJitter:                  r.jitterFromRR,
+		extLastRRSN:                s.extLastRRSN,
+		metadataCacheOverflowCount: s.metadataCacheOverflowCount,
 	}
 }
 
 func (r *RTPStatsSender) getSnInfoOutOfOrderSlot(esn uint64, ehsn uint64) int {
 	offset := int64(ehsn - esn)
-	if offset >= cSnInfoSize || offset < 0 {
+	if offset >= int64(len(r.snInfos)) || offset < 0 {
 		// too old OR too new (i. e. ahead of highest)
 		return -1
 	}
 
-	return int(esn & cSnInfoMask)
+	return int(esn % uint64(len(r.snInfos)))
 }
 
 func (r *RTPStatsSender) setSnInfo(esn uint64, ehsn uint64, pktSize uint16, hdrSize uint8, payloadSize uint16, marker bool, isOutOfOrder bool) {
@@ -913,7 +1317,7 @@ func (r *RTPStatsSender) setSnInfo(esn uint64, ehsn uint64, pktSize uint16, hdrS
 			return
 		}
 	} else {
-		slot = int(esn & cSnInfoMask)
+		slot = int(esn % uint64(len(r.snInfos)))
 	}
 
 	snInfo := &r.snInfos[slot]
@@ -936,11 +1340,13 @@ func (r *RTPStatsSender) clearSnInfos(extStartInclusive uint64, extEndExclusive 
 		return
 	}
 
+	if extEndExclusive-extStartInclusive > uint64(len(r.snInfos)) {
+		clear(r.snInfos)
+		return
+	}
+
 	for esn := extStartInclusive; esn != extEndExclusive; esn++ {
-		snInfo := &r.snInfos[esn&cSnInfoMask]
-		snInfo.pktSize = 0
-		snInfo.hdrSize = 0
-		snInfo.flags = 0
+		r.snInfos[int(esn%uint64(len(r.snInfos)))] = snInfo{}
 	}
 }
 
@@ -958,17 +1364,21 @@ func (r *RTPStatsSender) getIntervalStats(
 	extEndExclusive uint64,
 	ehsn uint64,
 ) (intervalStats intervalStats) {
-	processESN := func(esn uint64, ehsn uint64) {
-		slot := r.getSnInfoOutOfOrderSlot(esn, ehsn)
-		if slot < 0 {
-			intervalStats.packetsNotFound++
-			return
-		}
+	upperBound := ehsn + 1
+	lowerBound := uint64(0)
+	if n := uint64(len(r.snInfos)); n != 0 && ehsn >= n-1 {
+		lowerBound = ehsn - n + 1
+	}
+	extStartInclusiveClamped := max(min(extStartInclusive, upperBound), lowerBound)
+	extEndExclusiveClamped := max(min(extEndExclusive, upperBound), extStartInclusiveClamped)
 
-		snInfo := &r.snInfos[slot]
+	intervalStats.packetsNotFoundMetadata = (extEndExclusive - extStartInclusive) - (extEndExclusiveClamped - extStartInclusiveClamped)
+
+	for esn := extStartInclusiveClamped; esn != extEndExclusiveClamped; esn++ {
+		snInfo := &r.snInfos[int(esn%uint64(len(r.snInfos)))]
 		switch {
 		case snInfo.pktSize == 0:
-			intervalStats.packetsLost++
+			intervalStats.packetsLostFeed++
 
 		case snInfo.flags&snInfoFlagPadding != 0:
 			intervalStats.packetsPadding++
@@ -980,7 +1390,7 @@ func (r *RTPStatsSender) getIntervalStats(
 			intervalStats.bytes += uint64(snInfo.pktSize)
 			intervalStats.headerBytes += uint64(snInfo.hdrSize)
 			if (snInfo.flags & snInfoFlagOutOfOrder) != 0 {
-				intervalStats.packetsOutOfOrder++
+				intervalStats.packetsOutOfOrderFeed++
 			}
 		}
 
@@ -988,16 +1398,12 @@ func (r *RTPStatsSender) getIntervalStats(
 			intervalStats.frames++
 		}
 	}
-
-	for esn := extStartInclusive; esn != extEndExclusive; esn++ {
-		processESN(esn, ehsn)
-	}
 	return
 }
 
 func (r *RTPStatsSender) ExtHighestSequenceNumber() uint64 {
-	r.lock.RLock()
-	defer r.lock.RUnlock()
+	r.lock.Lock()
+	defer r.lock.Unlock()
 
 	return r.extHighestSN
 }
@@ -1031,12 +1437,14 @@ func (r lockedRTPStatsSenderLogEncoder) MarshalLogObject(e zapcore.ObjectEncoder
 	e.AddUint64("extStartTS", r.extStartTS)
 	e.AddUint64("extHighestTS", r.extHighestTS)
 
-	e.AddTime("lastRRTime", r.lastRRTime)
+	e.AddTime("lastRRTime", time.Unix(0, r.lastRRTime))
 	e.AddReflected("lastRR", r.lastRR)
 	e.AddUint64("extHighestSNFromRR", r.extHighestSNFromRR)
 	e.AddUint64("packetsLostFromRR", r.packetsLostFromRR)
 	e.AddFloat64("packetsLostFromRRRate", float64(r.packetsLostFromRR)/elapsedSeconds)
-	e.AddFloat32("packetLostFromRRPercentage", float32(r.packetsLostFromRR)/float32(packetsExpected)*100.0)
+	if packetsExpected != 0 {
+		e.AddFloat32("packetLostFromRRPercentage", float32(r.packetsLostFromRR)/float32(packetsExpected)*100.0)
+	}
 	e.AddFloat64("jitterFromRR", r.jitterFromRR)
 	e.AddFloat64("maxJitterFromRR", r.maxJitterFromRR)
 
@@ -1047,11 +1455,28 @@ func (r lockedRTPStatsSenderLogEncoder) MarshalLogObject(e zapcore.ObjectEncoder
 
 // -------------------------------------------------------------------
 
-func initSenderSnapshot(startTime time.Time, extStartSN uint64) senderSnapshot {
+func initSenderSnapshot(startTime int64, extStartSN uint64) senderSnapshot {
 	return senderSnapshot{
-		isValid:     true,
-		startTime:   startTime,
-		extStartSN:  extStartSN,
+		senderView:   initSenderSnapshotWindow(startTime, extStartSN),
+		receiverView: initSenderSnapshotReceiverView(startTime, extStartSN),
+	}
+}
+
+func initSenderSnapshotWindow(startTime int64, extStartSN uint64) senderSnapshotWindow {
+	return senderSnapshotWindow{
+		isValid:    true,
+		startTime:  startTime,
+		extStartSN: extStartSN,
+	}
+}
+
+func initSenderSnapshotReceiverView(startTime int64, extStartSN uint64) senderSnapshotReceiverView {
+	return senderSnapshotReceiverView{
+		senderSnapshotWindow: senderSnapshotWindow{
+			isValid:    true,
+			startTime:  startTime,
+			extStartSN: extStartSN,
+		},
 		extLastRRSN: extStartSN - 1,
 	}
 }

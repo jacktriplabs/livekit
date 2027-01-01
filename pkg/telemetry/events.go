@@ -21,13 +21,15 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/livekit/livekit-server/pkg/telemetry/prometheus"
+	"github.com/livekit/protocol/codecs/mime"
+	"github.com/livekit/protocol/egress"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/utils/guid"
 	"github.com/livekit/protocol/webhook"
 )
 
-func (t *telemetryService) NotifyEvent(ctx context.Context, event *livekit.WebhookEvent) {
+func (t *telemetryService) NotifyEvent(ctx context.Context, event *livekit.WebhookEvent, opts ...webhook.NotifyOption) {
 	if t.notifier == nil {
 		return
 	}
@@ -35,7 +37,7 @@ func (t *telemetryService) NotifyEvent(ctx context.Context, event *livekit.Webho
 	event.CreatedAt = time.Now().Unix()
 	event.Id = guid.New("EV_")
 
-	if err := t.notifier.QueueNotify(ctx, event); err != nil {
+	if err := t.notifier.QueueNotify(ctx, event, opts...); err != nil {
 		logger.Warnw("failed to notify webhook", err, "event", event.Event)
 	}
 }
@@ -55,18 +57,20 @@ func (t *telemetryService) RoomStarted(ctx context.Context, room *livekit.Room) 
 	})
 }
 
-func (t *telemetryService) RoomEnded(ctx context.Context, room *livekit.Room) {
+func (t *telemetryService) RoomEnded(ctx context.Context, room *livekit.Room, reason livekit.RoomEndReason) {
 	t.enqueue(func() {
 		t.NotifyEvent(ctx, &livekit.WebhookEvent{
-			Event: webhook.EventRoomFinished,
-			Room:  room,
+			Event:         webhook.EventRoomFinished,
+			Room:          room,
+			RoomEndReason: reason,
 		})
 
 		t.SendEvent(ctx, &livekit.AnalyticsEvent{
-			Type:      livekit.AnalyticsEventType_ROOM_ENDED,
-			Timestamp: timestamppb.Now(),
-			RoomId:    room.Sid,
-			Room:      room,
+			Type:          livekit.AnalyticsEventType_ROOM_ENDED,
+			Timestamp:     timestamppb.Now(),
+			RoomId:        room.Sid,
+			Room:          room,
+			RoomEndReason: reason,
 		})
 	})
 }
@@ -78,6 +82,7 @@ func (t *telemetryService) ParticipantJoined(
 	clientInfo *livekit.ClientInfo,
 	clientMeta *livekit.AnalyticsClientMeta,
 	shouldSendEvent bool,
+	guard *ReferenceGuard,
 ) {
 	t.enqueue(func() {
 		_, found := t.getOrCreateWorker(
@@ -86,10 +91,10 @@ func (t *telemetryService) ParticipantJoined(
 			livekit.RoomName(room.Name),
 			livekit.ParticipantID(participant.Sid),
 			livekit.ParticipantIdentity(participant.Identity),
-			false,
+			guard,
 		)
 		if !found {
-			prometheus.IncrementParticipantRtcConnected(1)
+			prometheus.IncrementParticipantRtcConnected(1, clientInfo.GetSdk())
 			prometheus.AddParticipant()
 		}
 
@@ -108,10 +113,12 @@ func (t *telemetryService) ParticipantActive(
 	participant *livekit.ParticipantInfo,
 	clientMeta *livekit.AnalyticsClientMeta,
 	isMigration bool,
+	isWarp bool,
+	guard *ReferenceGuard,
 ) {
 	t.enqueue(func() {
 		if !isMigration {
-			// consider participant joined only when they became active
+			// a participant is considered "joined" only when they become "active"
 			t.NotifyEvent(ctx, &livekit.WebhookEvent{
 				Event:       webhook.EventParticipantJoined,
 				Room:        room,
@@ -125,13 +132,13 @@ func (t *telemetryService) ParticipantActive(
 			livekit.RoomName(room.Name),
 			livekit.ParticipantID(participant.Sid),
 			livekit.ParticipantIdentity(participant.Identity),
-			false,
+			guard,
 		)
 		if !found {
-			// need to also account for participant count
 			prometheus.AddParticipant()
 		}
 		worker.SetConnected()
+		prometheus.IncrementParticipantRtcActive(1, isWarp)
 
 		ev := newParticipantEvent(livekit.AnalyticsEventType_PARTICIPANT_ACTIVE, room, participant)
 		ev.ClientMeta = clientMeta
@@ -148,21 +155,13 @@ func (t *telemetryService) ParticipantResumed(
 ) {
 	t.enqueue(func() {
 		// create a worker if needed.
-		//
-		// Signalling channel stats collector and media channel stats collector could both call
-		// ParticipantJoined and ParticipantLeft.
-		//
-		// On a resume, the signalling channel collector would call `ParticipantLeft` which would close
-		// the corresponding participant's stats worker.
-		//
-		// So, on a successful resume, create the worker if needed.
 		_, found := t.getOrCreateWorker(
 			ctx,
 			livekit.RoomID(room.Sid),
 			livekit.RoomName(room.Name),
 			livekit.ParticipantID(participant.Sid),
 			livekit.ParticipantIdentity(participant.Identity),
-			true,
+			nil,
 		)
 		if !found {
 			prometheus.AddParticipant()
@@ -181,37 +180,59 @@ func (t *telemetryService) ParticipantLeft(ctx context.Context,
 	room *livekit.Room,
 	participant *livekit.ParticipantInfo,
 	shouldSendEvent bool,
+	guard *ReferenceGuard,
 ) {
 	t.enqueue(func() {
 		isConnected := false
-		if worker, ok := t.getWorker(livekit.ParticipantID(participant.Sid)); ok {
+		if worker, ok := t.getWorker(livekit.RoomID(room.Sid), livekit.ParticipantID(participant.Sid)); ok {
 			isConnected = worker.IsConnected()
-			if worker.Close() {
+			if worker.Close(guard) {
 				prometheus.SubParticipant()
+			} else {
+				logger.Infow(
+					"stats worker active",
+					"room", room.Name,
+					"roomID", room.Sid,
+					"participant", participant.Identity,
+					"participantID", participant.Sid,
+					"worker", worker,
+					"guard", guard,
+				)
 			}
 		}
 
-		if isConnected && shouldSendEvent {
+		if shouldSendEvent {
+			webhookEvent := webhook.EventParticipantLeft
+			analyticsEvent := livekit.AnalyticsEventType_PARTICIPANT_LEFT
+			if !isConnected {
+				webhookEvent = webhook.EventParticipantConnectionAborted
+				analyticsEvent = livekit.AnalyticsEventType_PARTICIPANT_CONNECTION_ABORTED
+			}
 			t.NotifyEvent(ctx, &livekit.WebhookEvent{
-				Event:       webhook.EventParticipantLeft,
+				Event:       webhookEvent,
 				Room:        room,
 				Participant: participant,
 			})
 
-			t.SendEvent(ctx, newParticipantEvent(livekit.AnalyticsEventType_PARTICIPANT_LEFT, room, participant))
+			t.SendEvent(ctx, newParticipantEvent(analyticsEvent, room, participant))
 		}
 	})
 }
 
 func (t *telemetryService) TrackPublishRequested(
 	ctx context.Context,
+	room *livekit.Room,
 	participantID livekit.ParticipantID,
 	identity livekit.ParticipantIdentity,
 	track *livekit.TrackInfo,
+	shouldSendEvent bool,
 ) {
 	t.enqueue(func() {
-		prometheus.AddPublishAttempt(track.Type.String())
-		room := t.getRoomDetails(participantID)
+		prometheus.RecordTrackPublishAttempt(track.Type.String())
+		if !shouldSendEvent {
+			return
+		}
+
 		ev := newTrackEvent(livekit.AnalyticsEventType_TRACK_PUBLISH_REQUESTED, room, participantID, track)
 		if ev.Participant != nil {
 			ev.Participant.Identity = string(identity)
@@ -222,15 +243,20 @@ func (t *telemetryService) TrackPublishRequested(
 
 func (t *telemetryService) TrackPublished(
 	ctx context.Context,
+	room *livekit.Room,
 	participantID livekit.ParticipantID,
 	identity livekit.ParticipantIdentity,
 	track *livekit.TrackInfo,
+	shouldSendEvent bool,
 ) {
 	t.enqueue(func() {
 		prometheus.AddPublishedTrack(track.Type.String())
-		prometheus.AddPublishSuccess(track.Type.String())
+		prometheus.AddPacketTrailerTrack(track)
+		prometheus.RecordTrackPublishSuccess(track.Type.String())
+		if !shouldSendEvent {
+			return
+		}
 
-		room := t.getRoomDetails(participantID)
 		participant := &livekit.ParticipantInfo{
 			Sid:      string(participantID),
 			Identity: string(identity),
@@ -248,38 +274,42 @@ func (t *telemetryService) TrackPublished(
 	})
 }
 
-func (t *telemetryService) TrackPublishedUpdate(ctx context.Context, participantID livekit.ParticipantID, track *livekit.TrackInfo) {
+func (t *telemetryService) TrackPublishedUpdate(
+	ctx context.Context,
+	room *livekit.Room,
+	participantID livekit.ParticipantID,
+	track *livekit.TrackInfo,
+) {
 	t.enqueue(func() {
-		room := t.getRoomDetails(participantID)
 		t.SendEvent(ctx, newTrackEvent(livekit.AnalyticsEventType_TRACK_PUBLISHED_UPDATE, room, participantID, track))
 	})
 }
 
 func (t *telemetryService) TrackMaxSubscribedVideoQuality(
 	ctx context.Context,
+	room *livekit.Room,
 	participantID livekit.ParticipantID,
 	track *livekit.TrackInfo,
-	mime string,
+	mime mime.MimeType,
 	maxQuality livekit.VideoQuality,
 ) {
 	t.enqueue(func() {
-		room := t.getRoomDetails(participantID)
 		ev := newTrackEvent(livekit.AnalyticsEventType_TRACK_MAX_SUBSCRIBED_VIDEO_QUALITY, room, participantID, track)
 		ev.MaxSubscribedVideoQuality = maxQuality
-		ev.Mime = mime
+		ev.Mime = mime.String()
 		t.SendEvent(ctx, ev)
 	})
 }
 
 func (t *telemetryService) TrackSubscribeRequested(
 	ctx context.Context,
+	room *livekit.Room,
 	participantID livekit.ParticipantID,
 	track *livekit.TrackInfo,
 ) {
 	t.enqueue(func() {
 		prometheus.RecordTrackSubscribeAttempt()
 
-		room := t.getRoomDetails(participantID)
 		ev := newTrackEvent(livekit.AnalyticsEventType_TRACK_SUBSCRIBE_REQUESTED, room, participantID, track)
 		t.SendEvent(ctx, ev)
 	})
@@ -287,6 +317,7 @@ func (t *telemetryService) TrackSubscribeRequested(
 
 func (t *telemetryService) TrackSubscribed(
 	ctx context.Context,
+	room *livekit.Room,
 	participantID livekit.ParticipantID,
 	track *livekit.TrackInfo,
 	publisher *livekit.ParticipantInfo,
@@ -299,7 +330,6 @@ func (t *telemetryService) TrackSubscribed(
 			return
 		}
 
-		room := t.getRoomDetails(participantID)
 		ev := newTrackEvent(livekit.AnalyticsEventType_TRACK_SUBSCRIBED, room, participantID, track)
 		ev.Publisher = publisher
 		t.SendEvent(ctx, ev)
@@ -308,6 +338,7 @@ func (t *telemetryService) TrackSubscribed(
 
 func (t *telemetryService) TrackSubscribeFailed(
 	ctx context.Context,
+	room *livekit.Room,
 	participantID livekit.ParticipantID,
 	trackID livekit.TrackID,
 	err error,
@@ -316,7 +347,6 @@ func (t *telemetryService) TrackSubscribeFailed(
 	t.enqueue(func() {
 		prometheus.RecordTrackSubscribeFailure(err, isUserError)
 
-		room := t.getRoomDetails(participantID)
 		ev := newTrackEvent(livekit.AnalyticsEventType_TRACK_SUBSCRIBE_FAILED, room, participantID, &livekit.TrackInfo{
 			Sid: string(trackID),
 		})
@@ -327,6 +357,7 @@ func (t *telemetryService) TrackSubscribeFailed(
 
 func (t *telemetryService) TrackUnsubscribed(
 	ctx context.Context,
+	room *livekit.Room,
 	participantID livekit.ParticipantID,
 	track *livekit.TrackInfo,
 	shouldSendEvent bool,
@@ -335,7 +366,6 @@ func (t *telemetryService) TrackUnsubscribed(
 		prometheus.RecordTrackUnsubscribed(track.Type.String())
 
 		if shouldSendEvent {
-			room := t.getRoomDetails(participantID)
 			t.SendEvent(ctx, newTrackEvent(livekit.AnalyticsEventType_TRACK_UNSUBSCRIBED, room, participantID, track))
 		}
 	})
@@ -343,18 +373,22 @@ func (t *telemetryService) TrackUnsubscribed(
 
 func (t *telemetryService) TrackUnpublished(
 	ctx context.Context,
+	room *livekit.Room,
 	participantID livekit.ParticipantID,
 	identity livekit.ParticipantIdentity,
 	track *livekit.TrackInfo,
+	wasPublishedLocally bool,
 	shouldSendEvent bool,
 ) {
 	t.enqueue(func() {
-		prometheus.SubPublishedTrack(track.Type.String())
+		if wasPublishedLocally {
+			prometheus.SubPublishedTrack(track.Type.String())
+			prometheus.SubPacketTrailerTrack(track)
+		}
 		if !shouldSendEvent {
 			return
 		}
 
-		room := t.getRoomDetails(participantID)
 		participant := &livekit.ParticipantInfo{
 			Sid:      string(participantID),
 			Identity: string(identity),
@@ -372,40 +406,40 @@ func (t *telemetryService) TrackUnpublished(
 
 func (t *telemetryService) TrackMuted(
 	ctx context.Context,
+	room *livekit.Room,
 	participantID livekit.ParticipantID,
 	track *livekit.TrackInfo,
 ) {
 	t.enqueue(func() {
-		room := t.getRoomDetails(participantID)
 		t.SendEvent(ctx, newTrackEvent(livekit.AnalyticsEventType_TRACK_MUTED, room, participantID, track))
 	})
 }
 
 func (t *telemetryService) TrackUnmuted(
 	ctx context.Context,
+	room *livekit.Room,
 	participantID livekit.ParticipantID,
 	track *livekit.TrackInfo,
 ) {
 	t.enqueue(func() {
-		room := t.getRoomDetails(participantID)
 		t.SendEvent(ctx, newTrackEvent(livekit.AnalyticsEventType_TRACK_UNMUTED, room, participantID, track))
 	})
 }
 
 func (t *telemetryService) TrackPublishRTPStats(
 	ctx context.Context,
+	room *livekit.Room,
 	participantID livekit.ParticipantID,
 	trackID livekit.TrackID,
-	mimeType string,
+	mimeType mime.MimeType,
 	layer int,
 	stats *livekit.RTPStats,
 ) {
 	t.enqueue(func() {
-		room := t.getRoomDetails(participantID)
-		ev := newRoomEvent(livekit.AnalyticsEventType_TRACK_PUBLISH_STATS, room)
+		ev := newRoomEvent(livekit.AnalyticsEventType_TRACK_PUBLISH_STATS, toMinimalRoom(room))
 		ev.ParticipantId = string(participantID)
 		ev.TrackId = string(trackID)
-		ev.Mime = mimeType
+		ev.Mime = mimeType.String()
 		ev.VideoLayer = int32(layer)
 		ev.RtpStats = stats
 		t.SendEvent(ctx, ev)
@@ -414,28 +448,36 @@ func (t *telemetryService) TrackPublishRTPStats(
 
 func (t *telemetryService) TrackSubscribeRTPStats(
 	ctx context.Context,
+	room *livekit.Room,
 	participantID livekit.ParticipantID,
 	trackID livekit.TrackID,
-	mimeType string,
+	mimeType mime.MimeType,
 	stats *livekit.RTPStats,
 ) {
 	t.enqueue(func() {
-		room := t.getRoomDetails(participantID)
-		ev := newRoomEvent(livekit.AnalyticsEventType_TRACK_SUBSCRIBE_STATS, room)
+		ev := newRoomEvent(livekit.AnalyticsEventType_TRACK_SUBSCRIBE_STATS, toMinimalRoom(room))
 		ev.ParticipantId = string(participantID)
 		ev.TrackId = string(trackID)
-		ev.Mime = mimeType
+		ev.Mime = mimeType.String()
 		ev.RtpStats = stats
 		t.SendEvent(ctx, ev)
 	})
 }
 
+func (t *telemetryService) NotifyEgressEvent(ctx context.Context, event string, info *livekit.EgressInfo) {
+	opts := egress.GetEgressNotifyOptions(info)
+
+	t.NotifyEvent(ctx, &livekit.WebhookEvent{
+		Event:      event,
+		Room:       toMinimalRoomProto(livekit.RoomID(info.RoomId), livekit.RoomName(info.RoomName)),
+		EgressInfo: info,
+	}, opts...)
+}
+
 func (t *telemetryService) EgressStarted(ctx context.Context, info *livekit.EgressInfo) {
+
 	t.enqueue(func() {
-		t.NotifyEvent(ctx, &livekit.WebhookEvent{
-			Event:      webhook.EventEgressStarted,
-			EgressInfo: info,
-		})
+		t.NotifyEgressEvent(ctx, webhook.EventEgressStarted, info)
 
 		t.SendEvent(ctx, newEgressEvent(livekit.AnalyticsEventType_EGRESS_STARTED, info))
 	})
@@ -443,20 +485,15 @@ func (t *telemetryService) EgressStarted(ctx context.Context, info *livekit.Egre
 
 func (t *telemetryService) EgressUpdated(ctx context.Context, info *livekit.EgressInfo) {
 	t.enqueue(func() {
-		t.NotifyEvent(ctx, &livekit.WebhookEvent{
-			Event:      webhook.EventEgressUpdated,
-			EgressInfo: info,
-		})
+		t.NotifyEgressEvent(ctx, webhook.EventEgressUpdated, info)
+
 		t.SendEvent(ctx, newEgressEvent(livekit.AnalyticsEventType_EGRESS_UPDATED, info))
 	})
 }
 
 func (t *telemetryService) EgressEnded(ctx context.Context, info *livekit.EgressInfo) {
 	t.enqueue(func() {
-		t.NotifyEvent(ctx, &livekit.WebhookEvent{
-			Event:      webhook.EventEgressEnded,
-			EgressInfo: info,
-		})
+		t.NotifyEgressEvent(ctx, webhook.EventEgressEnded, info)
 
 		t.SendEvent(ctx, newEgressEvent(livekit.AnalyticsEventType_EGRESS_ENDED, info))
 	})
@@ -478,6 +515,7 @@ func (t *telemetryService) IngressStarted(ctx context.Context, info *livekit.Ing
 	t.enqueue(func() {
 		t.NotifyEvent(ctx, &livekit.WebhookEvent{
 			Event:       webhook.EventIngressStarted,
+			Room:        toMinimalRoomProto("", livekit.RoomName(info.RoomName)),
 			IngressInfo: info,
 		})
 
@@ -495,6 +533,7 @@ func (t *telemetryService) IngressEnded(ctx context.Context, info *livekit.Ingre
 	t.enqueue(func() {
 		t.NotifyEvent(ctx, &livekit.WebhookEvent{
 			Event:       webhook.EventIngressEnded,
+			Room:        toMinimalRoomProto("", livekit.RoomName(info.RoomName)),
 			IngressInfo: info,
 		})
 
@@ -502,17 +541,37 @@ func (t *telemetryService) IngressEnded(ctx context.Context, info *livekit.Ingre
 	})
 }
 
-// returns a livekit.Room with only name and sid filled out
-// returns nil if room is not found
-func (t *telemetryService) getRoomDetails(participantID livekit.ParticipantID) *livekit.Room {
-	if worker, ok := t.getWorker(participantID); ok {
-		return &livekit.Room{
-			Sid:  string(worker.roomID),
-			Name: string(worker.roomName),
+func (t *telemetryService) Report(ctx context.Context, reportInfo *livekit.ReportInfo) {
+	t.enqueue(func() {
+		ev := &livekit.AnalyticsEvent{
+			Type:      livekit.AnalyticsEventType_REPORT,
+			Timestamp: timestamppb.Now(),
+			Report:    reportInfo,
 		}
-	}
+		t.SendEvent(ctx, ev)
+	})
+}
 
-	return nil
+func (t *telemetryService) APICall(ctx context.Context, apiCallInfo *livekit.APICallInfo) {
+	t.enqueue(func() {
+		ev := &livekit.AnalyticsEvent{
+			Type:      livekit.AnalyticsEventType_API_CALL,
+			Timestamp: timestamppb.Now(),
+			ApiCall:   apiCallInfo,
+		}
+		t.SendEvent(ctx, ev)
+	})
+}
+
+func (t *telemetryService) Webhook(ctx context.Context, webhookInfo *livekit.WebhookInfo) {
+	t.enqueue(func() {
+		ev := &livekit.AnalyticsEvent{
+			Type:      livekit.AnalyticsEventType_WEBHOOK,
+			Timestamp: timestamppb.Now(),
+			Webhook:   webhookInfo,
+		}
+		t.SendEvent(ctx, ev)
+	})
 }
 
 func newRoomEvent(event livekit.AnalyticsEventType, room *livekit.Room) *livekit.AnalyticsEvent {
@@ -537,7 +596,7 @@ func newParticipantEvent(event livekit.AnalyticsEventType, room *livekit.Room, p
 }
 
 func newTrackEvent(event livekit.AnalyticsEventType, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo) *livekit.AnalyticsEvent {
-	ev := newParticipantEvent(event, room, &livekit.ParticipantInfo{
+	ev := newParticipantEvent(event, toMinimalRoom(room), &livekit.ParticipantInfo{
 		Sid: string(participantID),
 	})
 	if track != nil {
@@ -563,5 +622,20 @@ func newIngressEvent(event livekit.AnalyticsEventType, ingress *livekit.IngressI
 		Timestamp: timestamppb.Now(),
 		IngressId: ingress.IngressId,
 		Ingress:   ingress,
+	}
+}
+
+func toMinimalRoom(room *livekit.Room) *livekit.Room {
+	if room == nil {
+		return nil
+	}
+
+	return toMinimalRoomProto(livekit.RoomID(room.Sid), livekit.RoomName(room.Name))
+}
+
+func toMinimalRoomProto(roomID livekit.RoomID, roomName livekit.RoomName) *livekit.Room {
+	return &livekit.Room{
+		Sid:  string(roomID),
+		Name: string(roomName),
 	}
 }

@@ -17,6 +17,7 @@ package service_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/twitchtv/twirp"
@@ -25,6 +26,9 @@ import (
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/rpc"
 	"github.com/livekit/protocol/rpc/rpcfakes"
+	"github.com/livekit/protocol/utils"
+	"github.com/livekit/protocol/utils/guid"
+	"github.com/livekit/psrpc"
 
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/routing/routingfakes"
@@ -47,43 +51,90 @@ func TestDeleteRoom(t *testing.T) {
 }
 
 func TestMetaDataLimits(t *testing.T) {
-	t.Run("metadata exceed limits", func(t *testing.T) {
+	adminCtx := func() context.Context {
+		return service.WithGrants(context.Background(), &auth.ClaimGrants{Video: &auth.VideoGrant{}}, "")
+	}
+	createCtx := func() context.Context {
+		return service.WithGrants(context.Background(), &auth.ClaimGrants{Video: &auth.VideoGrant{RoomCreate: true}}, "")
+	}
+	requireInvalidArg := func(t *testing.T, err error) {
+		t.Helper()
+		terr, ok := err.(twirp.Error)
+		require.True(t, ok, "expected twirp error, got %T (%v)", err, err)
+		require.Equal(t, twirp.InvalidArgument, terr.Code())
+	}
+
+	t.Run("metadata exceeds limit", func(t *testing.T) {
 		svc := newTestRoomService(config.LimitConfig{MaxMetadataSize: 5})
-		grant := &auth.ClaimGrants{
-			Video: &auth.VideoGrant{},
-		}
-		ctx := service.WithGrants(context.Background(), grant, "")
-		_, err := svc.UpdateParticipant(ctx, &livekit.UpdateParticipantRequest{
+
+		_, err := svc.UpdateParticipant(adminCtx(), &livekit.UpdateParticipantRequest{
 			Room:     "testroom",
 			Identity: "123",
 			Metadata: "abcdefg",
 		})
-		terr, ok := err.(twirp.Error)
-		require.True(t, ok)
-		require.Equal(t, twirp.InvalidArgument, terr.Code())
+		requireInvalidArg(t, err)
 
-		_, err = svc.UpdateRoomMetadata(ctx, &livekit.UpdateRoomMetadataRequest{
+		_, err = svc.UpdateRoomMetadata(adminCtx(), &livekit.UpdateRoomMetadataRequest{
 			Room:     "testroom",
 			Metadata: "abcdefg",
 		})
-		terr, ok = err.(twirp.Error)
-		require.True(t, ok)
-		require.Equal(t, twirp.InvalidArgument, terr.Code())
+		requireInvalidArg(t, err)
+
+		_, err = svc.CreateRoom(createCtx(), &livekit.CreateRoomRequest{
+			Name:     "testroom",
+			Metadata: "abcdefg",
+		})
+		requireInvalidArg(t, err)
+
+		_, err = svc.CreateRoom(createCtx(), &livekit.CreateRoomRequest{
+			Name: "testroom",
+			Agents: []*livekit.RoomAgentDispatch{
+				{AgentName: "bot", Metadata: "abcdefg"},
+			},
+		})
+		requireInvalidArg(t, err)
+	})
+
+	t.Run("embedded agent dispatch in CreateRoom exceeds attributes limit", func(t *testing.T) {
+		svc := newTestRoomService(config.LimitConfig{MaxAttributesSize: 5})
+		_, err := svc.CreateRoom(createCtx(), &livekit.CreateRoomRequest{
+			Name: "testroom",
+			Agents: []*livekit.RoomAgentDispatch{
+				{AgentName: "bot", Attributes: map[string]string{"key": "abcdefg"}},
+			},
+		})
+		requireInvalidArg(t, err)
+	})
+
+	t.Run("lk attributes exceed lk limit", func(t *testing.T) {
+		svc := newTestRoomService(config.LimitConfig{MaxAttributesSize: 100, MaxLKAttributesSize: 5})
+		attrs := map[string]string{"lk.key": "abcdefg"}
+
+		_, err := svc.UpdateParticipant(adminCtx(), &livekit.UpdateParticipantRequest{
+			Room:       "testroom",
+			Identity:   "123",
+			Attributes: attrs,
+		})
+		requireInvalidArg(t, err)
+
+		_, err = svc.CreateRoom(createCtx(), &livekit.CreateRoomRequest{
+			Name:   "testroom",
+			Agents: []*livekit.RoomAgentDispatch{{AgentName: "bot", Attributes: attrs}},
+		})
+		requireInvalidArg(t, err)
 	})
 
 	notExceedsLimitsSvc := map[string]*TestRoomService{
-		"metadata exceeds limits": newTestRoomService(config.LimitConfig{MaxMetadataSize: 5}),
-		"metadata no limits":      newTestRoomService(config.LimitConfig{}), // no limits
+		"metadata exceeds limits": newTestRoomService(config.LimitConfig{
+			MaxMetadataSize:   5,
+			MaxAttributesSize: 5,
+		}),
+		"metadata no limits": newTestRoomService(config.LimitConfig{}),
 	}
 
-	for n, s := range notExceedsLimitsSvc {
-		svc := s
+	for n, svc := range notExceedsLimitsSvc {
 		t.Run(n, func(t *testing.T) {
-			grant := &auth.ClaimGrants{
-				Video: &auth.VideoGrant{},
-			}
-			ctx := service.WithGrants(context.Background(), grant, "")
-			_, err := svc.UpdateParticipant(ctx, &livekit.UpdateParticipantRequest{
+			_, err := svc.UpdateParticipant(adminCtx(), &livekit.UpdateParticipantRequest{
 				Room:     "testroom",
 				Identity: "123",
 				Metadata: "abc",
@@ -92,22 +143,228 @@ func TestMetaDataLimits(t *testing.T) {
 			require.True(t, ok)
 			require.NotEqual(t, twirp.InvalidArgument, terr.Code())
 
-			_, err = svc.UpdateRoomMetadata(ctx, &livekit.UpdateRoomMetadataRequest{
+			_, err = svc.UpdateRoomMetadata(adminCtx(), &livekit.UpdateRoomMetadataRequest{
 				Room:     "testroom",
 				Metadata: "abc",
 			})
 			terr, ok = err.(twirp.Error)
 			require.True(t, ok)
 			require.NotEqual(t, twirp.InvalidArgument, terr.Code())
-		})
 
+			_, err = svc.CreateRoom(createCtx(), &livekit.CreateRoomRequest{
+				Name:     "testroom",
+				Metadata: "abc",
+				Agents: []*livekit.RoomAgentDispatch{
+					{AgentName: "bot", Metadata: "abc", Attributes: map[string]string{"k": "v"}},
+				},
+			})
+			if err != nil {
+				terr, ok = err.(twirp.Error)
+				require.True(t, ok)
+				require.NotEqual(t, twirp.InvalidArgument, terr.Code())
+			}
+		})
 	}
+}
+
+func TestAgentDispatchMetadataLimits(t *testing.T) {
+	ctx := service.WithGrants(context.Background(), &auth.ClaimGrants{
+		Video: &auth.VideoGrant{Room: "testroom", RoomAdmin: true},
+	}, "")
+
+	t.Run("metadata exceeds limits", func(t *testing.T) {
+		svc := newTestAgentDispatchService(config.LimitConfig{MaxMetadataSize: 5})
+		_, err := svc.CreateDispatch(ctx, &livekit.CreateAgentDispatchRequest{
+			Room:     "testroom",
+			Metadata: "abcdefg",
+		})
+		require.ErrorIs(t, err, service.ErrMetadataExceedsLimits)
+	})
+
+	t.Run("attributes exceeds limits", func(t *testing.T) {
+		svc := newTestAgentDispatchService(config.LimitConfig{MaxAttributesSize: 5})
+		_, err := svc.CreateDispatch(ctx, &livekit.CreateAgentDispatchRequest{
+			Room:       "testroom",
+			Attributes: map[string]string{"key": "abcdefg"},
+		})
+		require.ErrorIs(t, err, service.ErrAttributeExceedsLimits)
+	})
+
+	t.Run("lk attributes exceeds limits", func(t *testing.T) {
+		svc := newTestAgentDispatchService(config.LimitConfig{MaxAttributesSize: 100, MaxLKAttributesSize: 5})
+		_, err := svc.CreateDispatch(ctx, &livekit.CreateAgentDispatchRequest{
+			Room:       "testroom",
+			Attributes: map[string]string{"lk.key": "abcdefg"},
+		})
+		require.ErrorIs(t, err, service.ErrAttributeExceedsLimits)
+	})
+
+	t.Run("room name exceeds limits", func(t *testing.T) {
+		allocator := &servicefakes.FakeRoomAllocator{}
+		allocator.AutoCreateEnabledReturns(true)
+		router := &routingfakes.FakeRouter{}
+		svc := service.NewAgentDispatchService(
+			config.LimitConfig{MaxRoomNameLength: 5},
+			&rpcfakes.FakeTypedAgentDispatchInternalClient{},
+			rpc.NewTopicFormatter(),
+			allocator,
+			router,
+		)
+		ctx := service.WithGrants(context.Background(), &auth.ClaimGrants{
+			Video: &auth.VideoGrant{Room: "abcdefg", RoomAdmin: true},
+		}, "")
+		_, err := svc.CreateDispatch(ctx, &livekit.CreateAgentDispatchRequest{
+			Room: "abcdefg",
+		})
+		require.ErrorIs(t, err, service.ErrRoomNameExceedsLimits)
+		require.Zero(t, router.CreateRoomCallCount())
+	})
+}
+
+var invalidThreadIDs = []string{"AT_not-valid", "AT_0123456789ab", "AT_api"}
+
+func requireTwirpInvalidArgument(t *testing.T, err error, argument string) {
+	t.Helper()
+	terr, ok := err.(twirp.Error)
+	require.True(t, ok, "expected twirp error, got %T (%v)", err, err)
+	require.Equal(t, twirp.InvalidArgument, terr.Code())
+	require.Equal(t, argument, terr.Meta("argument"))
+}
+
+func TestAgentDispatchThreadID(t *testing.T) {
+	ctx := service.WithGrants(context.Background(), &auth.ClaimGrants{
+		Video: &auth.VideoGrant{Room: "testroom", RoomAdmin: true},
+	}, "")
+	allocator := &servicefakes.FakeRoomAllocator{}
+	allocator.AutoCreateEnabledReturns(false)
+	dispatchClient := &rpcfakes.FakeTypedAgentDispatchInternalClient{}
+	svc := service.NewAgentDispatchService(
+		config.LimitConfig{},
+		dispatchClient,
+		rpc.NewTopicFormatter(),
+		allocator,
+		&routingfakes.FakeRouter{},
+	)
+
+	for _, threadID := range invalidThreadIDs {
+		_, err := svc.CreateDispatch(ctx, &livekit.CreateAgentDispatchRequest{
+			Room:      "testroom",
+			AgentName: "front-desk",
+			ThreadId:  threadID,
+		})
+		requireTwirpInvalidArgument(t, err, "thread_id")
+	}
+	require.Zero(t, dispatchClient.CreateDispatchCallCount())
+
+	threadID := guid.New(guid.AgentThreadPrefix)
+	_, err := svc.CreateDispatch(ctx, &livekit.CreateAgentDispatchRequest{
+		Room:      "testroom",
+		AgentName: "front-desk",
+		ThreadId:  threadID,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, dispatchClient.CreateDispatchCallCount())
+	_, _, dispatch, _ := dispatchClient.CreateDispatchArgsForCall(0)
+	require.Equal(t, threadID, dispatch.ThreadId)
+}
+
+func TestCreateRoomAgentThreadID(t *testing.T) {
+	ctx := service.WithGrants(context.Background(), &auth.ClaimGrants{Video: &auth.VideoGrant{RoomCreate: true}}, "")
+	svc := newTestRoomService(config.LimitConfig{})
+
+	for _, threadID := range invalidThreadIDs {
+		_, err := svc.CreateRoom(ctx, &livekit.CreateRoomRequest{
+			Name:   "testroom",
+			Agents: []*livekit.RoomAgentDispatch{{AgentName: "front-desk", ThreadId: threadID}},
+		})
+		requireTwirpInvalidArgument(t, err, "thread_id")
+	}
+	require.Zero(t, svc.router.CreateRoomCallCount())
+
+	threadID := guid.New(guid.AgentThreadPrefix)
+	_, err := svc.CreateRoom(ctx, &livekit.CreateRoomRequest{
+		Name:   "testroom",
+		Agents: []*livekit.RoomAgentDispatch{{AgentName: "front-desk", ThreadId: threadID}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, svc.router.CreateRoomCallCount())
+	_, req := svc.router.CreateRoomArgsForCall(0)
+	require.Equal(t, threadID, req.Agents[0].ThreadId)
+}
+
+var invalidThreadSessionChannels = []livekit.ThreadSessionChannel{-1, livekit.ThreadSessionChannel(len(livekit.ThreadSessionChannel_name))}
+
+func TestAgentDispatchThreadSessionChannel(t *testing.T) {
+	ctx := service.WithGrants(context.Background(), &auth.ClaimGrants{
+		Video: &auth.VideoGrant{Room: "testroom", RoomAdmin: true},
+	}, "")
+	allocator := &servicefakes.FakeRoomAllocator{}
+	allocator.AutoCreateEnabledReturns(false)
+	dispatchClient := &rpcfakes.FakeTypedAgentDispatchInternalClient{}
+	svc := service.NewAgentDispatchService(
+		config.LimitConfig{},
+		dispatchClient,
+		rpc.NewTopicFormatter(),
+		allocator,
+		&routingfakes.FakeRouter{},
+	)
+
+	for _, channel := range invalidThreadSessionChannels {
+		_, err := svc.CreateDispatch(ctx, &livekit.CreateAgentDispatchRequest{
+			Room:                 "testroom",
+			AgentName:            "front-desk",
+			ThreadSessionChannel: channel,
+		})
+		requireTwirpInvalidArgument(t, err, "thread_session_channel")
+	}
+	require.Zero(t, dispatchClient.CreateDispatchCallCount())
+
+	_, err := svc.CreateDispatch(ctx, &livekit.CreateAgentDispatchRequest{
+		Room:                 "testroom",
+		AgentName:            "front-desk",
+		ThreadId:             guid.New(guid.AgentThreadPrefix),
+		ThreadSessionChannel: livekit.ThreadSessionChannel_TSC_SMS,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, dispatchClient.CreateDispatchCallCount())
+	_, _, dispatch, _ := dispatchClient.CreateDispatchArgsForCall(0)
+	require.Equal(t, livekit.ThreadSessionChannel_TSC_SMS, dispatch.ThreadSessionChannel)
+}
+
+func TestCreateRoomThreadSessionChannel(t *testing.T) {
+	ctx := service.WithGrants(context.Background(), &auth.ClaimGrants{Video: &auth.VideoGrant{RoomCreate: true}}, "")
+	svc := newTestRoomService(config.LimitConfig{})
+
+	for _, channel := range invalidThreadSessionChannels {
+		_, err := svc.CreateRoom(ctx, &livekit.CreateRoomRequest{
+			Name:   "testroom",
+			Agents: []*livekit.RoomAgentDispatch{{AgentName: "front-desk", ThreadSessionChannel: channel}},
+		})
+		requireTwirpInvalidArgument(t, err, "thread_session_channel")
+	}
+	require.Zero(t, svc.router.CreateRoomCallCount())
+
+	_, err := svc.CreateRoom(ctx, &livekit.CreateRoomRequest{
+		Name:   "testroom",
+		Agents: []*livekit.RoomAgentDispatch{{AgentName: "front-desk", ThreadId: guid.New(guid.AgentThreadPrefix), ThreadSessionChannel: livekit.ThreadSessionChannel_TSC_PHONE}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, svc.router.CreateRoomCallCount())
+	_, req := svc.router.CreateRoomArgsForCall(0)
+	require.Equal(t, livekit.ThreadSessionChannel_TSC_PHONE, req.Agents[0].ThreadSessionChannel)
+}
+
+func newTestAgentDispatchService(limitConf config.LimitConfig) *service.AgentDispatchService {
+	allocator := &servicefakes.FakeRoomAllocator{}
+	allocator.AutoCreateEnabledReturns(false)
+	return service.NewAgentDispatchService(limitConf, nil, rpc.NewTopicFormatter(), allocator, &routingfakes.FakeRouter{})
 }
 
 func newTestRoomService(limitConf config.LimitConfig) *TestRoomService {
 	router := &routingfakes.FakeRouter{}
 	allocator := &servicefakes.FakeRoomAllocator{}
 	store := &servicefakes.FakeServiceStore{}
+	participantClient := &rpcfakes.FakeTypedParticipantClient{}
 	svc, err := service.NewRoomService(
 		limitConf,
 		config.APIConfig{ExecutionTimeout: 2},
@@ -117,22 +374,68 @@ func newTestRoomService(limitConf config.LimitConfig) *TestRoomService {
 		nil,
 		rpc.NewTopicFormatter(),
 		&rpcfakes.FakeTypedRoomClient{},
-		&rpcfakes.FakeTypedParticipantClient{},
+		participantClient,
+		service.NilRevokeTokenClient{},
 	)
 	if err != nil {
 		panic(err)
 	}
 	return &TestRoomService{
-		RoomService: *svc,
-		router:      router,
-		allocator:   allocator,
-		store:       store,
+		RoomService:       *svc,
+		router:            router,
+		allocator:         allocator,
+		store:             store,
+		participantClient: participantClient,
 	}
+}
+
+func TestPerformRpcRequestTimeout(t *testing.T) {
+	grant := &auth.ClaimGrants{
+		Video: &auth.VideoGrant{RoomAdmin: true, Room: "testroom"},
+	}
+	ctx := service.WithGrants(context.Background(), grant, "")
+
+	requestTimeout := func(t *testing.T, svc *TestRoomService, call int) time.Duration {
+		t.Helper()
+		_, _, _, opts := svc.participantClient.PerformRpcArgsForCall(call)
+		var ro psrpc.RequestOpts
+		for _, o := range opts {
+			o(&ro)
+		}
+		return ro.Timeout
+	}
+
+	t.Run("default response timeout", func(t *testing.T) {
+		svc := newTestRoomService(config.LimitConfig{})
+		_, err := svc.PerformRpc(ctx, &livekit.PerformRpcRequest{Room: "testroom", DestinationIdentity: "p", Method: "m"})
+		require.NoError(t, err)
+		require.Equal(t, utils.DataChannelRpcDefaultResponseTimeout+utils.DataChannelRpcMaxRoundTripLatency, requestTimeout(t, svc, 0))
+	})
+
+	t.Run("requested response timeout", func(t *testing.T) {
+		svc := newTestRoomService(config.LimitConfig{})
+		_, err := svc.PerformRpc(ctx, &livekit.PerformRpcRequest{Room: "testroom", DestinationIdentity: "p", Method: "m", ResponseTimeoutMs: 500})
+		require.NoError(t, err)
+		require.Equal(t, 500*time.Millisecond+utils.DataChannelRpcMaxRoundTripLatency, requestTimeout(t, svc, 0))
+	})
 }
 
 type TestRoomService struct {
 	service.RoomService
-	router    *routingfakes.FakeRouter
-	allocator *servicefakes.FakeRoomAllocator
-	store     *servicefakes.FakeServiceStore
+	router            *routingfakes.FakeRouter
+	allocator         *servicefakes.FakeRoomAllocator
+	store             *servicefakes.FakeServiceStore
+	participantClient *rpcfakes.FakeTypedParticipantClient
+}
+
+func TestCreateRoomRejectsExcessAgentDispatches(t *testing.T) {
+	limitConf := config.DefaultConfig.Limit
+	svc := newTestRoomService(limitConf)
+	ctx := service.WithGrants(context.Background(), &auth.ClaimGrants{Video: &auth.VideoGrant{RoomCreate: true}}, "key")
+	req := &livekit.CreateRoomRequest{Name: "room", Agents: make([]*livekit.RoomAgentDispatch, limitConf.MaxAgentDispatchesPerRoom+1)}
+	_, err := svc.CreateRoom(ctx, req)
+	require.Error(t, err)
+	twirpErr, ok := err.(twirp.Error)
+	require.True(t, ok)
+	require.Equal(t, twirp.InvalidArgument, twirpErr.Code())
 }

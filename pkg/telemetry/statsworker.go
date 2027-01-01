@@ -18,14 +18,58 @@ import (
 	"context"
 	"sync"
 	"time"
+	"unsafe"
 
+	"go.uber.org/zap/zapcore"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/livekit/livekit-server/pkg/utils"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
-	protoutils "github.com/livekit/protocol/utils"
 )
+
+type ReferenceGuard struct {
+	activated, released bool
+}
+
+func (r *ReferenceGuard) MarshalLogObject(e zapcore.ObjectEncoder) error {
+	if r != nil {
+		e.AddUintptr("self", uintptr(unsafe.Pointer(r)))
+		e.AddBool("activated", r.activated)
+		e.AddBool("released", r.released)
+	}
+	return nil
+}
+
+// ----------------------------------------
+
+type ReferenceCount struct {
+	count int
+}
+
+func (s *ReferenceCount) Activate(guard *ReferenceGuard) {
+	if guard != nil && !guard.activated {
+		guard.activated = true
+		s.count++
+	}
+}
+
+func (s *ReferenceCount) Release(guard *ReferenceGuard) bool {
+	if guard == nil || !guard.activated || guard.released {
+		return false
+	}
+	guard.released = true
+	s.count--
+	return s.count == 0
+}
+
+func (s ReferenceCount) MarshalLogObject(e zapcore.ObjectEncoder) error {
+	e.AddInt("count", s.count)
+	return nil
+}
+
+// ----------------------------------------
 
 // StatsWorker handles participant stats
 type StatsWorker struct {
@@ -42,6 +86,7 @@ type StatsWorker struct {
 	lock             sync.RWMutex
 	outgoingPerTrack map[livekit.TrackID][]*livekit.AnalyticsStat
 	incomingPerTrack map[livekit.TrackID][]*livekit.AnalyticsStat
+	refCount         ReferenceCount
 	closedAt         time.Time
 }
 
@@ -52,6 +97,7 @@ func newStatsWorker(
 	roomName livekit.RoomName,
 	participantID livekit.ParticipantID,
 	identity livekit.ParticipantIdentity,
+	guard *ReferenceGuard,
 ) *StatsWorker {
 	s := &StatsWorker{
 		ctx:                 ctx,
@@ -63,6 +109,7 @@ func newStatsWorker(
 		outgoingPerTrack:    make(map[livekit.TrackID][]*livekit.AnalyticsStat),
 		incomingPerTrack:    make(map[livekit.TrackID][]*livekit.AnalyticsStat),
 	}
+	s.refCount.Activate(guard)
 	return s
 }
 
@@ -81,6 +128,10 @@ func (s *StatsWorker) ParticipantID() livekit.ParticipantID {
 }
 
 func (s *StatsWorker) SetConnected() {
+	if s == nil {
+		return
+	}
+
 	s.lock.Lock()
 	s.isConnected = true
 	s.lock.Unlock()
@@ -93,7 +144,7 @@ func (s *StatsWorker) IsConnected() bool {
 	return s.isConnected
 }
 
-func (s *StatsWorker) Flush(now time.Time) bool {
+func (s *StatsWorker) Flush(now time.Time, closeWait time.Duration) bool {
 	ts := timestamppb.New(now)
 
 	s.lock.Lock()
@@ -105,7 +156,7 @@ func (s *StatsWorker) Flush(now time.Time) bool {
 	outgoingPerTrack := s.outgoingPerTrack
 	s.outgoingPerTrack = make(map[livekit.TrackID][]*livekit.AnalyticsStat)
 
-	closed := !s.closedAt.IsZero() && now.Sub(s.closedAt) > workerCleanupWait
+	closed := !s.closedAt.IsZero() && now.Sub(s.closedAt) > closeWait
 	s.lock.Unlock()
 
 	stats = s.collectStats(ts, livekit.StreamType_UPSTREAM, incomingPerTrack, stats)
@@ -117,9 +168,13 @@ func (s *StatsWorker) Flush(now time.Time) bool {
 	return closed
 }
 
-func (s *StatsWorker) Close() bool {
+func (s *StatsWorker) Close(guard *ReferenceGuard) bool {
 	s.lock.Lock()
 	defer s.lock.Unlock()
+
+	if !s.refCount.Release(guard) {
+		return false
+	}
 
 	ok := s.closedAt.IsZero()
 	if ok {
@@ -128,10 +183,14 @@ func (s *StatsWorker) Close() bool {
 	return ok
 }
 
-func (s *StatsWorker) Closed() bool {
+func (s *StatsWorker) Closed(guard *ReferenceGuard) bool {
 	s.lock.Lock()
 	defer s.lock.Unlock()
-	return !s.closedAt.IsZero()
+	if s.closedAt.IsZero() {
+		s.refCount.Activate(guard)
+		return false
+	}
+	return true
 }
 
 func (s *StatsWorker) collectStats(
@@ -155,6 +214,24 @@ func (s *StatsWorker) collectStats(
 		stats = append(stats, coalesced)
 	}
 	return stats
+}
+
+func (s *StatsWorker) MarshalLogObject(e zapcore.ObjectEncoder) error {
+	if s == nil {
+		return nil
+	}
+
+	s.lock.RLock()
+	defer s.lock.RUnlock()
+
+	e.AddString("room", string(s.roomName))
+	e.AddString("roomID", string(s.roomID))
+	e.AddString("participant", string(s.participantIdentity))
+	e.AddString("participantID", string(s.participantID))
+	e.AddBool("isConnected", s.isConnected)
+	e.AddTime("closedAt", s.closedAt)
+	e.AddObject("refCount", s.refCount)
+	return nil
 }
 
 // -------------------------------------------------------------------------
@@ -227,7 +304,7 @@ func coalesce(stats []*livekit.AnalyticsStat) *livekit.AnalyticsStat {
 			for _, videoLayer := range analyticsStream.VideoLayers {
 				coalescedVideoLayer := coalescedVideoLayers[videoLayer.Layer]
 				if coalescedVideoLayer == nil {
-					coalescedVideoLayer = protoutils.CloneProto(videoLayer)
+					coalescedVideoLayer = proto.CloneOf(videoLayer)
 					coalescedVideoLayers[videoLayer.Layer] = coalescedVideoLayer
 				} else {
 					coalescedVideoLayer.Packets += videoLayer.Packets
@@ -253,14 +330,50 @@ func coalesce(stats []*livekit.AnalyticsStat) *livekit.AnalyticsStat {
 
 	stat := &livekit.AnalyticsStat{
 		MinScore:    minScore,
-		MedianScore: utils.MedianFloat32(scores),
+		MedianScore: utils.Median(scores),
 		Streams:     []*livekit.AnalyticsStream{coalescedStream},
+		Mime:        stats[len(stats)-1].Mime, // use the latest Mime
 	}
 	numScores := len(scores)
 	if numScores > 0 {
 		stat.Score = scoreSum / float32(numScores)
 	}
 	return stat
+}
+
+type CondensedStat struct {
+	StartTime   time.Time
+	EndTime     time.Time
+	Bytes       uint64
+	Packets     uint32
+	PacketsLost uint32
+	Frames      uint32
+}
+
+func CondenseStat(stat *livekit.AnalyticsStat) (ps CondensedStat, ok bool) {
+	if ok = isValid(stat); !ok {
+		return
+	}
+
+	for _, stream := range stat.Streams {
+		startTime := stream.StartTime.AsTime()
+		endTime := stream.EndTime.AsTime()
+		if ps.StartTime.IsZero() || startTime.Before(ps.StartTime) {
+			ps.StartTime = startTime
+		}
+		if endTime.After(ps.EndTime) {
+			ps.EndTime = endTime
+		}
+
+		ps.Bytes += stream.PrimaryBytes
+		ps.Packets += stream.PrimaryPackets
+		ps.PacketsLost += stream.PacketsLost
+		if stream.Frames > ps.Frames {
+			ps.Frames = stream.Frames
+		}
+	}
+
+	return
 }
 
 func isValid(stat *livekit.AnalyticsStat) bool {

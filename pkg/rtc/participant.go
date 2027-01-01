@@ -15,39 +15,53 @@
 package rtc
 
 import (
-	"context"
 	"fmt"
+	"io"
+	"maps"
+	"math/rand"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/frostbyte73/core"
+	"github.com/google/uuid"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/pion/rtcp"
 	"github.com/pion/sdp/v3"
-	"github.com/pion/webrtc/v3"
+	"github.com/pion/webrtc/v4"
 	"github.com/pkg/errors"
 	"go.uber.org/atomic"
+	"go.uber.org/zap/zapcore"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/livekit/mediatransportutil/pkg/twcc"
 	"github.com/livekit/protocol/auth"
+	"github.com/livekit/protocol/codecs/mime"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
+	"github.com/livekit/protocol/observability"
+	"github.com/livekit/protocol/observability/roomobs"
+	protosdp "github.com/livekit/protocol/sdp"
+	protosignalling "github.com/livekit/protocol/signalling"
 	"github.com/livekit/protocol/utils"
 	"github.com/livekit/protocol/utils/guid"
+	"github.com/livekit/protocol/utils/pointer"
+	"github.com/livekit/psrpc"
 
 	"github.com/livekit/livekit-server/pkg/config"
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/metric"
 	"github.com/livekit/livekit-server/pkg/routing"
+	"github.com/livekit/livekit-server/pkg/rtc/signalling"
 	"github.com/livekit/livekit-server/pkg/rtc/supervisor"
 	"github.com/livekit/livekit-server/pkg/rtc/transport"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu"
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
 	"github.com/livekit/livekit-server/pkg/sfu/connectionquality"
+	"github.com/livekit/livekit-server/pkg/sfu/interceptor"
 	"github.com/livekit/livekit-server/pkg/sfu/pacer"
 	"github.com/livekit/livekit-server/pkg/sfu/streamallocator"
 	"github.com/livekit/livekit-server/pkg/telemetry"
@@ -55,27 +69,70 @@ import (
 	sutils "github.com/livekit/livekit-server/pkg/utils"
 )
 
+var _ types.LocalParticipant = (*ParticipantImpl)(nil)
+
 const (
 	sdBatchSize       = 30
 	rttUpdateInterval = 5 * time.Second
 
-	disconnectCleanupDuration = 5 * time.Second
-	migrationWaitDuration     = 3 * time.Second
+	publisherAnswerDynacastResendDelay    = 2 * time.Second
+	publisherAnswerDynacastResendMaxDelay = 8 * time.Second
+
+	disconnectCleanupDuration          = 5 * time.Second
+	disconnectMigrationWaitMax         = 75 * time.Second
+	migrationWaitDuration              = 3 * time.Second
+	migrationWaitContinuousMsgDuration = 2 * time.Second
+
+	// how long a migrated data track is kept on while the subscriber nodes report again,
+	// as long as video waits for its first quality update
+	dataTrackMigrationDemandWait = 10 * time.Second
+
+	cMaxPendingTracks       = 20
+	cMaxPendingQueuedTracks = 3
+	cMaxReleasedTracks      = 32
+
+	// unsequenced reliable data (server API sends) cannot be recovered from the
+	// data message cache, so it is held here until the reliable data channel is writable
+	cMaxJoiningUnsequencedReliableBytes = 100_000
 
 	PingIntervalSeconds = 5
 	PingTimeoutSeconds  = 15
 )
 
+var (
+	ErrMoveOldClientVersion = psrpc.NewErrorf(psrpc.FailedPrecondition, "participant client version does not support moving")
+
+	errLKAttributesExceedsLimits = fmt.Errorf("%w: lk. attributes", signalling.ErrAttributesExceedsLimits)
+)
+
+// -------------------------------------------------
+
 type pendingTrackInfo struct {
 	trackInfos []*livekit.TrackInfo
+	sdpRids    buffer.VideoLayersRid
 	migrated   bool
 	createdAt  time.Time
 
 	// indicates if this track is queued for publishing to avoid a track has been published
-	// before the previous track is unpublished(closed) because client is allowed to neogtiate
+	// before the previous track is unpublished(closed) because client is allowed to negotiate
 	// webrtc track before AddTrackRequest return to speed up the publishing process
 	queued bool
 }
+
+func (p *pendingTrackInfo) MarshalLogObject(e zapcore.ObjectEncoder) error {
+	if p == nil {
+		return nil
+	}
+
+	e.AddArray("trackInfos", logger.ProtoSlice(p.trackInfos))
+	e.AddArray("sdpRids", logger.StringSlice(p.sdpRids[:]))
+	e.AddBool("migrated", p.migrated)
+	e.AddTime("createdAt", p.createdAt)
+	e.AddBool("queued", p.queued)
+	return nil
+}
+
+// --------------------------------------------------
 
 type pendingRemoteTrack struct {
 	track    *webrtc.TrackRemote
@@ -105,7 +162,22 @@ func (p participantUpdateInfo) String() string {
 	return fmt.Sprintf("identity: %s, version: %d, state: %s, updatedAt: %s", p.identity, p.version, p.state.String(), p.updatedAt.String())
 }
 
+type reliableDataInfo struct {
+	joiningMessageLock            sync.Mutex
+	joiningMessageFirstSeqs       map[livekit.ParticipantID]uint32
+	joiningMessageLastWrittenSeqs map[livekit.ParticipantID]uint32
+	joiningUnsequencedMessages    [][]byte
+	joiningUnsequencedBytes       int
+	joiningUnsequencedDropped     int
+	lastPubReliableSeq            atomic.Uint32
+	stopReliableByMigrateOut      atomic.Bool
+	canWriteReliable              bool
+	migrateInPubDataCache         atomic.Pointer[MigrationDataCache]
+}
+
 // ---------------------------------------------------------------
+
+var _ types.LocalParticipant = (*ParticipantImpl)(nil)
 
 type ParticipantParams struct {
 	Identity                livekit.ParticipantIdentity
@@ -113,52 +185,82 @@ type ParticipantParams struct {
 	SID                     livekit.ParticipantID
 	Config                  *WebRTCConfig
 	Sink                    routing.MessageSink
-	AudioConfig             config.AudioConfig
+	AudioConfig             sfu.AudioConfig
 	VideoConfig             config.VideoConfig
 	LimitConfig             config.LimitConfig
 	ProtocolVersion         types.ProtocolVersion
 	SessionStartTime        time.Time
-	Telemetry               telemetry.TelemetryService
+	SessionTimer            *observability.SessionTimer
+	TelemetryListener       types.ParticipantTelemetryListener
 	Trailer                 []byte
-	PLIThrottleConfig       config.PLIThrottleConfig
+	PLIThrottleConfig       sfu.PLIThrottleConfig
 	CongestionControlConfig config.CongestionControlConfig
 	// codecs that are enabled for this room
-	PublishEnabledCodecs           []*livekit.Codec
-	SubscribeEnabledCodecs         []*livekit.Codec
-	Logger                         logger.Logger
-	SimTracks                      map[uint32]SimulcastTrackInfo
-	Grants                         *auth.ClaimGrants
-	InitialVersion                 uint32
-	ClientConf                     *livekit.ClientConfiguration
-	ClientInfo                     ClientInfo
-	Region                         string
-	Migration                      bool
-	Reconnect                      bool
-	AdaptiveStream                 bool
-	AllowTCPFallback               bool
-	TCPFallbackRTTThreshold        int
-	AllowUDPUnstableFallback       bool
-	TURNSEnabled                   bool
-	GetParticipantInfo             func(pID livekit.ParticipantID) *livekit.ParticipantInfo
-	GetRegionSettings              func(ip string) *livekit.RegionSettings
-	GetSubscriberForwarderState    func(p types.LocalParticipant) (map[livekit.TrackID]*livekit.RTPForwarderState, error)
-	DisableSupervisor              bool
-	ReconnectOnPublicationError    bool
-	ReconnectOnSubscriptionError   bool
-	ReconnectOnDataChannelError    bool
-	DataChannelMaxBufferedAmount   uint64
-	VersionGenerator               utils.TimedVersionGenerator
-	TrackResolver                  types.MediaTrackResolver
-	DisableDynacast                bool
-	SubscriberAllowPause           bool
-	SubscriptionLimitAudio         int32
-	SubscriptionLimitVideo         int32
-	PlayoutDelay                   *livekit.PlayoutDelay
-	SyncStreams                    bool
-	ForwardStats                   *sfu.ForwardStats
-	DisableSenderReportPassThrough bool
-	MetricConfig                   metric.MetricConfig
-	DropRemoteICECandidates        bool
+	PublishEnabledCodecs              []*livekit.Codec
+	SubscribeEnabledCodecs            []*livekit.Codec
+	Logger                            logger.Logger
+	LoggerResolver                    logger.DeferredFieldResolver
+	Reporter                          roomobs.ParticipantSessionReporter
+	ReporterResolver                  roomobs.ParticipantReporterResolver
+	SimTracks                         map[uint32]interceptor.SimulcastTrackInfo
+	Grants                            *auth.ClaimGrants
+	TokenExpiresAt                    time.Time
+	APIKey                            string
+	InitialVersion                    uint32
+	ClientConf                        *livekit.ClientConfiguration
+	ClientInfo                        ClientInfo
+	Region                            string
+	Migration                         bool
+	Reconnect                         bool
+	AdaptiveStream                    bool
+	AllowTCPFallback                  bool
+	TCPFallbackRTTThreshold           int
+	AllowUDPUnstableFallback          bool
+	TURNSEnabled                      bool
+	ParticipantListener               types.LocalParticipantListener
+	ParticipantHelper                 types.LocalParticipantHelper
+	DisableSupervisor                 bool
+	ReconnectOnPublicationError       bool
+	ReconnectOnSubscriptionError      bool
+	ReconnectOnDataChannelError       bool
+	VersionGenerator                  utils.TimedVersionGenerator
+	DisableDynacast                   bool
+	DisableDataTrackDynacast          bool
+	SubscriberAllowPause              bool
+	SubscriptionLimitAudio            int32
+	SubscriptionLimitVideo            int32
+	SubscribePacer                    *SubscribePacer
+	PlayoutDelay                      *livekit.PlayoutDelay
+	SyncStreams                       bool
+	ForwardStats                      *sfu.ForwardStats
+	DisableSenderReportPassThrough    bool
+	MetricConfig                      metric.MetricConfig
+	UseOneShotSignallingMode          bool
+	EnableMetrics                     bool
+	DataChannelMaxBufferedAmount      uint64
+	DatachannelSlowThreshold          int
+	DatachannelLossyTargetLatency     time.Duration
+	DatachannelDataTrackTargetLatency time.Duration
+	FireOnTrackBySdp                  bool
+	DisableCodecRegression            bool
+	LastPubReliableSeq                uint32
+	Country                           string
+	PreferVideoSizeFromMedia          bool
+	UseSinglePeerConnection           bool
+	CandidateProtocol                 livekit.CandidateProtocol
+	EnableDataTracks                  bool
+	EnableRTPStreamRestartDetection   bool
+	ForceBackupCodecPolicySimulcast   bool
+	DisableTransceiverReuseForE2EE    bool
+	EnableParticipantDataBlob         bool
+	EnableStartAtDesiredQuality       bool
+	MigrationWaitDuration             time.Duration
+	ExcludeIPv6LocalCandidates        bool
+	EnableWarp                        bool
+	EnableDTLSPQC                     bool
+	DisableNominationFollower         bool
+	MediaBatchIOEnabled               bool
+	ReceiveFilter                     types.ReceiveFilter
 }
 
 type ParticipantImpl struct {
@@ -168,14 +270,21 @@ type ParticipantImpl struct {
 
 	params ParticipantParams
 
+	participantListener atomic.Pointer[types.LocalParticipantListener]
+	telemetryListener   atomic.Pointer[types.ParticipantTelemetryListener]
+	participantHelper   atomic.Value // types.LocalParticipantHelper
+	id                  atomic.Value // types.ParticipantID
+
 	isClosed    atomic.Bool
 	closeReason atomic.Value // types.ParticipantCloseReason
 
 	state        atomic.Value // livekit.ParticipantInfo_State
 	disconnected chan struct{}
+	closeDone    chan struct{}
 
-	resSinkMu sync.Mutex
-	resSink   routing.MessageSink
+	// a migrating in participant resumes on a reconnect response, the client takes it
+	// only as the first message on the resumed signal connection
+	reconnectResponseSent atomic.Bool
 
 	grants      atomic.Pointer[auth.ClaimGrants]
 	isPublisher atomic.Bool
@@ -183,10 +292,16 @@ type ParticipantImpl struct {
 	sessionStartRecorded atomic.Bool
 	lastActiveAt         atomic.Pointer[time.Time]
 	// when first connected
-	connectedAt time.Time
+	connectedAt    time.Time
+	disconnectedAt atomic.Pointer[time.Time]
 	// timer that's set when disconnect is detected on primary PC
 	disconnectTimer *time.Timer
 	migrationTimer  *time.Timer
+	// re-send of the subscribed qualities pending after publisher answers
+	dynacastResendTimer    *time.Timer
+	dynacastResendDeadline time.Time
+
+	migratedInAt atomic.Pointer[time.Time]
 
 	pubRTCPQueue *sutils.TypedOpsQueue[postRtcpOp]
 
@@ -198,6 +313,10 @@ type ParticipantImpl struct {
 	pendingTracks           map[string]*pendingTrackInfo
 	pendingPublishingTracks map[livekit.TrackID]*pendingTrackInfo
 	pendingRemoteTracks     []*pendingRemoteTrack
+	// client ids (signal, codec and SDP) of each pending track released without media, so that
+	// media or an offer for them is dropped instead of being matched by type to another pending
+	// track, bounded to cMaxReleasedTracks, oldest out first
+	releasedTrackCids [][]string
 
 	// supported codecs
 	enabledPublishCodecs   []*livekit.Codec
@@ -205,7 +324,10 @@ type ParticipantImpl struct {
 
 	*TransportManager
 	*UpTrackManager
+	*UpDataTrackManager
 	*SubscriptionManager
+
+	nextSubscribedDataTrackHandle uint16
 
 	icQueue [2]atomic.Pointer[webrtc.ICECandidate]
 
@@ -213,34 +335,31 @@ type ParticipantImpl struct {
 	// queued participant updates before join response is sent
 	// guarded by updateLock
 	queuedUpdates []*livekit.ParticipantInfo
-	// cache of recently sent updates, to ensuring ordering by version
+	// cache of recently sent updates, to ensure ordering by version
 	// guarded by updateLock
 	updateCache *lru.Cache[livekit.ParticipantID, participantUpdateInfo]
 	updateLock  utils.Mutex
 
-	dataChannelStats *telemetry.BytesTrackStats
+	dataChannelStats *BytesTrackStats
+	bytesStatsGroup  *types.StatsReporterGroup
+
+	reliableDataInfo reliableDataInfo
 
 	rttUpdatedAt time.Time
 	lastRTT      uint32
+
+	// idempotent reference guard for telemetry stats worker
+	telemetryGuard *telemetry.ReferenceGuard
 
 	lock utils.RWMutex
 
 	dirty   atomic.Bool
 	version atomic.Uint32
 
-	// callbacks & handlers
-	onTrackPublished     func(types.LocalParticipant, types.MediaTrack)
-	onTrackUpdated       func(types.LocalParticipant, types.MediaTrack)
-	onTrackUnpublished   func(types.LocalParticipant, types.MediaTrack)
-	onStateChange        func(p types.LocalParticipant, state livekit.ParticipantInfo_State)
-	onMigrateStateChange func(p types.LocalParticipant, migrateState types.MigrateState)
-	onParticipantUpdate  func(types.LocalParticipant)
-	onDataPacket         func(types.LocalParticipant, livekit.DataPacket_Kind, *livekit.DataPacket)
-	onMetrics            func(types.LocalParticipant, *livekit.DataPacket)
+	migrateState                atomic.Value // types.MigrateState
+	migratedTracksPublishedFuse core.Fuse
 
-	migrateState atomic.Value // types.MigrateState
-
-	onClose            func(types.LocalParticipant)
+	onClose            map[string]func(types.LocalParticipant)
 	onClaimsChanged    func(participant types.LocalParticipant)
 	onICEConfigChanged func(participant types.LocalParticipant, iceConfig *livekit.ICEConfig)
 
@@ -249,13 +368,25 @@ type ParticipantImpl struct {
 
 	supervisor *supervisor.ParticipantSupervisor
 
-	tracksQuality map[livekit.TrackID]livekit.ConnectionQuality
+	connectionQuality livekit.ConnectionQuality
 
 	metricTimestamper *metric.MetricTimestamper
+	metricsCollector  *metric.MetricsCollector
+	metricsReporter   *metric.MetricsReporter
+
+	signalling    signalling.ParticipantSignalling
+	signalHandler signalling.ParticipantSignalHandler
+	signaller     signalling.ParticipantSignaller
 
 	// loggers for publisher and subscriber
 	pubLogger logger.Logger
 	subLogger logger.Logger
+
+	rpcLock             sync.Mutex
+	rpcPendingAcks      map[string]*utils.DataChannelRpcPendingAckHandler
+	rpcPendingResponses map[string]*utils.DataChannelRpcPendingResponseHandler
+
+	dataBlob *ParticipantDataBlob
 }
 
 func NewParticipant(params ParticipantParams) (*ParticipantImpl, error) {
@@ -271,6 +402,7 @@ func NewParticipant(params ParticipantParams) (*ParticipantImpl, error) {
 	p := &ParticipantImpl{
 		params:       params,
 		disconnected: make(chan struct{}),
+		closeDone:    make(chan struct{}),
 		pubRTCPQueue: sutils.NewTypedOpsQueue[postRtcpOp](sutils.OpsQueueParams{
 			Name:    "pub-rtcp",
 			MinSize: 64,
@@ -278,37 +410,93 @@ func NewParticipant(params ParticipantParams) (*ParticipantImpl, error) {
 		}),
 		pendingTracks:           make(map[string]*pendingTrackInfo),
 		pendingPublishingTracks: make(map[livekit.TrackID]*pendingTrackInfo),
-		connectedAt:             time.Now(),
+		connectedAt:             time.Now().Truncate(time.Millisecond),
 		rttUpdatedAt:            time.Now(),
 		cachedDownTracks:        make(map[livekit.TrackID]*downTrackState),
-		dataChannelStats: telemetry.NewBytesTrackStats(
-			telemetry.BytesTrackIDForParticipantID(telemetry.BytesTrackTypeData, params.SID),
-			params.SID,
-			params.Telemetry,
-		),
-		tracksQuality: make(map[livekit.TrackID]livekit.ConnectionQuality),
-		metricTimestamper: metric.NewMetricTimestamper(metric.MetricTimestamperParams{
-			Config: params.MetricConfig.Timestamper,
+		connectionQuality:       livekit.ConnectionQuality_EXCELLENT,
+		pubLogger:               params.Logger.WithComponent(sutils.ComponentPub),
+		subLogger:               params.Logger.WithComponent(sutils.ComponentSub),
+		reliableDataInfo: reliableDataInfo{
+			joiningMessageFirstSeqs:       make(map[livekit.ParticipantID]uint32),
+			joiningMessageLastWrittenSeqs: make(map[livekit.ParticipantID]uint32),
+		},
+		rpcPendingAcks:                make(map[string]*utils.DataChannelRpcPendingAckHandler),
+		rpcPendingResponses:           make(map[string]*utils.DataChannelRpcPendingResponseHandler),
+		onClose:                       make(map[string]func(types.LocalParticipant)),
+		telemetryGuard:                &telemetry.ReferenceGuard{},
+		nextSubscribedDataTrackHandle: uint16(rand.Intn(256)),
+		requireBroadcast:              params.Grants.Metadata != "" || len(params.Grants.Attributes) != 0,
+		dataBlob: NewParticipantDataBlob(ParticipantDataBlobParams{
 			Logger: params.Logger,
 		}),
-		pubLogger: params.Logger.WithComponent(sutils.ComponentPub),
-		subLogger: params.Logger.WithComponent(sutils.ComponentSub),
 	}
+	p.setupSignalling()
+
+	p.id.Store(params.SID)
+	p.setListener(params.ParticipantListener)
+	p.setTelemetryListener(params.TelemetryListener)
+	p.participantHelper.Store(params.ParticipantHelper)
 	if !params.DisableSupervisor {
 		p.supervisor = supervisor.NewParticipantSupervisor(supervisor.ParticipantSupervisorParams{Logger: params.Logger})
 	}
 	p.closeReason.Store(types.ParticipantCloseReasonNone)
 	p.version.Store(params.InitialVersion)
 	p.timedVersion.Update(params.VersionGenerator.Next())
+
+	p.bytesStatsGroup = types.NewStatsReporterGroup(BytesTrackStatsReportInterval)
+	p.dataChannelStats = NewBytesTrackStats(
+		p.params.Country,
+		BytesTrackIDForParticipantID(BytesTrackTypeData, p.ID()),
+		"",
+		p.ID(),
+		params.Grants.GetParticipantKind(),
+		params.Grants.GetKindDetails(),
+		p.GetTelemetryListener,
+		params.Reporter,
+		p.bytesStatsGroup,
+	)
+	p.reliableDataInfo.lastPubReliableSeq.Store(params.LastPubReliableSeq)
+
 	p.migrateState.Store(types.MigrateStateInit)
+
 	p.state.Store(livekit.ParticipantInfo_JOINING)
 	p.grants.Store(params.Grants.Clone())
-	p.SetResponseSink(params.Sink)
+	p.SwapResponseSink(params.Sink, types.SignallingCloseReasonUnknown)
 	p.setupEnabledCodecs(params.PublishEnabledCodecs, params.SubscribeEnabledCodecs, params.ClientConf.GetDisabledCodecs())
 
 	if p.supervisor != nil {
 		p.supervisor.OnPublicationError(p.onPublicationError)
 	}
+
+	var timerStarted bool
+	params.Reporter.RegisterFunc(func(ts time.Time, tx roomobs.ParticipantSessionTx) bool {
+		if dts := p.disconnectedAt.Load(); dts != nil {
+			if p.CloseReason() != types.ParticipantCloseReasonMigrationComplete { // participant has migrated to another node
+				ts = *dts
+				tx.ReportEndTime(ts)
+			}
+		}
+
+		// Don't publish duration if participant never became active. Otherwise short-lived
+		// JOINING/JOINED -> DISCONNECTED transitions would still get rounded up to a
+		// minute by the session timer and inflate billed/reported duration.
+		if lastActive := p.lastActiveAt.Load(); lastActive == nil {
+			return !p.IsClosed()
+		} else if !timerStarted {
+			timerStarted = true
+			p.params.SessionTimer.Reset(*lastActive)
+		}
+
+		tx.ReportKindCode(roomobs.ParticipantKindCode(p.Kind()))
+		tx.ReportKindDetailsCodes(roomobs.ParticipantKindDetailsCodes(p.KindDetails()))
+
+		millis, secs, mins := p.params.SessionTimer.Advance(ts)
+		tx.ReportDuration(uint16(millis))
+		tx.ReportDurationSeconds(uint16(secs))
+		tx.ReportDurationMinutes(uint8(mins))
+
+		return !p.IsClosed()
+	})
 
 	var err error
 	// keep last participants and when updates were sent
@@ -322,9 +510,57 @@ func NewParticipant(params ParticipantParams) (*ParticipantImpl, error) {
 	}
 
 	p.setupUpTrackManager()
+	p.setupUpDataTrackManager()
 	p.setupSubscriptionManager()
+	p.setupMetrics()
 
 	return p, nil
+}
+
+func (p *ParticipantImpl) setListener(listener types.LocalParticipantListener) {
+	if listener == nil {
+		p.participantListener.Store(nil)
+		return
+	}
+	p.participantListener.Store(&listener)
+}
+
+func (p *ParticipantImpl) listener() types.LocalParticipantListener {
+	if l := p.participantListener.Load(); l != nil {
+		return *l
+	}
+	return &types.NullLocalParticipantListener{}
+}
+
+func (p *ParticipantImpl) GetParticipantListener() types.ParticipantListener {
+	return p.listener()
+}
+
+func (p *ParticipantImpl) ClearParticipantListener() {
+	p.setListener(nil)
+}
+
+func (p *ParticipantImpl) setTelemetryListener(listener types.ParticipantTelemetryListener) {
+	if listener == nil {
+		p.telemetryListener.Store(nil)
+		return
+	}
+	p.telemetryListener.Store(&listener)
+}
+
+func (p *ParticipantImpl) GetTelemetryListener() types.ParticipantTelemetryListener {
+	if l := p.telemetryListener.Load(); l != nil {
+		return *l
+	}
+	return &types.NullParticipantTelemetryListener{}
+}
+
+func (p *ParticipantImpl) ClearTelemetryListener() {
+	p.setTelemetryListener(nil)
+}
+
+func (p *ParticipantImpl) GetCountry() string {
+	return p.params.Country
 }
 
 func (p *ParticipantImpl) GetTrailer() []byte {
@@ -337,8 +573,28 @@ func (p *ParticipantImpl) GetLogger() logger.Logger {
 	return p.params.Logger
 }
 
+func (p *ParticipantImpl) GetLoggerResolver() logger.DeferredFieldResolver {
+	return p.params.LoggerResolver
+}
+
+func (p *ParticipantImpl) GetReporter() roomobs.ParticipantSessionReporter {
+	return p.params.Reporter
+}
+
+func (p *ParticipantImpl) GetStatsReporterGroup() *types.StatsReporterGroup {
+	return p.bytesStatsGroup
+}
+
+func (p *ParticipantImpl) GetReporterResolver() roomobs.ParticipantReporterResolver {
+	return p.params.ReporterResolver
+}
+
 func (p *ParticipantImpl) GetAdaptiveStream() bool {
 	return p.params.AdaptiveStream
+}
+
+func (p *ParticipantImpl) GetEnableStartAtDesiredQuality() bool {
+	return p.params.EnableStartAtDesiredQuality
 }
 
 func (p *ParticipantImpl) GetPacer() pacer.Pacer {
@@ -350,7 +606,7 @@ func (p *ParticipantImpl) GetDisableSenderReportPassThrough() bool {
 }
 
 func (p *ParticipantImpl) ID() livekit.ParticipantID {
-	return p.params.SID
+	return p.id.Load().(livekit.ParticipantID)
 }
 
 func (p *ParticipantImpl) Identity() livekit.ParticipantIdentity {
@@ -363,6 +619,10 @@ func (p *ParticipantImpl) State() livekit.ParticipantInfo_State {
 
 func (p *ParticipantImpl) Kind() livekit.ParticipantInfo_Kind {
 	return p.grants.Load().GetParticipantKind()
+}
+
+func (p *ParticipantImpl) KindDetails() []livekit.ParticipantInfo_KindDetail {
+	return p.grants.Load().GetKindDetails()
 }
 
 func (p *ParticipantImpl) IsRecorder() bool {
@@ -393,9 +653,10 @@ func (p *ParticipantImpl) IsReady() bool {
 	state := p.State()
 
 	// when migrating, there is no JoinResponse, state transitions from JOINING -> ACTIVE -> DISCONNECTED
-	// so JOINING is considered ready.
+	// so JOINING is considered ready. The ReconnectResponse takes the place of the JoinResponse
+	// as the message the resumed signal connection opens with, so readiness waits for it.
 	if p.params.Migration {
-		return state != livekit.ParticipantInfo_DISCONNECTED
+		return state != livekit.ParticipantInfo_DISCONNECTED && p.reconnectResponseSent.Load()
 	}
 
 	// when not migrating, there is a JoinResponse, state transitions from JOINING -> JOINED -> ACTIVE -> DISCONNECTED
@@ -408,6 +669,11 @@ func (p *ParticipantImpl) IsDisconnected() bool {
 
 func (p *ParticipantImpl) Disconnected() <-chan struct{} {
 	return p.disconnected
+}
+
+// CloseDone is closed after Close runs its close callbacks, which a second Close does not wait for
+func (p *ParticipantImpl) CloseDone() <-chan struct{} {
+	return p.closeDone
 }
 
 func (p *ParticipantImpl) IsIdle() bool {
@@ -425,6 +691,14 @@ func (p *ParticipantImpl) ConnectedAt() time.Time {
 	return p.connectedAt
 }
 
+func (p *ParticipantImpl) ActiveAt() time.Time {
+	if activeAt := p.lastActiveAt.Load(); activeAt != nil {
+		return *activeAt
+	}
+
+	return time.Time{}
+}
+
 func (p *ParticipantImpl) GetClientInfo() *livekit.ClientInfo {
 	p.lock.RLock()
 	defer p.lock.RUnlock()
@@ -434,32 +708,105 @@ func (p *ParticipantImpl) GetClientInfo() *livekit.ClientInfo {
 func (p *ParticipantImpl) GetClientConfiguration() *livekit.ClientConfiguration {
 	p.lock.RLock()
 	defer p.lock.RUnlock()
-	return p.params.ClientConf
+	return proto.CloneOf(p.params.ClientConf)
 }
 
 func (p *ParticipantImpl) GetBufferFactory() *buffer.Factory {
 	return p.params.Config.BufferFactory
 }
 
-// CheckMetadataLimits check if name/metadata/attributes of a participant is within configured limits
-func (p *ParticipantImpl) CheckMetadataLimits(
+// checkMetadataLimits check if name/metadata/attributes of a participant is within configured limits
+func (p *ParticipantImpl) checkMetadataLimits(
 	name string,
 	metadata string,
 	attributes map[string]string,
 ) error {
 	if !p.params.LimitConfig.CheckParticipantNameLength(name) {
-		return ErrNameExceedsLimits
+		return signalling.ErrNameExceedsLimits
 	}
 
 	if !p.params.LimitConfig.CheckMetadataSize(metadata) {
-		return ErrMetadataExceedsLimits
+		return signalling.ErrMetadataExceedsLimits
 	}
 
 	if !p.params.LimitConfig.CheckAttributesSize(attributes) {
-		return ErrAttributesExceedsLimits
+		return signalling.ErrAttributesExceedsLimits
+	}
+
+	if !p.params.LimitConfig.CheckLKAttributesSize(attributes) {
+		return errLKAttributesExceedsLimits
 	}
 
 	return nil
+}
+
+func (p *ParticipantImpl) UpdateMetadata(update *livekit.UpdateParticipantMetadata, fromAdmin bool) error {
+	lgr := p.params.Logger.WithUnlikelyValues(
+		"update", logger.ProtoWithLimit(update, limits.MaxLoggedProtoBytes),
+		"fromAdmin", fromAdmin,
+	)
+	lgr.Debugw("updating participant metadata")
+
+	var err error
+	requestResponse := &livekit.RequestResponse{
+		RequestId: update.RequestId,
+	}
+	sendRequestResponse := func() error {
+		if !fromAdmin || (update.RequestId != 0 || err != nil) {
+			requestResponse.Request = &livekit.RequestResponse_UpdateMetadata{
+				UpdateMetadata: proto.CloneOf(update),
+			}
+			p.sendRequestResponse(requestResponse)
+		}
+		if err != nil {
+			lgr.Warnw("could not update metadata", err)
+		}
+		return err
+	}
+
+	if !fromAdmin && !p.ClaimGrants().Video.GetCanUpdateOwnMetadata() {
+		requestResponse.Reason = livekit.RequestResponse_NOT_ALLOWED
+		requestResponse.Message = "does not have permission to update own metadata"
+		err = signalling.ErrUpdateOwnMetadataNotAllowed
+		return sendRequestResponse()
+	}
+
+	// shortcut: two concurrent updates can each pass before either is stored, serialize check and store if that matters
+	if err = p.checkMetadataLimits(update.Name, update.Metadata, p.mergedAttributes(update.Attributes)); err != nil {
+		switch err {
+		case signalling.ErrNameExceedsLimits:
+			requestResponse.Reason = livekit.RequestResponse_LIMIT_EXCEEDED
+			requestResponse.Message = "exceeds name length limit"
+
+		case signalling.ErrMetadataExceedsLimits:
+			requestResponse.Reason = livekit.RequestResponse_LIMIT_EXCEEDED
+			requestResponse.Message = "exceeds metadata size limit"
+
+		case signalling.ErrAttributesExceedsLimits:
+			requestResponse.Reason = livekit.RequestResponse_LIMIT_EXCEEDED
+			requestResponse.Message = "exceeds attributes size limit"
+
+		case errLKAttributesExceedsLimits:
+			requestResponse.Reason = livekit.RequestResponse_LIMIT_EXCEEDED
+			requestResponse.Message = "exceeds lk. attributes size limit"
+		}
+		return sendRequestResponse()
+	}
+
+	if update.Attributes != nil {
+		if err = p.setAttributes(update.Attributes); err != nil {
+			requestResponse.Reason = livekit.RequestResponse_LIMIT_EXCEEDED
+			requestResponse.Message = "exceeds attributes size limit"
+			return sendRequestResponse()
+		}
+	}
+	if update.Name != "" {
+		p.SetName(update.Name)
+	}
+	if update.Metadata != "" {
+		p.SetMetadata(update.Metadata)
+	}
+	return sendRequestResponse()
 }
 
 // SetName attaches name to the participant
@@ -476,13 +823,11 @@ func (p *ParticipantImpl) SetName(name string) {
 	p.grants.Store(grants)
 	p.dirty.Store(true)
 
-	onParticipantUpdate := p.onParticipantUpdate
 	onClaimsChanged := p.onClaimsChanged
 	p.lock.Unlock()
 
-	if onParticipantUpdate != nil {
-		onParticipantUpdate(p)
-	}
+	p.listener().OnParticipantUpdate(p)
+
 	if onClaimsChanged != nil {
 		onClaimsChanged(p)
 	}
@@ -503,21 +848,43 @@ func (p *ParticipantImpl) SetMetadata(metadata string) {
 	p.requireBroadcast = p.requireBroadcast || metadata != ""
 	p.dirty.Store(true)
 
-	onParticipantUpdate := p.onParticipantUpdate
 	onClaimsChanged := p.onClaimsChanged
 	p.lock.Unlock()
 
-	if onParticipantUpdate != nil {
-		onParticipantUpdate(p)
-	}
+	p.listener().OnParticipantUpdate(p)
+
 	if onClaimsChanged != nil {
 		onClaimsChanged(p)
 	}
 }
 
+// mergedAttributes returns the attributes that SetAttributes(update) would store, so limits check the result
+func (p *ParticipantImpl) mergedAttributes(update map[string]string) map[string]string {
+	if len(update) == 0 {
+		return nil
+	}
+
+	merged := maps.Clone(p.grants.Load().Attributes)
+	if merged == nil {
+		merged = make(map[string]string, len(update))
+	}
+	for k, v := range update {
+		if v == "" {
+			delete(merged, k)
+		} else {
+			merged[k] = v
+		}
+	}
+	return merged
+}
+
 func (p *ParticipantImpl) SetAttributes(attrs map[string]string) {
+	_ = p.setAttributes(attrs)
+}
+
+func (p *ParticipantImpl) setAttributes(attrs map[string]string) error {
 	if len(attrs) == 0 {
-		return
+		return nil
 	}
 	p.lock.Lock()
 	grants := p.grants.Load().Clone()
@@ -535,25 +902,36 @@ func (p *ParticipantImpl) SetAttributes(attrs map[string]string) {
 	for _, k := range keysToDelete {
 		delete(grants.Attributes, k)
 	}
+	if !p.params.LimitConfig.CheckAttributesSize(grants.Attributes) {
+		p.lock.Unlock()
+		return signalling.ErrAttributesExceedsLimits
+	}
 
 	p.grants.Store(grants)
 	p.requireBroadcast = true // already checked above
 	p.dirty.Store(true)
 
-	onParticipantUpdate := p.onParticipantUpdate
 	onClaimsChanged := p.onClaimsChanged
 	p.lock.Unlock()
 
-	if onParticipantUpdate != nil {
-		onParticipantUpdate(p)
-	}
+	p.listener().OnParticipantUpdate(p)
+
 	if onClaimsChanged != nil {
 		onClaimsChanged(p)
 	}
+	return nil
 }
 
 func (p *ParticipantImpl) ClaimGrants() *auth.ClaimGrants {
 	return p.grants.Load()
+}
+
+func (p *ParticipantImpl) TokenExpiresAt() time.Time {
+	return p.params.TokenExpiresAt
+}
+
+func (p *ParticipantImpl) APIKey() string {
+	return p.params.APIKey
 }
 
 func (p *ParticipantImpl) SetPermission(permission *livekit.ParticipantPermission) bool {
@@ -578,7 +956,6 @@ func (p *ParticipantImpl) SetPermission(permission *livekit.ParticipantPermissio
 	canPublish := grants.Video.GetCanPublish()
 	canSubscribe := grants.Video.GetCanSubscribe()
 
-	onParticipantUpdate := p.onParticipantUpdate
 	onClaimsChanged := p.onClaimsChanged
 
 	isPublisher := canPublish && p.TransportManager.IsPublisherEstablished()
@@ -600,14 +977,22 @@ func (p *ParticipantImpl) SetPermission(permission *livekit.ParticipantPermissio
 		for _, st := range p.SubscriptionManager.GetSubscribedTracks() {
 			st.MediaTrack().RemoveSubscriber(p.ID(), false)
 		}
+		for _, ddt := range p.SubscriptionManager.GetSubscribedDataTracks() {
+			ddt.PublishDataTrack().RemoveSubscriber(p.ID())
+		}
+	}
+
+	if !grants.Video.GetCanPublishData() {
+		for _, dt := range p.UpDataTrackManager.GetPublishedDataTracks() {
+			p.UpDataTrackManager.RemovePublishedDataTrack(dt)
+		}
 	}
 
 	// update isPublisher attribute
 	p.isPublisher.Store(isPublisher)
 
-	if onParticipantUpdate != nil {
-		onParticipantUpdate(p)
-	}
+	p.listener().OnParticipantUpdate(p)
+
 	if onClaimsChanged != nil {
 		onClaimsChanged(p)
 	}
@@ -647,12 +1032,17 @@ func (p *ParticipantImpl) ToProtoWithVersion() (*livekit.ParticipantInfo, utils.
 	v := p.version.Load()
 	piv := p.timedVersion
 
+	var clientProtocol int32
+	if p.params.ClientInfo.ClientInfo != nil {
+		clientProtocol = p.params.ClientInfo.ClientInfo.GetClientProtocol()
+	}
 	pi := &livekit.ParticipantInfo{
-		Sid:              string(p.params.SID),
+		Sid:              string(p.ID()),
 		Identity:         string(p.params.Identity),
 		Name:             grants.Name,
 		State:            p.State(),
 		JoinedAt:         p.ConnectedAt().Unix(),
+		JoinedAtMs:       p.ConnectedAt().UnixMilli(),
 		Version:          v,
 		Permission:       grants.Video.ToPermission(),
 		Metadata:         grants.Metadata,
@@ -660,7 +1050,10 @@ func (p *ParticipantImpl) ToProtoWithVersion() (*livekit.ParticipantInfo, utils.
 		Region:           p.params.Region,
 		IsPublisher:      p.IsPublisher(),
 		Kind:             grants.GetParticipantKind(),
+		KindDetails:      grants.GetKindDetails(),
 		DisconnectReason: p.CloseReason().ToDisconnectReason(),
+		ClientProtocol:   clientProtocol,
+		Capabilities:     p.params.ClientInfo.GetCapabilities(),
 	}
 	p.lock.RUnlock()
 
@@ -682,7 +1075,7 @@ func (p *ParticipantImpl) ToProtoWithVersion() (*livekit.ParticipantInfo, utils.
 		}
 
 		if !found {
-			pi.Tracks = append(pi.Tracks, pti.trackInfos[0])
+			pi.Tracks = append(pi.Tracks, proto.CloneOf(pti.trackInfos[0]))
 		}
 	}
 
@@ -694,6 +1087,8 @@ func (p *ParticipantImpl) ToProtoWithVersion() (*livekit.ParticipantInfo, utils.
 	}
 	p.pendingTracksLock.RUnlock()
 
+	pi.DataTracks = p.UpDataTrackManager.ToProto()
+
 	return pi, piv
 }
 
@@ -702,101 +1097,27 @@ func (p *ParticipantImpl) ToProto() *livekit.ParticipantInfo {
 	return pi
 }
 
-// callbacks for clients
-
-func (p *ParticipantImpl) OnTrackPublished(callback func(types.LocalParticipant, types.MediaTrack)) {
-	p.lock.Lock()
-	p.onTrackPublished = callback
-	p.lock.Unlock()
-}
-
-func (p *ParticipantImpl) getOnTrackPublished() func(types.LocalParticipant, types.MediaTrack) {
+func (p *ParticipantImpl) TelemetryGuard() *telemetry.ReferenceGuard {
 	p.lock.RLock()
 	defer p.lock.RUnlock()
-	return p.onTrackPublished
+
+	return p.telemetryGuard
 }
 
-func (p *ParticipantImpl) OnTrackUnpublished(callback func(types.LocalParticipant, types.MediaTrack)) {
+func (p *ParticipantImpl) AddOnClose(key string, callback func(types.LocalParticipant)) {
 	p.lock.Lock()
-	p.onTrackUnpublished = callback
-	p.lock.Unlock()
-}
-
-func (p *ParticipantImpl) getOnTrackUnpublished() func(types.LocalParticipant, types.MediaTrack) {
-	p.lock.RLock()
-	defer p.lock.RUnlock()
-	return p.onTrackUnpublished
-}
-
-func (p *ParticipantImpl) OnStateChange(callback func(p types.LocalParticipant, state livekit.ParticipantInfo_State)) {
-	p.lock.Lock()
-	p.onStateChange = callback
-	p.lock.Unlock()
-}
-
-func (p *ParticipantImpl) getOnStateChange() func(p types.LocalParticipant, state livekit.ParticipantInfo_State) {
-	p.lock.RLock()
-	defer p.lock.RUnlock()
-	return p.onStateChange
-}
-
-func (p *ParticipantImpl) OnMigrateStateChange(callback func(p types.LocalParticipant, state types.MigrateState)) {
-	p.lock.Lock()
-	p.onMigrateStateChange = callback
-	p.lock.Unlock()
-}
-
-func (p *ParticipantImpl) getOnMigrateStateChange() func(p types.LocalParticipant, state types.MigrateState) {
-	p.lock.RLock()
-	defer p.lock.RUnlock()
-	return p.onMigrateStateChange
-}
-
-func (p *ParticipantImpl) OnTrackUpdated(callback func(types.LocalParticipant, types.MediaTrack)) {
-	p.lock.Lock()
-	p.onTrackUpdated = callback
-	p.lock.Unlock()
-}
-
-func (p *ParticipantImpl) getOnTrackUpdated() func(types.LocalParticipant, types.MediaTrack) {
-	p.lock.RLock()
-	defer p.lock.RUnlock()
-	return p.onTrackUpdated
-}
-
-func (p *ParticipantImpl) OnParticipantUpdate(callback func(types.LocalParticipant)) {
-	p.lock.Lock()
-	p.onParticipantUpdate = callback
-	p.lock.Unlock()
-}
-
-func (p *ParticipantImpl) OnDataPacket(callback func(types.LocalParticipant, livekit.DataPacket_Kind, *livekit.DataPacket)) {
-	p.lock.Lock()
-	p.onDataPacket = callback
-	p.lock.Unlock()
-}
-
-func (p *ParticipantImpl) getOnDataPacket() func(types.LocalParticipant, livekit.DataPacket_Kind, *livekit.DataPacket) {
-	p.lock.RLock()
-	defer p.lock.RUnlock()
-	return p.onDataPacket
-}
-
-func (p *ParticipantImpl) OnMetrics(callback func(types.LocalParticipant, *livekit.DataPacket)) {
-	p.lock.Lock()
-	p.onMetrics = callback
-	p.lock.Unlock()
-}
-
-func (p *ParticipantImpl) getOnMetrics() func(types.LocalParticipant, *livekit.DataPacket) {
-	p.lock.RLock()
-	defer p.lock.RUnlock()
-	return p.onMetrics
-}
-
-func (p *ParticipantImpl) OnClose(callback func(types.LocalParticipant)) {
-	p.lock.Lock()
-	p.onClose = callback
+	if p.isClosed.Load() {
+		p.lock.Unlock()
+		if callback != nil {
+			go callback(p)
+		}
+		return
+	}
+	if callback == nil {
+		delete(p.onClose, key)
+	} else {
+		p.onClose[key] = callback
+	}
 	p.lock.Unlock()
 }
 
@@ -809,28 +1130,298 @@ func (p *ParticipantImpl) OnClaimsChanged(callback func(types.LocalParticipant))
 func (p *ParticipantImpl) HandleSignalSourceClose() {
 	p.TransportManager.SetSignalSourceValid(false)
 
-	if !p.HasConnected() {
+	if !p.HasICEConnected() {
 		_ = p.Close(false, types.ParticipantCloseReasonSignalSourceClose, false)
 	}
 }
 
-// HandleOffer an offer from remote participant, used when clients make the initial connection
-func (p *ParticipantImpl) HandleOffer(offer webrtc.SessionDescription) {
-	p.pubLogger.Debugw("received offer", "transport", livekit.SignalTarget_PUBLISHER, "offer", offer)
-	shouldPend := false
-	if p.MigrateState() == types.MigrateStateInit {
-		shouldPend = true
+func (p *ParticipantImpl) synthesizeAddTrackRequests(parsedOffer *sdp.SessionDescription) error {
+	for _, m := range parsedOffer.MediaDescriptions {
+		if !strings.EqualFold(m.MediaName.Media, "audio") && !strings.EqualFold(m.MediaName.Media, "video") {
+			continue
+		}
+
+		cid := protosdp.GetMediaStreamTrack(m)
+		if cid == "" {
+			cid = guid.New(utils.TrackPrefix)
+		}
+
+		rids, ridsOk := protosdp.GetSimulcastRids(m)
+
+		var (
+			name        string
+			trackSource livekit.TrackSource
+			trackType   livekit.TrackType
+		)
+		if strings.EqualFold(m.MediaName.Media, "audio") {
+			name = "synthesized-microphone"
+			trackSource = livekit.TrackSource_MICROPHONE
+			trackType = livekit.TrackType_AUDIO
+		} else {
+			name = "synthesized-camera"
+			trackSource = livekit.TrackSource_CAMERA
+			trackType = livekit.TrackType_VIDEO
+		}
+		req := &livekit.AddTrackRequest{
+			Cid:        cid,
+			Name:       name,
+			Source:     trackSource,
+			Type:       trackType,
+			DisableDtx: true,
+			Stereo:     false,
+			Stream:     "camera",
+		}
+		if strings.EqualFold(m.MediaName.Media, "video") {
+			if ridsOk {
+				// add simulcast layers, NOTE: only quality can be set as dimensions/fps is not available
+				n := min(len(rids), int(buffer.DefaultMaxLayerSpatial)+1)
+				for i := range n {
+					// WARN: casting int -> protobuf enum
+					req.Layers = append(req.Layers, &livekit.VideoLayer{Quality: livekit.VideoQuality(i)})
+				}
+			} else {
+				// dummy layer to ensure at least one layer is available
+				req.Layers = []*livekit.VideoLayer{{}}
+			}
+		}
+		p.AddTrack(req)
+	}
+	return nil
+}
+
+func (p *ParticipantImpl) updateRidsFromSDP(parsed *sdp.SessionDescription, unmatchVideos []*sdp.MediaDescription) {
+	for _, m := range parsed.MediaDescriptions {
+		if m.MediaName.Media != "video" || !slices.Contains(unmatchVideos, m) {
+			continue
+		}
+
+		mst := protosdp.GetMediaStreamTrack(m)
+		if mst == "" {
+			continue
+		}
+
+		getRids := func(inRids buffer.VideoLayersRid) buffer.VideoLayersRid {
+			var outRids buffer.VideoLayersRid
+			rids, ok := protosdp.GetSimulcastRids(m)
+			if ok {
+				n := min(len(rids), len(inRids))
+				for i := range n {
+					// disabled layers will have a `~` prefix, remove it while determining actual rid
+					if len(rids[i]) != 0 && rids[i][0] == '~' {
+						outRids[i] = rids[i][1:]
+					} else {
+						outRids[i] = rids[i]
+					}
+				}
+				for i := n; i < len(inRids); i++ {
+					outRids[i] = ""
+				}
+				outRids = buffer.NormalizeVideoLayersRid(outRids)
+			} else {
+				for i := range len(inRids) {
+					outRids[i] = ""
+				}
+			}
+
+			return outRids
+		}
+
+		p.pendingTracksLock.Lock()
+		pti := p.getPendingTrackPrimaryBySdpCid(mst)
+		if pti != nil {
+			pti.sdpRids = getRids(pti.sdpRids)
+			p.pubLogger.Debugw(
+				"pending track rids updated",
+				"trackID", pti.trackInfos[0].Sid,
+				"pendingTrack", pti,
+			)
+
+			ti := pti.trackInfos[0]
+			for _, codec := range ti.Codecs {
+				if codec.Cid == mst || codec.SdpCid == mst {
+					mimeType := mime.NormalizeMimeType(codec.MimeType)
+					for _, layer := range codec.Layers {
+						layer.SpatialLayer = buffer.VideoQualityToSpatialLayer(mimeType, layer.Quality, ti)
+						layer.Rid = buffer.VideoQualityToRid(mimeType, layer.Quality, ti, pti.sdpRids)
+					}
+				}
+			}
+		}
+		p.pendingTracksLock.Unlock()
+
+		if pti == nil {
+			// track could already be published, but this could be back up codec offer,
+			// so check in published tracks also
+			mt := p.getPublishedTrackBySdpCid(mst)
+			if mt != nil {
+				mimeType := mt.(*MediaTrack).GetMimeTypeForSdpCid(mst)
+				if mimeType != mime.MimeTypeUnknown {
+					rids := getRids(buffer.DefaultVideoLayersRid)
+					mt.(*MediaTrack).UpdateCodecRids(mimeType, rids)
+					p.pubLogger.Debugw(
+						"published track rids updated",
+						"trackID", mt.ID(),
+						"mime", mimeType,
+						"track", logger.Proto(mt.ToProto()),
+					)
+				} else {
+					p.pubLogger.Warnw(
+						"could not get mime type for sdp cid", nil,
+						"trackID", mt.ID(),
+						"sdpCid", mst,
+						"track", logger.Proto(mt.ToProto()),
+					)
+				}
+			}
+		}
+	}
+}
+
+func (p *ParticipantImpl) HandleICETrickle(trickleRequest *livekit.TrickleRequest) {
+	candidateInit, err := protosignalling.FromProtoTrickle(trickleRequest)
+	if err != nil {
+		p.params.Logger.Warnw("could not decode trickle", err)
+		p.sendRequestResponse(&livekit.RequestResponse{
+			Reason:  livekit.RequestResponse_UNCLASSIFIED_ERROR,
+			Message: err.Error(),
+			Request: &livekit.RequestResponse_Trickle{
+				Trickle: proto.CloneOf(trickleRequest),
+			},
+		})
+		return
 	}
 
-	offer = p.setCodecPreferencesForPublisher(offer)
+	p.TransportManager.AddICECandidate(candidateInit, trickleRequest.Target)
+}
 
-	p.TransportManager.HandleOffer(offer, shouldPend)
+// HandleOffer an offer from remote participant, used when clients make the initial connection
+func (p *ParticipantImpl) HandleOffer(sd *livekit.SessionDescription) error {
+	offer, offerId, _ := protosignalling.FromProtoSessionDescription(sd)
+	lgr := p.pubLogger.WithUnlikelyValues(
+		"transport", livekit.SignalTarget_PUBLISHER,
+		"offer", offer,
+		"offerId", offerId,
+	)
+
+	lgr.Debugw("received offer")
+
+	if p.params.UseOneShotSignallingMode {
+		parsedOffer, err := offer.Unmarshal()
+		if err != nil {
+			lgr.Warnw("could not parse offer", err)
+			return err
+		}
+		if err := p.synthesizeAddTrackRequests(parsedOffer); err != nil {
+			lgr.Warnw("could not synthesize add track requests", err)
+			return err
+		}
+	}
+
+	err := p.TransportManager.HandleOffer(offer, offerId, p.MigrateState() == types.MigrateStateInit)
+	if err != nil {
+		lgr.Warnw("could not handle offer", err, "mungedOffer", offer)
+		return err
+	}
+
+	if p.params.UseOneShotSignallingMode {
+		go p.listener().OnSubscriberReady(p)
+	}
+
+	p.handlePendingRemoteTracks()
+	return nil
+}
+
+func (p *ParticipantImpl) onPublisherSetRemoteDescription() {
+	parsedOffer := p.TransportManager.LastPublisherOfferParsed()
+	if parsedOffer == nil {
+		return
+	}
+
+	// set publish codec preferences after remote description is set
+	// and required transceivers are created
+	unmatchAudios, unmatchVideos := p.populateSdpCid(parsedOffer)
+	p.setCodecPreferencesForPublisher(parsedOffer, unmatchAudios, unmatchVideos)
+	p.updateRidsFromSDP(parsedOffer, unmatchVideos)
+}
+
+func (p *ParticipantImpl) onPublisherAnswer(answer webrtc.SessionDescription, answerId uint32, midToTrackID map[string]string) error {
+	if p.IsClosed() || p.IsDisconnected() {
+		return nil
+	}
+
+	answer = p.configurePublisherAnswer(answer)
+	p.pubLogger.Debugw(
+		"sending answer",
+		"transport", livekit.SignalTarget_PUBLISHER,
+		"answer", answer,
+		"answerId", answerId,
+		"midToTrackID", midToTrackID,
+	)
+
+	if err := p.sendSdpAnswer(answer, answerId, midToTrackID); err != nil {
+		return err
+	}
+
+	// The answer does not carry the pause state of the simulcast layers (SetIgnoreRidPauseForRecv),
+	// so applying it re-enables in the publisher the layers paused by dynacast. Send the subscribed
+	// qualities again with a delay to ensure the answer has been applied, once for a burst of answers:
+	// the delay restarts with each answer, up to a maximum from the first one
+	p.lock.Lock()
+	if p.dynacastResendTimer == nil {
+		p.dynacastResendDeadline = time.Now().Add(publisherAnswerDynacastResendMaxDelay)
+		p.dynacastResendTimer = time.AfterFunc(publisherAnswerDynacastResendDelay, p.resendSubscribedQualities)
+	} else {
+		p.dynacastResendTimer.Reset(min(publisherAnswerDynacastResendDelay, time.Until(p.dynacastResendDeadline)))
+	}
+	p.lock.Unlock()
+	return nil
+}
+
+func (p *ParticipantImpl) resendSubscribedQualities() {
+	p.lock.Lock()
+	p.dynacastResendTimer = nil
+	p.lock.Unlock()
+
+	if p.IsClosed() || p.IsDisconnected() {
+		return
+	}
+	for _, track := range p.GetPublishedTracks() {
+		if mt, ok := track.(*MediaTrack); ok {
+			mt.ResendSubscribedQuality()
+		}
+	}
+}
+
+func (p *ParticipantImpl) GetAnswer() (webrtc.SessionDescription, uint32, error) {
+	if p.IsClosed() || p.IsDisconnected() {
+		return webrtc.SessionDescription{}, 0, ErrParticipantSessionClosed
+	}
+
+	answer, answerId, err := p.TransportManager.GetAnswer()
+	if err != nil {
+		return answer, answerId, err
+	}
+
+	answer = p.configurePublisherAnswer(answer)
+	p.pubLogger.Debugw(
+		"returning answer",
+		"transport", livekit.SignalTarget_PUBLISHER,
+		"answer", answer,
+		"answerId", answerId,
+	)
+	return answer, answerId, nil
 }
 
 // HandleAnswer handles a client answer response, with subscriber PC, server initiates the
 // offer and client answers
-func (p *ParticipantImpl) HandleAnswer(answer webrtc.SessionDescription) {
-	p.subLogger.Debugw("received answer", "transport", livekit.SignalTarget_SUBSCRIBER, "answer", answer)
+func (p *ParticipantImpl) HandleAnswer(sd *livekit.SessionDescription) {
+	answer, answerId, _ := protosignalling.FromProtoSessionDescription(sd)
+	p.subLogger.Debugw(
+		"received answer",
+		"transport", livekit.SignalTarget_SUBSCRIBER,
+		"answer", answer,
+		"answerId", answerId,
+	)
 
 	/* from server received join request to client answer
 	 * 1. server send join response & offer
@@ -840,26 +1431,12 @@ func (p *ParticipantImpl) HandleAnswer(answer webrtc.SessionDescription) {
 	signalConnCost := time.Since(p.ConnectedAt()).Milliseconds()
 	p.TransportManager.UpdateSignalingRTT(uint32(signalConnCost))
 
-	p.TransportManager.HandleAnswer(answer)
+	p.TransportManager.HandleAnswer(answer, answerId)
 }
 
-func (p *ParticipantImpl) onPublisherAnswer(answer webrtc.SessionDescription) error {
-	if p.IsClosed() || p.IsDisconnected() {
-		return nil
-	}
-
-	answer = p.configurePublisherAnswer(answer)
-	p.pubLogger.Debugw("sending answer", "transport", livekit.SignalTarget_PUBLISHER, "answer", answer)
-	return p.writeMessage(&livekit.SignalResponse{
-		Message: &livekit.SignalResponse_Answer{
-			Answer: ToProtoSessionDescription(answer),
-		},
-	})
-}
-
-func (p *ParticipantImpl) handleMigrateTracks() {
+func (p *ParticipantImpl) handleMigrateTracks() []*MediaTrack {
 	// muted track won't send rtp packet, so it is required to add mediatrack manually.
-	// But, synthesising track publish for unmuted tracks keeps a consistent path.
+	// But, synthesising track publish for unmuted tracks also keeps a consistent path.
 	// In both cases (muted and unmuted), when publisher sends media packets, OnTrack would register and go from there.
 	var addedTracks []*MediaTrack
 	p.pendingTracksLock.Lock()
@@ -869,7 +1446,12 @@ func (p *ParticipantImpl) handleMigrateTracks() {
 		}
 
 		if len(pti.trackInfos) > 1 {
-			p.pubLogger.Warnw("too many pending migrated tracks", nil, "trackID", pti.trackInfos[0].Sid, "count", len(pti.trackInfos), "cid", cid)
+			p.pubLogger.Warnw(
+				"too many pending migrated tracks", nil,
+				"trackID", pti.trackInfos[0].Sid,
+				"count", len(pti.trackInfos),
+				"cid", cid,
+			)
 		}
 
 		mt := p.addMigratedTrack(cid, pti.trackInfos[0])
@@ -879,7 +1461,7 @@ func (p *ParticipantImpl) handleMigrateTracks() {
 			p.pubLogger.Warnw("could not find migrated track, migration failed", nil, "cid", cid)
 			p.pendingTracksLock.Unlock()
 			p.IssueFullReconnect(types.ParticipantCloseReasonMigrateCodecMismatch)
-			return
+			return nil
 		}
 	}
 
@@ -888,26 +1470,78 @@ func (p *ParticipantImpl) handleMigrateTracks() {
 	}
 	p.pendingTracksLock.Unlock()
 
-	// launch callbacks in goroutine since they could block.
-	// callbacks handle webhooks as well as db persistence
-	go func() {
-		for _, t := range addedTracks {
-			p.handleTrackPublished(t)
-		}
-	}()
+	return addedTracks
 }
+
+// MaxTrackSource bounds client-sent track sources. Sources below it pass
+// through, so subscribers can see values that this server does not know.
+var MaxTrackSource = sutils.EnumBound[livekit.TrackSource](livekit.TrackSource_name)
 
 // AddTrack is called when client intends to publish track.
 // records track details and lets client know it's ok to proceed
 func (p *ParticipantImpl) AddTrack(req *livekit.AddTrackRequest) {
+	if !validAddTrackRequest(req) {
+		p.pubLogger.Warnw("track description exceeds limits", nil, "trackID", req.Sid, "size", proto.Size(req))
+		p.sendRequestResponse(&livekit.RequestResponse{
+			Reason:  livekit.RequestResponse_INVALID_REQUEST,
+			Message: "track description exceeds limits",
+			Request: &livekit.RequestResponse_AddTrack{
+				AddTrack: proto.CloneOf(req),
+			},
+		})
+		return
+	}
+	p.params.Logger.Debugw("add track request", "trackID", req.Cid, "request", logger.Proto(req))
+	// keep sources from newer clients, but bound them for metric labels
+	if req.Source < 0 || req.Source >= MaxTrackSource {
+		req.Source = livekit.TrackSource_UNKNOWN
+	}
 	if !p.CanPublishSource(req.Source) {
-		p.pubLogger.Warnw("no permission to publish track", nil)
+		p.pubLogger.Warnw("no permission to publish track", nil, "trackID", req.Sid, "kind", req.Type)
+		p.sendRequestResponse(&livekit.RequestResponse{
+			Reason: livekit.RequestResponse_NOT_ALLOWED,
+			Request: &livekit.RequestResponse_AddTrack{
+				AddTrack: proto.CloneOf(req),
+			},
+		})
 		return
 	}
 
-	p.pendingTracksLock.Lock()
-	ti := p.addPendingTrackLocked(req)
-	p.pendingTracksLock.Unlock()
+	if req.Type != livekit.TrackType_AUDIO && req.Type != livekit.TrackType_VIDEO {
+		p.pubLogger.Warnw("unsupported track type", nil, "trackID", req.Sid, "kind", req.Type)
+		p.sendRequestResponse(&livekit.RequestResponse{
+			Reason: livekit.RequestResponse_UNSUPPORTED_TYPE,
+			Request: &livekit.RequestResponse_AddTrack{
+				AddTrack: proto.CloneOf(req),
+			},
+		})
+		return
+	}
+
+	if !validTrackSourceKind(req.Source, req.Type) {
+		p.pubLogger.Warnw("track source does not match kind", nil, "trackID", req.Sid, "source", req.Source, "kind", req.Type)
+		p.sendRequestResponse(&livekit.RequestResponse{
+			Reason:  livekit.RequestResponse_INVALID_REQUEST,
+			Message: fmt.Sprintf("track source %s does not match kind %s", req.Source, req.Type),
+			Request: &livekit.RequestResponse_AddTrack{
+				AddTrack: proto.CloneOf(req),
+			},
+		})
+		return
+	}
+
+	if !buffer.ValidVideoLayers(req) {
+		p.pubLogger.Warnw("invalid video layer quality", nil, "trackID", req.Sid)
+		p.sendRequestResponse(&livekit.RequestResponse{
+			Reason: livekit.RequestResponse_INVALID_REQUEST,
+			Request: &livekit.RequestResponse_AddTrack{
+				AddTrack: proto.CloneOf(req),
+			},
+		})
+		return
+	}
+
+	ti := p.addPendingTrack(req)
 	if ti == nil {
 		return
 	}
@@ -921,7 +1555,12 @@ func (p *ParticipantImpl) SetMigrateInfo(
 	previousOffer, previousAnswer *webrtc.SessionDescription,
 	mediaTracks []*livekit.TrackPublishedResponse,
 	dataChannels []*livekit.DataChannelInfo,
+	dataChannelReceiveState []*livekit.DataChannelReceiveState,
+	dataTracks []*livekit.PublishDataTrackResponse,
 ) {
+	now := time.Now()
+	p.migratedInAt.Store(pointer.To(now))
+
 	p.pendingTracksLock.Lock()
 	for _, t := range mediaTracks {
 		ti := t.GetTrack()
@@ -931,14 +1570,64 @@ func (p *ParticipantImpl) SetMigrateInfo(
 			p.supervisor.SetPublicationMute(livekit.TrackID(ti.Sid), ti.Muted)
 		}
 
-		p.pendingTracks[t.GetCid()] = &pendingTrackInfo{trackInfos: []*livekit.TrackInfo{ti}, migrated: true, createdAt: time.Now()}
-		p.pubLogger.Infow("pending track added (migration)", "trackID", ti.Sid, "track", logger.Proto(ti))
+		p.pendingTracks[t.GetCid()] = &pendingTrackInfo{
+			trackInfos: []*livekit.TrackInfo{ti},
+			migrated:   true,
+			createdAt:  now,
+		}
+		p.pubLogger.Infow(
+			"pending track added (migration)",
+			"trackID", ti.Sid,
+			"cid", t.GetCid(),
+			"pendingTrack", p.pendingTracks[t.GetCid()],
+		)
 	}
 	p.pendingTracksLock.Unlock()
 
-	if len(mediaTracks) != 0 {
+	// for migrating in tracks, there is no AddTrack, so record a synthetic publish request
+	for _, t := range mediaTracks {
+		p.GetTelemetryListener().OnTrackPublishRequested(p.ID(), p.Identity(), t.GetTrack(), false)
+	}
+
+	for _, t := range dataTracks {
+		dti := t.GetInfo()
+		dt := NewDataTrack(
+			DataTrackParams{
+				Logger:              p.params.Logger.WithValues("trackID", dti.Sid),
+				ParticipantID:       p.ID,
+				ParticipantIdentity: p.params.Identity,
+				BytesTrackStats: NewBytesTrackStats(
+					p.params.Country,
+					livekit.TrackID(dti.Sid),
+					dti.Name,
+					p.ID(),
+					p.Kind(),
+					p.KindDetails(),
+					p.GetTelemetryListener,
+					p.params.Reporter,
+					p.bytesStatsGroup,
+				),
+				DemandNotifyQueue:  p.UpDataTrackManager.DemandNotifyQueue(),
+				DynacastPauseDelay: p.params.VideoConfig.DynacastPauseDelay,
+				OnDemandChanged: func(hasSubscribers bool) {
+					p.onDataTrackDemandChange(dti.PubHandle, hasSubscribers)
+				},
+			},
+			dti,
+		)
+		p.UpDataTrackManager.AddPublishedDataTrack(dt)
+		dt.StartDemandUpdatesDeferred(dataTrackMigrationDemandWait)
+	}
+
+	if len(mediaTracks) != 0 || len(dataTracks) != 0 {
 		p.setIsPublisher(true)
 	}
+
+	p.reliableDataInfo.joiningMessageLock.Lock()
+	for _, state := range dataChannelReceiveState {
+		p.reliableDataInfo.joiningMessageFirstSeqs[livekit.ParticipantID(state.PublisherSid)] = state.LastSeq + 1
+	}
+	p.reliableDataInfo.joiningMessageLock.Unlock()
 
 	p.TransportManager.SetMigrateInfo(previousOffer, previousAnswer, dataChannels)
 }
@@ -947,36 +1636,124 @@ func (p *ParticipantImpl) IsReconnect() bool {
 	return p.params.Reconnect
 }
 
+func (p *ParticipantImpl) IsMigration() bool {
+	return p.params.Migration
+}
+
+func (p *ParticipantImpl) recordRTCState(closeReason types.ParticipantCloseReason) {
+	canceled := p.IsConnectionCanceled(closeReason)
+	// a session that never reached primary transport connected records its time at close
+	if !canceled && !p.sessionStartRecorded.Swap(true) {
+		prometheus.RecordSessionStartTime(p.ProtocolVersion().MetricLabel(), p.params.EnableWarp, p.GetClientInfo().GetSdk(), time.Since(p.params.SessionStartTime))
+	}
+
+	if p.HasICEConnected() {
+		return
+	}
+
+	if canceled {
+		prometheus.IncrementParticipantRtcCanceled(1, p.params.EnableWarp, p.GetClientInfo().GetSdk())
+	} else {
+		prometheus.IncrementParticipantRtcFailure(1, p.params.EnableWarp, p.GetClientInfo().GetSdk())
+	}
+}
+
+func (p *ParticipantImpl) IsConnectionCanceled(closeReason types.ParticipantCloseReason) bool {
+	return closeReason == types.ParticipantCloseReasonJoinFailed ||
+		closeReason == types.ParticipantCloseReasonClientRequestLeave ||
+		closeReason == types.ParticipantCloseReasonDuplicateIdentity ||
+		closeReason == types.ParticipantCloseReasonRoomClosed ||
+		closeReason == types.ParticipantCloseReasonMigrationRequested ||
+		closeReason == types.ParticipantCloseReasonMigrationComplete ||
+		// client closing signal connection too quickly, a quick close could be an indication of client leaving before a timeout
+		// something longer could be clients timing out without sending a leave message and is usually a sign of failed connection
+		(time.Since(p.params.SessionStartTime) < 3*time.Second && closeReason == types.ParticipantCloseReasonSignalSourceClose)
+}
+
 func (p *ParticipantImpl) Close(sendLeave bool, reason types.ParticipantCloseReason, isExpectedToResume bool) error {
 	if p.isClosed.Swap(true) {
 		// already closed
 		return nil
 	}
 
+	p.recordRTCState(reason)
+
+	var sessionDuration time.Duration
+	if activeAt := p.ActiveAt(); !activeAt.IsZero() {
+		sessionDuration = time.Since(activeAt)
+	}
 	p.params.Logger.Infow(
 		"participant closing",
 		"sendLeave", sendLeave,
 		"reason", reason.String(),
 		"isExpectedToResume", isExpectedToResume,
+		"clientInfo", logger.Proto(sutils.ClientInfoWithoutAddress(p.GetClientInfo())),
+		"kind", p.Kind(),
+		"country", p.params.Country,
+		"sessionDuration", sessionDuration,
 	)
 	p.closeReason.Store(reason)
 	p.clearDisconnectTimer()
 	p.clearMigrationTimer()
 
 	if sendLeave {
-		p.sendLeaveRequest(reason, isExpectedToResume, false, false)
+		p.sendLeaveRequest(
+			reason,
+			isExpectedToResume,
+			false, // isExpectedToReconnect
+			false, // sendOnlyIfSupportingLeaveRequestWithAction
+		)
 	}
 
 	if p.supervisor != nil {
 		p.supervisor.Stop()
 	}
 
+	sdk := p.GetClientInfo().GetSdk()
 	p.pendingTracksLock.Lock()
+	if p.IsConnectionCanceled(reason) {
+		for _, pti := range p.pendingTracks {
+			if len(pti.trackInfos) == 0 {
+				continue
+			}
+			prometheus.RecordTrackPublishCancels(pti.trackInfos[0].Type.String(), int32(len(pti.trackInfos)))
+		}
+	} else {
+		// record close time as publish time for non canceled pending tracks,
+		// this will inflate publish time and can signal a node wide issue if
+		// enough participants are closing without publishing tracks.
+		for _, pti := range p.pendingTracks {
+			if len(pti.trackInfos) == 0 {
+				continue
+			}
+			prometheus.RecordTrackPublishFailures(pti.trackInfos[0].Type.String(), len(pti.trackInfos))
+			for _, ti := range pti.trackInfos {
+				prometheus.RecordPubSubOutcome("publish", ti.Type, false, time.Since(pti.createdAt))
+				prometheus.RecordPublishTime(
+					p.params.Country,
+					ti.Source,
+					ti.Type,
+					time.Since(pti.createdAt),
+					sdk,
+					p.Kind(),
+				)
+			}
+		}
+	}
 	p.pendingTracks = make(map[string]*pendingTrackInfo)
 	p.pendingPublishingTracks = make(map[livekit.TrackID]*pendingTrackInfo)
 	p.pendingTracksLock.Unlock()
 
 	p.UpTrackManager.Close(isExpectedToResume)
+	p.UpDataTrackManager.Close()
+
+	p.rpcLock.Lock()
+	clear(p.rpcPendingAcks)
+	for _, handler := range p.rpcPendingResponses {
+		handler.Resolve("", utils.DataChannelRpcErrorFromBuiltInCodes(utils.DataChannelRpcRecipientDisconnected, ""))
+	}
+	p.rpcPendingResponses = make(map[string]*utils.DataChannelRpcPendingResponseHandler)
+	p.rpcLock.Unlock()
 
 	p.updateState(livekit.ParticipantInfo_DISCONNECTED)
 	close(p.disconnected)
@@ -984,20 +1761,25 @@ func (p *ParticipantImpl) Close(sendLeave bool, reason types.ParticipantCloseRea
 	// ensure this is synchronized
 	p.CloseSignalConnection(types.SignallingCloseReasonParticipantClose)
 	p.lock.RLock()
-	onClose := p.onClose
+	onClose := slices.Collect(maps.Values(p.onClose))
 	p.lock.RUnlock()
-	if onClose != nil {
-		onClose(p)
+	for _, cb := range onClose {
+		cb(p)
 	}
+	close(p.closeDone)
 
 	// Close peer connections without blocking participant Close. If peer connections are gathering candidates
 	// Close will block.
 	go func() {
 		p.SubscriptionManager.Close(isExpectedToResume)
 		p.TransportManager.Close()
+
+		p.metricsCollector.Stop()
+		p.metricsReporter.Stop()
 	}()
 
 	p.dataChannelStats.Stop()
+	p.bytesStatsGroup.Stop()
 	return nil
 }
 
@@ -1012,6 +1794,10 @@ func (p *ParticipantImpl) CloseReason() types.ParticipantCloseReason {
 // Negotiate subscriber SDP with client, if force is true, will cancel pending
 // negotiate task and negotiate immediately
 func (p *ParticipantImpl) Negotiate(force bool) {
+	if p.params.UseOneShotSignallingMode {
+		return
+	}
+
 	if p.MigrateState() != types.MigrateStateInit {
 		p.TransportManager.NegotiateSubscriber(force)
 	}
@@ -1028,22 +1814,31 @@ func (p *ParticipantImpl) clearMigrationTimer() {
 
 func (p *ParticipantImpl) setupMigrationTimerLocked() {
 	//
-	// On subscriber peer connection, remote side will try ICE on both
-	// pre- and post-migration ICE candidates as the migrating out
-	// peer connection leaves itself open to enable transition of
-	// media with as less disruption as possible.
+	// The remote side will try ICE on both pre- and post-migration ICE
+	// candidates as the migrating out peer connections leave themselves
+	// open to enable transition of media with as less disruption as possible.
 	//
 	// But, sometimes clients could delay the migration because of
-	// pinging the incorrect ICE candidates. Give the remote some time
-	// to try and succeed. If not, close the subscriber peer connection
-	// and help the remote side to narrow down its ICE candidate pool.
+	// pinging the incorrect ICE candidates, or keep using a pair to this
+	// node as it keeps answering. Give the remote some time to try and
+	// succeed. If not, stop ICE on the publisher peer connection and close
+	// the subscriber peer connection to help the remote side to narrow
+	// down its ICE candidate pool.
 	//
-	p.migrationTimer = time.AfterFunc(migrationWaitDuration, func() {
+	p.migrationTimer = time.AfterFunc(max(p.params.MigrationWaitDuration, migrationWaitDuration), func() {
 		p.clearMigrationTimer()
 
 		if p.IsClosed() || p.IsDisconnected() {
 			return
 		}
+
+		p.pubLogger.Debugw("shutting down publisher ICE to aid migration")
+		p.TransportManager.PublisherShutdownICE()
+
+		if p.params.UseSinglePeerConnection {
+			return
+		}
+
 		p.subLogger.Debugw("closing subscriber peer connection to aid migration")
 
 		//
@@ -1059,6 +1854,10 @@ func (p *ParticipantImpl) setupMigrationTimerLocked() {
 }
 
 func (p *ParticipantImpl) MaybeStartMigration(force bool, onStart func()) bool {
+	if p.IsClosed() || p.params.UseOneShotSignallingMode {
+		return false
+	}
+
 	allTransportConnected := p.TransportManager.HasSubscriberEverConnected()
 	if p.IsPublisher() {
 		allTransportConnected = allTransportConnected && p.TransportManager.HasPublisherEverConnected()
@@ -1071,7 +1870,12 @@ func (p *ParticipantImpl) MaybeStartMigration(force bool, onStart func()) bool {
 		onStart()
 	}
 
-	p.sendLeaveRequest(types.ParticipantCloseReasonMigrationRequested, true, false, true)
+	p.sendLeaveRequest(
+		types.ParticipantCloseReasonMigrationRequested,
+		true,  // isExpectedToResume
+		false, // isExpectedToReconnect
+		true,  // sendOnlyIfSupportingLeaveRequestWithAction
+	)
 	p.CloseSignalConnection(types.SignallingCloseReasonMigration)
 
 	p.clearMigrationTimer()
@@ -1102,8 +1906,9 @@ func (p *ParticipantImpl) SetMigrateState(s types.MigrateState) {
 	}
 
 	p.params.Logger.Debugw("SetMigrateState", "state", s)
+	var migratedTracks []*MediaTrack
 	if s == types.MigrateStateComplete {
-		p.handleMigrateTracks()
+		migratedTracks = p.handleMigrateTracks()
 	}
 	p.migrateState.Store(s)
 	p.dirty.Store(true)
@@ -1113,13 +1918,58 @@ func (p *ParticipantImpl) SetMigrateState(s types.MigrateState) {
 		p.TransportManager.ProcessPendingPublisherOffer()
 
 	case types.MigrateStateComplete:
+		if preState == types.MigrateStateSync {
+			p.params.Logger.Infow("migration complete")
+
+			if p.params.LastPubReliableSeq > 0 {
+				p.reliableDataInfo.migrateInPubDataCache.Store(NewMigrationDataCache(p.params.LastPubReliableSeq, time.Now().Add(migrationWaitContinuousMsgDuration)))
+			}
+		}
 		p.TransportManager.ProcessPendingPublisherDataChannels()
-		p.cacheForwarderState()
+		go p.cacheForwarderState()
 	}
 
-	if onMigrateStateChange := p.getOnMigrateStateChange(); onMigrateStateChange != nil {
-		go onMigrateStateChange(p, s)
-	}
+	go func() {
+		// launch callbacks in goroutine since they could block.
+		// callbacks handle webhooks as well as db persistence
+		for _, t := range migratedTracks {
+			p.handleTrackPublished(t, true, true)
+		}
+
+		if s == types.MigrateStateComplete {
+			// wait for all migrated tracks to be published,
+			// it is possible that synthesized track publish above could
+			// race with actual publish from client and the above synthesized
+			// one could actually be a no-op because the actual publish path is active.
+			//
+			// if the actual publish path has not finished, the migration state change
+			// callback could close the remote participant/tracks before the local track
+			// is fully active.
+			//
+			// that could lead to subscribers unsubscribing due to source
+			// track going away, i. e. in this case, the remote track close would have
+			// notified the subscription manager, the subscription manager would
+			// re-resolve to check if the track is still active and unsubscribe if none
+			// is active, as local track is in the process of completing publish,
+			// the check would have resolved to an empty track leading to unsubscription.
+			go func() {
+				startTime := time.Now()
+				for {
+					if !p.hasPendingMigratedTrack() || p.IsDisconnected() || time.Since(startTime) > 15*time.Second {
+						// a time out just to be safe, but it should not be needed
+						p.migratedTracksPublishedFuse.Break()
+						return
+					}
+
+					time.Sleep(20 * time.Millisecond)
+				}
+			}()
+
+			<-p.migratedTracksPublishedFuse.Watch()
+		}
+
+		p.listener().OnMigrateStateChange(p, s)
+	}()
 }
 
 func (p *ParticipantImpl) MigrateState() types.MigrateState {
@@ -1128,6 +1978,10 @@ func (p *ParticipantImpl) MigrateState() types.MigrateState {
 
 // ICERestart restarts subscriber ICE connections
 func (p *ParticipantImpl) ICERestart(iceConfig *livekit.ICEConfig) {
+	if p.params.UseOneShotSignallingMode {
+		return
+	}
+
 	p.clearDisconnectTimer()
 	p.clearMigrationTimer()
 
@@ -1140,6 +1994,36 @@ func (p *ParticipantImpl) ICERestart(iceConfig *livekit.ICEConfig) {
 	}
 }
 
+// SimulateICEFallback restarts ICE with the config and reports it like a learned fallback, so the rejoin that follows keeps it.
+func (p *ParticipantImpl) SimulateICEFallback(iceConfig *livekit.ICEConfig) {
+	if p.params.UseOneShotSignallingMode {
+		return
+	}
+
+	p.ICERestart(iceConfig)
+
+	// only a transport the node offers stays for the rejoin
+	switch iceConfig.GetPreferenceSubscriber() {
+	case livekit.ICECandidateType_ICT_TCP:
+		if p.params.Config.TCPMuxListener == nil {
+			return
+		}
+	case livekit.ICECandidateType_ICT_TLS:
+		if !p.params.TURNSEnabled {
+			return
+		}
+	default:
+		return
+	}
+
+	p.lock.RLock()
+	onICEConfigChanged := p.onICEConfigChanged
+	p.lock.RUnlock()
+	if onICEConfigChanged != nil {
+		onICEConfigChanged(p, iceConfig)
+	}
+}
+
 func (p *ParticipantImpl) OnICEConfigChanged(f func(participant types.LocalParticipant, iceConfig *livekit.ICEConfig)) {
 	p.lock.Lock()
 	p.onICEConfigChanged = f
@@ -1147,17 +2031,10 @@ func (p *ParticipantImpl) OnICEConfigChanged(f func(participant types.LocalParti
 }
 
 func (p *ParticipantImpl) GetConnectionQuality() *livekit.ConnectionQualityInfo {
-	numTracks := 0
 	minQuality := livekit.ConnectionQuality_EXCELLENT
 	minScore := connectionquality.MaxMOS
-	numUpDrops := 0
-	numDownDrops := 0
-
-	availableTracks := make(map[livekit.TrackID]bool)
 
 	for _, pt := range p.GetPublishedTracks() {
-		numTracks++
-
 		score, quality := pt.(types.LocalMediaTrack).GetConnectionScoreAndQuality()
 		if utils.IsConnectionQualityLower(minQuality, quality) {
 			minQuality = quality
@@ -1165,24 +2042,10 @@ func (p *ParticipantImpl) GetConnectionQuality() *livekit.ConnectionQualityInfo 
 		} else if quality == minQuality && score < minScore {
 			minScore = score
 		}
-
-		p.lock.Lock()
-		trackID := pt.ID()
-		if prevQuality, ok := p.tracksQuality[trackID]; ok {
-			if utils.IsConnectionQualityLower(prevQuality, quality) {
-				numUpDrops++
-			}
-		}
-		p.tracksQuality[trackID] = quality
-		p.lock.Unlock()
-
-		availableTracks[trackID] = true
 	}
 
 	subscribedTracks := p.SubscriptionManager.GetSubscribedTracks()
 	for _, subTrack := range subscribedTracks {
-		numTracks++
-
 		score, quality := subTrack.DownTrack().GetConnectionScoreAndQuality()
 		if utils.IsConnectionQualityLower(minQuality, quality) {
 			minQuality = quality
@@ -1190,34 +2053,20 @@ func (p *ParticipantImpl) GetConnectionQuality() *livekit.ConnectionQualityInfo 
 		} else if quality == minQuality && score < minScore {
 			minScore = score
 		}
-
-		p.lock.Lock()
-		trackID := subTrack.ID()
-		if prevQuality, ok := p.tracksQuality[trackID]; ok {
-			if utils.IsConnectionQualityLower(prevQuality, quality) {
-				numDownDrops++
-			}
-		}
-		p.tracksQuality[trackID] = quality
-		p.lock.Unlock()
-
-		availableTracks[trackID] = true
 	}
 
-	prometheus.RecordQuality(minQuality, minScore, numUpDrops, numDownDrops)
-
-	// remove unavailable tracks from track quality cache
-	p.lock.Lock()
-	for trackID := range p.tracksQuality {
-		if !availableTracks[trackID] {
-			delete(p.tracksQuality, trackID)
-		}
-	}
-	p.lock.Unlock()
+	prometheus.RecordQuality(minQuality, minScore)
 
 	if minQuality == livekit.ConnectionQuality_LOST && !p.ProtocolVersion().SupportsConnectionQualityLost() {
 		minQuality = livekit.ConnectionQuality_POOR
 	}
+
+	p.lock.Lock()
+	if minQuality != p.connectionQuality {
+		p.params.Logger.Debugw("connection quality changed", "from", p.connectionQuality, "to", minQuality)
+	}
+	p.connectionQuality = minQuality
+	p.lock.Unlock()
 
 	return &livekit.ConnectionQualityInfo{
 		ParticipantSid: string(p.ID()),
@@ -1242,6 +2091,10 @@ func (p *ParticipantImpl) CanSubscribe() bool {
 	return p.grants.Load().Video.GetCanSubscribe()
 }
 
+func (p *ParticipantImpl) CanReceiveDataPacket(dp *livekit.DataPacket) bool {
+	return p.params.ReceiveFilter == nil || p.params.ReceiveFilter.CanReceiveDataPacket(p.ClaimGrants(), dp)
+}
+
 func (p *ParticipantImpl) CanPublishData() bool {
 	return p.grants.Load().Video.GetCanPublishData()
 }
@@ -1254,6 +2107,16 @@ func (p *ParticipantImpl) CanSubscribeMetrics() bool {
 	return p.grants.Load().Video.GetCanSubscribeMetrics()
 }
 
+func (p *ParticipantImpl) Verify() bool {
+	state := p.State()
+	isActive := state != livekit.ParticipantInfo_JOINING && state != livekit.ParticipantInfo_JOINED
+	if p.params.UseOneShotSignallingMode {
+		isActive = isActive && p.TransportManager.HasPublisherEverConnected()
+	}
+
+	return isActive
+}
+
 func (p *ParticipantImpl) VerifySubscribeParticipantInfo(pID livekit.ParticipantID, version uint32) {
 	if !p.IsReady() {
 		// we have not sent a JoinResponse yet. metadata would be covered in JoinResponse
@@ -1263,10 +2126,8 @@ func (p *ParticipantImpl) VerifySubscribeParticipantInfo(pID livekit.Participant
 		return
 	}
 
-	if f := p.params.GetParticipantInfo; f != nil {
-		if info := f(pID); info != nil {
-			_ = p.SendParticipantUpdate([]*livekit.ParticipantInfo{info})
-		}
+	if info := p.helper().GetParticipantInfo(pID); info != nil {
+		_ = p.SendParticipantUpdate([]*livekit.ParticipantInfo{info})
 	}
 }
 
@@ -1280,34 +2141,27 @@ func (p *ParticipantImpl) onTrackSubscribed(subTrack types.SubscribedTrack) {
 		if err != nil {
 			return
 		}
-		if p.TransportManager.HasSubscriberEverConnected() {
-			dt := subTrack.DownTrack()
-			dt.SeedState(sfu.DownTrackState{ForwarderState: p.getAndDeleteForwarderState(subTrack.ID())})
-			dt.SetConnected()
+		if p.params.UseOneShotSignallingMode {
+			if p.TransportManager.HasPublisherEverConnected() {
+				dt := subTrack.DownTrack()
+				dt.SeedState(sfu.DownTrackState{ForwarderState: p.getAndDeleteForwarderState(subTrack.ID())})
+				dt.SetConnected()
+			}
+			// ONE-SHOT-SIGNALLING-MODE-TODO: video support should add to publisher PC for congestion control
+		} else {
+			if p.TransportManager.HasSubscriberEverConnected() {
+				dt := subTrack.DownTrack()
+				dt.SeedState(sfu.DownTrackState{ForwarderState: p.getAndDeleteForwarderState(subTrack.ID())})
+				dt.SetConnected()
+			}
+			p.TransportManager.AddSubscribedTrack(subTrack)
 		}
-		p.TransportManager.AddSubscribedTrack(subTrack)
 	})
 }
 
 // onTrackUnsubscribed handles post-processing after a track is unsubscribed
 func (p *ParticipantImpl) onTrackUnsubscribed(subTrack types.SubscribedTrack) {
 	p.TransportManager.RemoveSubscribedTrack(subTrack)
-}
-
-func (p *ParticipantImpl) SubscriptionPermissionUpdate(publisherID livekit.ParticipantID, trackID livekit.TrackID, allowed bool) {
-	p.subLogger.Debugw("sending subscription permission update", "publisherID", publisherID, "trackID", trackID, "allowed", allowed)
-	err := p.writeMessage(&livekit.SignalResponse{
-		Message: &livekit.SignalResponse_SubscriptionPermissionUpdate{
-			SubscriptionPermissionUpdate: &livekit.SubscriptionPermissionUpdate{
-				ParticipantSid: string(publisherID),
-				TrackSid:       string(trackID),
-				Allowed:        allowed,
-			},
-		},
-	})
-	if err != nil {
-		p.subLogger.Errorw("could not send subscription permission update", err)
-	}
 }
 
 func (p *ParticipantImpl) UpdateMediaRTT(rtt uint32) {
@@ -1329,12 +2183,14 @@ func (p *ParticipantImpl) UpdateMediaRTT(rtt uint32) {
 
 // ----------------------------------------------------------
 
+var _ transport.Handler = (*AnyTransportHandler)(nil)
+
 type AnyTransportHandler struct {
 	transport.UnimplementedHandler
 	p *ParticipantImpl
 }
 
-func (h AnyTransportHandler) OnFailed(isShortLived bool) {
+func (h AnyTransportHandler) OnFailed(_isShortLived bool, _ici *types.ICEConnectionInfo) {
 	h.p.onAnyTransportFailed()
 }
 
@@ -1346,14 +2202,22 @@ func (h AnyTransportHandler) OnICECandidate(c *webrtc.ICECandidate, target livek
 	return h.p.onICECandidate(c, target)
 }
 
+func (h AnyTransportHandler) OnSubscribedTrackCodecUnmatched(trackID livekit.TrackID) {
+	h.p.onSubscribedTrackCodecUnmatched(trackID)
+}
+
 // ----------------------------------------------------------
 
 type PublisherTransportHandler struct {
 	AnyTransportHandler
 }
 
-func (h PublisherTransportHandler) OnAnswer(sd webrtc.SessionDescription) error {
-	return h.p.onPublisherAnswer(sd)
+func (h PublisherTransportHandler) OnSetRemoteDescriptionOffer() {
+	h.p.onPublisherSetRemoteDescription()
+}
+
+func (h PublisherTransportHandler) OnAnswer(sd webrtc.SessionDescription, answerId uint32, midToTrackID map[string]string) error {
+	return h.p.onPublisherAnswer(sd, answerId, midToTrackID)
 }
 
 func (h PublisherTransportHandler) OnTrack(track *webrtc.TrackRemote, rtpReceiver *webrtc.RTPReceiver) {
@@ -1364,8 +2228,24 @@ func (h PublisherTransportHandler) OnInitialConnected() {
 	h.p.onPublisherInitialConnected()
 }
 
-func (h PublisherTransportHandler) OnDataPacket(kind livekit.DataPacket_Kind, data []byte) {
-	h.p.onDataMessage(kind, data)
+func (h PublisherTransportHandler) OnDataMessage(kind livekit.DataPacket_Kind, data []byte) {
+	h.p.onReceivedDataMessage(kind, data)
+}
+
+func (h PublisherTransportHandler) OnDataMessageUnlabeled(data []byte) {
+	h.p.onReceivedDataMessageUnlabeled(data)
+}
+
+func (h PublisherTransportHandler) OnDataTrackMessage(data []byte, arrivalTime int64) {
+	h.p.onReceivedDataTrackMessage(data, arrivalTime)
+}
+
+func (h PublisherTransportHandler) OnDataSendError(err error) {
+	h.p.onDataSendError(err)
+}
+
+func (h PublisherTransportHandler) OnUnmatchedMedia(numAudios uint32, numVideos uint32) error {
+	return h.p.sendMediaSectionsRequirement(numAudios, numVideos)
 }
 
 // ----------------------------------------------------------
@@ -1374,8 +2254,8 @@ type SubscriberTransportHandler struct {
 	AnyTransportHandler
 }
 
-func (h SubscriberTransportHandler) OnOffer(sd webrtc.SessionDescription) error {
-	return h.p.onSubscriberOffer(sd)
+func (h SubscriberTransportHandler) OnOffer(sd webrtc.SessionDescription, offerId uint32, midToTrackID map[string]string) error {
+	return h.p.onSubscriberOffer(sd, offerId, midToTrackID)
 }
 
 func (h SubscriberTransportHandler) OnStreamStateChange(update *streamallocator.StreamStateUpdate) error {
@@ -1408,6 +2288,21 @@ func (h PrimaryTransportHandler) OnFullyEstablished() {
 
 // ----------------------------------------------------------
 
+func (p *ParticipantImpl) setupSignalling() {
+	p.signalling = signalling.NewSignalling(signalling.SignallingParams{
+		Logger: p.params.Logger,
+	})
+	p.signalHandler = signalling.NewSignalHandler(signalling.SignalHandlerParams{
+		Logger:      p.params.Logger,
+		Participant: p,
+	})
+	p.signaller = signalling.NewSignallerAsync(signalling.SignallerAsyncParams{
+		Logger:            p.params.Logger,
+		Participant:       p,
+		OnHandshakeOpened: p.flushQueuedUpdates,
+	})
+}
+
 func (p *ParticipantImpl) setupTransportManager() error {
 	p.twcc = twcc.NewTransportWideCCResponder()
 	p.twcc.OnFeedback(func(pkts []rtcp.Packet) {
@@ -1417,7 +2312,7 @@ func (p *ParticipantImpl) setupTransportManager() error {
 	var pth transport.Handler = PublisherTransportHandler{ath}
 	var sth transport.Handler = SubscriberTransportHandler{ath}
 
-	subscriberAsPrimary := p.ProtocolVersion().SubscriberAsPrimary() && p.CanSubscribe()
+	subscriberAsPrimary := !p.params.UseOneShotSignallingMode && (p.ProtocolVersion().SubscriberAsPrimary() && p.CanSubscribe()) && !p.params.UseSinglePeerConnection
 	if subscriberAsPrimary {
 		sth = PrimaryTransportHandler{sth, p}
 	} else {
@@ -1425,31 +2320,39 @@ func (p *ParticipantImpl) setupTransportManager() error {
 	}
 
 	params := TransportManagerParams{
-		Identity: p.params.Identity,
-		SID:      p.params.SID,
 		// primary connection does not change, canSubscribe can change if permission was updated
 		// after the participant has joined
-		SubscriberAsPrimary:          subscriberAsPrimary,
-		Config:                       p.params.Config,
-		Twcc:                         p.twcc,
-		ProtocolVersion:              p.params.ProtocolVersion,
-		CongestionControlConfig:      p.params.CongestionControlConfig,
-		EnabledPublishCodecs:         p.enabledPublishCodecs,
-		EnabledSubscribeCodecs:       p.enabledSubscribeCodecs,
-		SimTracks:                    p.params.SimTracks,
-		ClientInfo:                   p.params.ClientInfo,
-		Migration:                    p.params.Migration,
-		AllowTCPFallback:             p.params.AllowTCPFallback,
-		TCPFallbackRTTThreshold:      p.params.TCPFallbackRTTThreshold,
-		AllowUDPUnstableFallback:     p.params.AllowUDPUnstableFallback,
-		TURNSEnabled:                 p.params.TURNSEnabled,
-		AllowPlayoutDelay:            p.params.PlayoutDelay.GetEnabled(),
-		DataChannelMaxBufferedAmount: p.params.DataChannelMaxBufferedAmount,
-		Logger:                       p.params.Logger.WithComponent(sutils.ComponentTransport),
-		PublisherHandler:             pth,
-		SubscriberHandler:            sth,
-		DataChannelStats:             p.dataChannelStats,
-		DropRemoteICECandidates:      p.params.DropRemoteICECandidates,
+		SubscriberAsPrimary:               subscriberAsPrimary,
+		UseSinglePeerConnection:           p.params.UseSinglePeerConnection,
+		Config:                            p.params.Config,
+		Twcc:                              p.twcc,
+		ProtocolVersion:                   p.params.ProtocolVersion,
+		CongestionControlConfig:           p.params.CongestionControlConfig,
+		EnabledPublishCodecs:              p.enabledPublishCodecs,
+		EnabledSubscribeCodecs:            p.enabledSubscribeCodecs,
+		SimTracks:                         p.params.SimTracks,
+		ClientInfo:                        p.params.ClientInfo,
+		Migration:                         p.params.Migration,
+		AllowTCPFallback:                  p.params.AllowTCPFallback,
+		TCPFallbackRTTThreshold:           p.params.TCPFallbackRTTThreshold,
+		AllowUDPUnstableFallback:          p.params.AllowUDPUnstableFallback,
+		TURNSEnabled:                      p.params.TURNSEnabled,
+		AllowPlayoutDelay:                 p.params.PlayoutDelay.GetEnabled(),
+		DataChannelMaxBufferedAmount:      p.params.DataChannelMaxBufferedAmount,
+		DatachannelSlowThreshold:          p.params.DatachannelSlowThreshold,
+		DatachannelLossyTargetLatency:     p.params.DatachannelLossyTargetLatency,
+		DatachannelDataTrackTargetLatency: p.params.DatachannelDataTrackTargetLatency,
+		Logger:                            p.params.Logger.WithComponent(sutils.ComponentTransport),
+		PublisherHandler:                  pth,
+		SubscriberHandler:                 sth,
+		DataChannelStats:                  p.dataChannelStats,
+		UseOneShotSignallingMode:          p.params.UseOneShotSignallingMode,
+		FireOnTrackBySdp:                  p.params.FireOnTrackBySdp,
+		EnableDataTracks:                  p.params.EnableDataTracks,
+		ExcludeIPv6LocalCandidates:        p.params.ExcludeIPv6LocalCandidates,
+		EnableWarp:                        p.params.EnableWarp,
+		EnableDTLSPQC:                     p.params.EnableDTLSPQC,
+		DisableNominationFollower:         p.params.DisableNominationFollower,
 	}
 	if p.params.SyncStreams && p.params.PlayoutDelay.GetEnabled() && p.params.ClientInfo.isFirefox() {
 		// we will disable playout delay for Firefox if the user is expecting
@@ -1461,7 +2364,7 @@ func (p *ParticipantImpl) setupTransportManager() error {
 		return err
 	}
 
-	tm.OnICEConfigChanged(func(iceConfig *livekit.ICEConfig) {
+	tm.OnICEConfigChanged(func(iceConfig *livekit.ICEConfig, learned bool) {
 		p.lock.Lock()
 		onICEConfigChanged := p.onICEConfigChanged
 
@@ -1476,7 +2379,8 @@ func (p *ParticipantImpl) setupTransportManager() error {
 		}
 		p.lock.Unlock()
 
-		if onICEConfigChanged != nil {
+		// only learned fallbacks are reported, an explicit config comes from the client preference
+		if learned && onICEConfigChanged != nil {
 			onICEConfigChanged(p, iceConfig)
 		}
 	})
@@ -1488,53 +2392,132 @@ func (p *ParticipantImpl) setupTransportManager() error {
 
 func (p *ParticipantImpl) setupUpTrackManager() {
 	p.UpTrackManager = NewUpTrackManager(UpTrackManagerParams{
-		SID:              p.params.SID,
 		Logger:           p.pubLogger,
 		VersionGenerator: p.params.VersionGenerator,
 	})
 
 	p.UpTrackManager.OnPublishedTrackUpdated(func(track types.MediaTrack) {
 		p.dirty.Store(true)
-		if onTrackUpdated := p.getOnTrackUpdated(); onTrackUpdated != nil {
-			onTrackUpdated(p, track)
-		}
+		p.listener().OnTrackUpdated(p, track)
 	})
 
 	p.UpTrackManager.OnUpTrackManagerClose(p.onUpTrackManagerClose)
 }
 
+func (p *ParticipantImpl) setupUpDataTrackManager() {
+	p.UpDataTrackManager = NewUpDataTrackManager(UpDataTrackManagerParams{
+		Logger:      p.pubLogger,
+		Participant: p,
+		LimitConfig: p.params.LimitConfig,
+	})
+}
+
 func (p *ParticipantImpl) setupSubscriptionManager() {
 	p.SubscriptionManager = NewSubscriptionManager(SubscriptionManagerParams{
-		Participant:            p,
-		Logger:                 p.subLogger.WithoutSampler(),
-		TrackResolver:          p.params.TrackResolver,
-		Telemetry:              p.params.Telemetry,
-		OnTrackSubscribed:      p.onTrackSubscribed,
-		OnTrackUnsubscribed:    p.onTrackUnsubscribed,
-		OnSubscriptionError:    p.onSubscriptionError,
-		SubscriptionLimitVideo: p.params.SubscriptionLimitVideo,
-		SubscriptionLimitAudio: p.params.SubscriptionLimitAudio,
+		Participant: p,
+		Logger:      p.subLogger.WithoutSampler(),
+		TrackResolver: func(lp types.LocalParticipant, ti livekit.TrackID) types.MediaResolverResult {
+			return p.helper().ResolveMediaTrack(lp, ti)
+		},
+		DataTrackResolver: func(lp types.LocalParticipant, ti livekit.TrackID) types.DataResolverResult {
+			return p.helper().ResolveDataTrack(lp, ti)
+		},
+		OnTrackSubscribed:        p.onTrackSubscribed,
+		OnTrackUnsubscribed:      p.onTrackUnsubscribed,
+		OnSubscriptionError:      p.onSubscriptionError,
+		SubscriptionLimitVideo:   p.params.SubscriptionLimitVideo,
+		SubscriptionLimitAudio:   p.params.SubscriptionLimitAudio,
+		SubscribePacer:           p.params.SubscribePacer,
+		UseOneShotSignallingMode: p.params.UseOneShotSignallingMode,
+	})
+	p.SubscriptionManager.OnSubscribeStatusChanged(func(publisherID livekit.ParticipantID, subscribed bool) {
+		p.listener().OnSubscribeStatusChanged(p, publisherID, subscribed)
+	})
+}
+
+func (p *ParticipantImpl) MetricsCollectorTimeToCollectMetrics() {
+	publisherRTT, ok := p.TransportManager.GetPublisherRTT()
+	if ok {
+		p.metricsCollector.AddPublisherRTT(p.Identity(), float32(publisherRTT))
+	}
+
+	subscriberRTT, ok := p.TransportManager.GetSubscriberRTT()
+	if ok {
+		p.metricsCollector.AddSubscriberRTT(float32(subscriberRTT))
+	}
+}
+
+func (p *ParticipantImpl) MetricsCollectorBatchReady(mb *livekit.MetricsBatch) {
+	p.listener().OnMetrics(p, &livekit.DataPacket{
+		ParticipantIdentity: string(p.Identity()),
+		Value: &livekit.DataPacket_Metrics{
+			Metrics: mb,
+		},
+	})
+}
+
+func (p *ParticipantImpl) MetricsReporterBatchReady(mb *livekit.MetricsBatch) {
+	dpData, err := proto.Marshal(&livekit.DataPacket{
+		ParticipantIdentity: string(p.Identity()),
+		Value: &livekit.DataPacket_Metrics{
+			Metrics: mb,
+		},
+	})
+	if err != nil {
+		p.params.Logger.Errorw("failed to marshal data packet", err)
+		return
+	}
+
+	p.TransportManager.SendDataMessage(livekit.DataPacket_RELIABLE, dpData)
+}
+
+func (p *ParticipantImpl) setupMetrics() {
+	if !p.params.EnableMetrics {
+		return
+	}
+
+	p.metricTimestamper = metric.NewMetricTimestamper(metric.MetricTimestamperParams{
+		Config: p.params.MetricConfig.Timestamper,
+		Logger: p.params.Logger,
+	})
+	p.metricsCollector = metric.NewMetricsCollector(metric.MetricsCollectorParams{
+		ParticipantIdentity: p.Identity(),
+		Config:              p.params.MetricConfig.Collector,
+		Provider:            p,
+		Logger:              p.params.Logger,
+	})
+	p.metricsReporter = metric.NewMetricsReporter(metric.MetricsReporterParams{
+		ParticipantIdentity: p.Identity(),
+		Config:              p.params.MetricConfig.Reporter,
+		Consumer:            p,
+		Logger:              p.params.Logger,
 	})
 }
 
 func (p *ParticipantImpl) updateState(state livekit.ParticipantInfo_State) {
-	if state == livekit.ParticipantInfo_ACTIVE {
-		t := time.Now()
-		p.lastActiveAt.CompareAndSwap(nil, &t)
-	}
-	oldState := p.state.Swap(state).(livekit.ParticipantInfo_State)
-	if oldState == state {
-		return
+	var oldState livekit.ParticipantInfo_State
+	for {
+		oldState = p.state.Load().(livekit.ParticipantInfo_State)
+		if state <= oldState {
+			p.params.Logger.Debugw("ignoring out of order participant state", "state", state.String())
+			return
+		}
+		if state == livekit.ParticipantInfo_ACTIVE {
+			p.lastActiveAt.CompareAndSwap(nil, pointer.To(time.Now()))
+		}
+		if p.state.CompareAndSwap(oldState, state) {
+			break
+		}
 	}
 
-	if state == livekit.ParticipantInfo_DISCONNECTED && oldState == livekit.ParticipantInfo_ACTIVE {
-		prometheus.RecordSessionDuration(int(p.ProtocolVersion()), time.Since(*p.lastActiveAt.Load()))
-	}
 	p.params.Logger.Debugw("updating participant state", "state", state.String())
 	p.dirty.Store(true)
 
-	if onStateChange := p.getOnStateChange(); onStateChange != nil {
-		go onStateChange(p, state)
+	go p.listener().OnStateChange(p)
+
+	if state == livekit.ParticipantInfo_DISCONNECTED && oldState == livekit.ParticipantInfo_ACTIVE {
+		p.disconnectedAt.Store(pointer.To(time.Now()))
+		prometheus.RecordSessionDuration(p.ProtocolVersion().MetricLabel(), time.Since(*p.lastActiveAt.Load()))
 	}
 }
 
@@ -1551,28 +2534,24 @@ func (p *ParticipantImpl) setIsPublisher(isPublisher bool) {
 
 	// trigger update as well if participant is already fully connected
 	if p.State() == livekit.ParticipantInfo_ACTIVE {
-		p.lock.RLock()
-		onParticipantUpdate := p.onParticipantUpdate
-		p.lock.RUnlock()
-
-		if onParticipantUpdate != nil {
-			onParticipantUpdate(p)
-		}
+		p.listener().OnParticipantUpdate(p)
 	}
 }
 
 // when the server has an offer for participant
-func (p *ParticipantImpl) onSubscriberOffer(offer webrtc.SessionDescription) error {
-	p.subLogger.Debugw("sending offer", "transport", livekit.SignalTarget_SUBSCRIBER, "offer", offer)
-	return p.writeMessage(&livekit.SignalResponse{
-		Message: &livekit.SignalResponse_Offer{
-			Offer: ToProtoSessionDescription(offer),
-		},
-	})
+func (p *ParticipantImpl) onSubscriberOffer(offer webrtc.SessionDescription, offerId uint32, midToTrackID map[string]string) error {
+	p.subLogger.Debugw(
+		"sending offer",
+		"transport", livekit.SignalTarget_SUBSCRIBER,
+		"offer", offer,
+		"offerId", offerId,
+		"midToTrackID", midToTrackID,
+	)
+	return p.sendSdpOffer(offer, offerId, midToTrackID)
 }
 
 func (p *ParticipantImpl) removePublishedTrack(track types.MediaTrack) {
-	p.RemovePublishedTrack(track, false, true)
+	p.RemovePublishedTrack(track, false)
 	if p.ProtocolVersion().SupportsUnpublish() {
 		p.sendTrackUnpublished(track.ID())
 	} else {
@@ -1582,22 +2561,70 @@ func (p *ParticipantImpl) removePublishedTrack(track types.MediaTrack) {
 }
 
 // when a new remoteTrack is created, creates a Track and adds it to room
-func (p *ParticipantImpl) onMediaTrack(track *webrtc.TrackRemote, rtpReceiver *webrtc.RTPReceiver) {
+func (p *ParticipantImpl) onMediaTrack(rtcTrack *webrtc.TrackRemote, rtpReceiver *webrtc.RTPReceiver) {
 	if p.IsDisconnected() {
 		return
 	}
 
-	publishedTrack, isNewTrack := p.mediaTrackReceived(track, rtpReceiver)
+	var codec webrtc.RTPCodecParameters
+	var fromSdp bool
+	if rtcTrack.Kind() == webrtc.RTPCodecTypeVideo && p.params.ClientInfo.FireTrackByRTPPacket() {
+		if rtcTrack.Codec().PayloadType == 0 {
+			go func() {
+				// wait for the first packet to determine the codec
+				bytes := make([]byte, 1500)
+				_, _, err := rtcTrack.Read(bytes)
+				if err != nil {
+					if !errors.Is(err, io.EOF) {
+						p.params.Logger.Warnw(
+							"could not read first packet to determine codec, track will be ignored", err,
+							"trackID", rtcTrack.ID(),
+							"StreamID", rtcTrack.StreamID(),
+						)
+					}
+					return
+				}
+				p.onMediaTrack(rtcTrack, rtpReceiver)
+			}()
+			return
+		}
+		codec = rtcTrack.Codec()
+	} else {
+		// track fired by sdp
+		codecs := rtpReceiver.GetParameters().Codecs
+		if len(codecs) == 0 {
+			p.pubLogger.Errorw(
+				"no negotiated codecs for track, track will be ignored", nil,
+				"trackID", rtcTrack.ID(),
+				"StreamID", rtcTrack.StreamID(),
+			)
+			return
+		}
+		codec = codecs[0]
+		fromSdp = true
+	}
+	p.params.Logger.Debugw(
+		"onMediaTrack",
+		"codec", codec,
+		"payloadType", codec.PayloadType,
+		"fromSdp", fromSdp,
+		"parameters", rtpReceiver.GetParameters(),
+	)
+
+	var track sfu.TrackRemote = sfu.NewTrackRemoteFromSdp(rtcTrack, codec)
+	publishedTrack, isNewTrack, isReceiverAdded, sdpRids := p.mediaTrackReceived(track, rtpReceiver)
 	if publishedTrack == nil {
-		p.pendingTracksLock.Lock()
-		p.pendingRemoteTracks = append(p.pendingRemoteTracks, &pendingRemoteTrack{track: track, receiver: rtpReceiver})
-		p.pendingTracksLock.Unlock()
-		p.pubLogger.Debugw("webrtc Track published but can't find MediaTrack, add to pendingTracks",
+		p.pubLogger.Debugw(
+			"webrtc track published but can't find MediaTrack in pendingTracks",
 			"kind", track.Kind().String(),
 			"webrtcTrackID", track.ID(),
 			"rid", track.RID(),
-			"SSRC", track.SSRC(),
-			"mime", track.Codec().MimeType,
+			"ssrc", track.SSRC(),
+			"rtxSsrc", track.RtxSSRC(),
+			"mime", mime.NormalizeMimeType(codec.MimeType),
+			"isNewTrack", isNewTrack,
+			"isReceiverAdded", isReceiverAdded,
+			"sdpRids", logger.StringSlice(sdpRids[:]),
 		)
 		return
 	}
@@ -1610,23 +2637,33 @@ func (p *ParticipantImpl) onMediaTrack(track *webrtc.TrackRemote, rtpReceiver *w
 		return
 	}
 
+	p.TransportManager.RTPStreamPublished(
+		uint32(track.SSRC()),
+		p.TransportManager.GetPublisherMid(rtpReceiver),
+		track.RID(),
+	)
+
 	p.setIsPublisher(true)
 	p.dirty.Store(true)
 
-	p.pubLogger.Infow("mediaTrack published",
+	p.pubLogger.Infow(
+		"mediaTrack published",
 		"kind", track.Kind().String(),
 		"trackID", publishedTrack.ID(),
 		"webrtcTrackID", track.ID(),
 		"rid", track.RID(),
-		"SSRC", track.SSRC(),
-		"mime", track.Codec().MimeType,
+		"ssrc", track.SSRC(),
+		"rtxSsrc", track.RtxSSRC(),
+		"mime", mime.NormalizeMimeType(codec.MimeType),
 		"trackInfo", logger.Proto(publishedTrack.ToProto()),
+		"fromSdp", fromSdp,
+		"isReceiverAdded", isReceiverAdded,
+		"sdpRids", logger.StringSlice(sdpRids[:]),
 	)
 
 	if !isNewTrack && !publishedTrack.HasPendingCodec() && p.IsReady() {
-		if onTrackUpdated := p.getOnTrackUpdated(); onTrackUpdated != nil {
-			onTrackUpdated(p, publishedTrack)
-		}
+		p.dirty.Store(true)
+		p.listener().OnTrackUpdated(p, publishedTrack)
 	}
 }
 
@@ -1640,7 +2677,7 @@ func (p *ParticipantImpl) handlePendingRemoteTracks() {
 	}
 }
 
-func (p *ParticipantImpl) onDataMessage(kind livekit.DataPacket_Kind, data []byte) {
+func (p *ParticipantImpl) onReceivedDataMessage(kind livekit.DataPacket_Kind, data []byte) {
 	if p.IsDisconnected() || !p.CanPublishData() {
 		return
 	}
@@ -1653,13 +2690,80 @@ func (p *ParticipantImpl) onDataMessage(kind livekit.DataPacket_Kind, data []byt
 		return
 	}
 
+	dp.ParticipantSid = string(p.ID())
+	if kind == livekit.DataPacket_RELIABLE && dp.Sequence > 0 {
+		if p.reliableDataInfo.stopReliableByMigrateOut.Load() {
+			return
+		}
+
+		if migrationCache := p.reliableDataInfo.migrateInPubDataCache.Load(); migrationCache != nil {
+			switch migrationCache.Add(dp, len(data)) {
+			case MigrationDataCacheStateWaiting:
+				// waiting for the reliable sequence to continue from last node
+				return
+
+			case MigrationDataCacheStateTimeout:
+				p.reliableDataInfo.migrateInPubDataCache.Store(nil)
+				// waiting time out, handle all cached messages
+				cachedMsgs := migrationCache.Get()
+				if len(cachedMsgs) == 0 {
+					p.pubLogger.Warnw(
+						"migration data cache timed out, no cached messages received", nil,
+						"lastPubReliableSeq", p.params.LastPubReliableSeq,
+					)
+				} else {
+					p.pubLogger.Warnw(
+						"migration data cache timed out, handling cached messages", nil,
+						"cachedFirstSeq", cachedMsgs[0].Sequence,
+						"cachedLastSeq", cachedMsgs[len(cachedMsgs)-1].Sequence,
+						"cachedNum", len(cachedMsgs),
+						"cachedSize", migrationCache.Size(),
+						"lastPubReliableSeq", p.params.LastPubReliableSeq,
+					)
+				}
+				for _, cachedDp := range cachedMsgs {
+					p.handleReceivedDataMessage(kind, cachedDp)
+				}
+				return
+
+			case MigrationDataCacheStateDone:
+				// see the continuous message, drop the cache
+				p.reliableDataInfo.migrateInPubDataCache.Store(nil)
+			}
+		}
+	}
+
+	p.handleReceivedDataMessage(kind, dp)
+}
+
+func (p *ParticipantImpl) handleReceivedDataMessage(kind livekit.DataPacket_Kind, dp *livekit.DataPacket) {
+	if kind == livekit.DataPacket_RELIABLE && dp.Sequence > 0 {
+		if p.reliableDataInfo.lastPubReliableSeq.Load() >= dp.Sequence {
+			p.params.Logger.Infow(
+				"received out of order reliable data packet",
+				"lastPubReliableSeq", p.reliableDataInfo.lastPubReliableSeq.Load(),
+				"dpSequence", dp.Sequence,
+			)
+			return
+		}
+
+		p.reliableDataInfo.lastPubReliableSeq.Store(dp.Sequence)
+	}
+
 	// trust the channel that it came in as the source of truth
 	dp.Kind = kind
+
+	// An agent may name the participant it is sending on behalf of in either participant_identity
+	// or data_stream_on_behalf_of_identity. Treat the latter as the former when participant_identity
+	// is empty, so it goes through the same checks below; the field itself is always recomputed.
+	if p.IsAgent() && dp.ParticipantIdentity == "" {
+		dp.ParticipantIdentity = dp.DataStreamOnBehalfOfIdentity
+	}
 
 	shouldForwardData := true
 	shouldForwardMetrics := false
 	overrideSenderIdentity := true
-	isPublisher := true
+	sentOnBehalf := false
 	// only forward on user payloads
 	switch payload := dp.Value.(type) {
 	case *livekit.DataPacket_User:
@@ -1671,7 +2775,7 @@ func (p *ParticipantImpl) onDataMessage(kind livekit.DataPacket_Kind, data []byt
 			u.ParticipantSid = ""
 			u.ParticipantIdentity = ""
 		} else {
-			u.ParticipantSid = string(p.params.SID)
+			u.ParticipantSid = string(p.ID())
 			u.ParticipantIdentity = string(p.params.Identity)
 		}
 		if len(dp.DestinationIdentities) != 0 {
@@ -1696,6 +2800,7 @@ func (p *ParticipantImpl) onDataMessage(kind livekit.DataPacket_Kind, data []byt
 		}
 		if p.IsAgent() && dp.ParticipantIdentity != "" && string(p.params.Identity) != dp.ParticipantIdentity {
 			overrideSenderIdentity = false
+			sentOnBehalf = true
 			payload.ChatMessage.Generated = true
 		}
 	case *livekit.DataPacket_Metrics:
@@ -1704,52 +2809,136 @@ func (p *ParticipantImpl) onDataMessage(kind livekit.DataPacket_Kind, data []byt
 		}
 		shouldForwardData = false
 		shouldForwardMetrics = true
-		isPublisher = false
-		// METRICS-TODO-QUESTIONS:
-		// 1. Should this record (and do processing/batching) metrics (i. e. publisher side) rather
-		//    than forwarding and recording/processing/batching at every subscriber (in this case
-		//    subscriber is defined as the other participants pushing this to edge client).
-		// 2. If the above is done, there could be two cadences, publisher side recording/processing/batching
-		//    and pushing it to all subscribers on some cadence and subscribers have their own cadence of
-		//    processing/batching and sending to edge clients.
 		p.metricTimestamper.Process(payload.Metrics)
 	case *livekit.DataPacket_RpcRequest:
 		if payload.RpcRequest == nil {
 			return
 		}
-		p.pubLogger.Infow("received RPC request data packet", "method", payload.RpcRequest.Method, "rpc_request_id", payload.RpcRequest.Id)
+		p.pubLogger.Debugw(
+			"received RPC request",
+			"method", payload.RpcRequest.Method,
+			"rpc_request_id", payload.RpcRequest.Id,
+			"destinationIdentities", dp.DestinationIdentities,
+		)
 	case *livekit.DataPacket_RpcResponse:
 		if payload.RpcResponse == nil {
 			return
+		}
+		p.pubLogger.Debugw(
+			"received RPC response",
+			"rpc_request_id", payload.RpcResponse.RequestId,
+		)
+
+		rpcResponse := payload.RpcResponse
+		switch res := rpcResponse.Value.(type) {
+		case *livekit.RpcResponse_Payload:
+			shouldForwardData = !p.handleIncomingRpcResponse(payload.RpcResponse.GetRequestId(), res.Payload, nil)
+		case *livekit.RpcResponse_Error:
+			shouldForwardData = !p.handleIncomingRpcResponse(payload.RpcResponse.GetRequestId(), "", &utils.DataChannelRpcError{
+				Code:    utils.DataChannelRpcErrorCode(res.Error.GetCode()),
+				Message: res.Error.GetMessage(),
+				Data:    res.Error.GetData(),
+			})
+		default:
+			// Unknown response encoding: still forwarded downstream, logged as a canary.
+			p.pubLogger.Warnw("unhandled RPC response value type", nil, "rpc_request_id", rpcResponse.GetRequestId())
 		}
 	case *livekit.DataPacket_RpcAck:
 		if payload.RpcAck == nil {
 			return
 		}
+		p.pubLogger.Debugw(
+			"received RPC ack",
+			"rpc_request_id", payload.RpcAck.RequestId,
+		)
+
+		shouldForwardData = !p.handleIncomingRpcAck(payload.RpcAck.GetRequestId())
+	case *livekit.DataPacket_StreamHeader:
+		if payload.StreamHeader == nil {
+			return
+		}
+
+		prometheus.RecordDataPacketStream(payload.StreamHeader, len(dp.DestinationIdentities))
+
+		if p.IsAgent() && dp.ParticipantIdentity != "" && string(p.params.Identity) != dp.ParticipantIdentity {
+			switch contentHeader := payload.StreamHeader.ContentHeader.(type) {
+			case *livekit.DataStream_Header_TextHeader:
+				contentHeader.TextHeader.Generated = true
+				overrideSenderIdentity = false
+				sentOnBehalf = true
+			default:
+				overrideSenderIdentity = true
+			}
+		}
+	case *livekit.DataPacket_StreamChunk:
+		if payload.StreamChunk == nil {
+			return
+		}
+	case *livekit.DataPacket_StreamTrailer:
+		if payload.StreamTrailer == nil {
+			return
+		}
+	case *livekit.DataPacket_EncryptedPacket:
+		if payload.EncryptedPacket == nil {
+			return
+		}
+		// The payload can't be inspected, so an agent's encrypted packet sent on another
+		// participant's behalf (e.g. an end-to-end encrypted transcription stream) still has
+		// its identity overwritten with the agent's, and the participant it was sent on
+		// behalf of is recorded below.
+		if p.IsAgent() && dp.ParticipantIdentity != "" && string(p.params.Identity) != dp.ParticipantIdentity {
+			sentOnBehalf = true
+		}
+	case *livekit.DataPacket_Speaker:
+		// speaker updates are sent by the server only
+		return
 	default:
-		p.pubLogger.Warnw("received unsupported data packet", nil, "payload", payload)
+		p.pubLogger.Warnw("received unsupported data packet", nil, "payloadType", fmt.Sprintf("%T", payload))
 	}
 
-	if p.Hidden() {
-		dp.ParticipantIdentity = ""
-	} else if overrideSenderIdentity {
-		dp.ParticipantIdentity = string(p.params.Identity)
+	// The data stream on-behalf-of fields are only ever set by the SFU, so they are cleared
+	// on every packet, replacing anything the client sent (an agent's
+	// data_stream_on_behalf_of_identity was already folded into participant_identity above).
+	// When an agent sends a packet on
+	// behalf of another participant, they record who it was sent on behalf of and who
+	// actually sent it. This is recorded before the identity is overwritten below, which
+	// still happens for encrypted packets.
+	dp.DataStreamOnBehalfOfIdentity = ""
+	dp.DataStreamActualSenderIdentity = ""
+	if sentOnBehalf {
+		dp.DataStreamOnBehalfOfIdentity = dp.ParticipantIdentity
+		if !p.Hidden() {
+			dp.DataStreamActualSenderIdentity = string(p.params.Identity)
+		}
+	}
+
+	// SFU typically asserts the sender's identity. However, agents are able to
+	// publish data on behalf of the participant in case of transcriptions/text streams
+	// in those cases we'd leave the existing identity on the data packet alone.
+	if overrideSenderIdentity {
+		if p.Hidden() {
+			dp.ParticipantIdentity = ""
+		} else {
+			dp.ParticipantIdentity = string(p.params.Identity)
+		}
 	}
 
 	if shouldForwardData {
-		if onDataPacket := p.getOnDataPacket(); onDataPacket != nil {
-			onDataPacket(p, kind, dp)
-		}
+		p.listener().OnDataMessage(p, kind, dp)
 	}
 	if shouldForwardMetrics {
-		if onMetrics := p.getOnMetrics(); onMetrics != nil {
-			onMetrics(p, dp)
-		}
+		p.listener().OnMetrics(p, dp)
+	}
+}
+
+func (p *ParticipantImpl) onReceivedDataMessageUnlabeled(data []byte) {
+	if p.IsDisconnected() || !p.CanPublishData() {
+		return
 	}
 
-	if isPublisher {
-		p.setIsPublisher(true)
-	}
+	p.dataChannelStats.AddBytes(uint64(len(data)), false)
+
+	p.listener().OnDataMessageUnlabeled(p, data)
 }
 
 func (p *ParticipantImpl) onICECandidate(c *webrtc.ICECandidate, target livekit.SignalTarget) error {
@@ -1771,6 +2960,12 @@ func (p *ParticipantImpl) onPublisherInitialConnected() {
 		p.supervisor.SetPublisherPeerConnectionConnected(true)
 	}
 
+	if p.params.UseOneShotSignallingMode || p.params.UseSinglePeerConnection {
+		go p.subscriberRTCPWorker()
+
+		p.setDownTracksConnected()
+	}
+
 	p.pubRTCPQueue.Start()
 }
 
@@ -1786,13 +2981,16 @@ func (p *ParticipantImpl) onPrimaryTransportInitialConnected() {
 		// else, wait for all tracks to be published and publisher peer connection established
 		p.SetMigrateState(types.MigrateStateComplete)
 	}
+
+	if !p.sessionStartRecorded.Swap(true) {
+		prometheus.RecordSessionStartTime(p.ProtocolVersion().MetricLabel(), p.params.EnableWarp, p.GetClientInfo().GetSdk(), time.Since(p.params.SessionStartTime))
+		prometheus.IncrementParticipantRtcSuccess(1, p.params.EnableWarp, p.GetClientInfo().GetSdk())
+	}
+	p.updateState(livekit.ParticipantInfo_ACTIVE)
 }
 
 func (p *ParticipantImpl) onPrimaryTransportFullyEstablished() {
-	if !p.sessionStartRecorded.Swap(true) {
-		prometheus.RecordSessionStartTime(int(p.ProtocolVersion()), time.Since(p.params.SessionStartTime))
-	}
-	p.updateState(livekit.ParticipantInfo_ACTIVE)
+	p.replayJoiningReliableMessages()
 }
 
 func (p *ParticipantImpl) clearDisconnectTimer() {
@@ -1804,28 +3002,71 @@ func (p *ParticipantImpl) clearDisconnectTimer() {
 	p.lock.Unlock()
 }
 
-func (p *ParticipantImpl) setupDisconnectTimer() {
-	p.clearDisconnectTimer()
+func (p *ParticipantImpl) setupDisconnectTimer(
+	cleanupDuration time.Duration,
+	migrationWaitMax time.Duration,
+	expire func(),
+) {
+	// the longest wait counts from the first failure, not from the first check
+	migrationWaitDeadline := time.Now().Add(migrationWaitMax)
 
 	p.lock.Lock()
-	p.disconnectTimer = time.AfterFunc(disconnectCleanupDuration, func() {
-		p.clearDisconnectTimer()
-
+	// a running timer keeps its longest wait and its expiry
+	if p.disconnectTimer != nil {
+		p.lock.Unlock()
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(cleanupDuration, func() {
 		if p.IsClosed() || p.IsDisconnected() {
+			p.clearDisconnectTimer()
 			return
 		}
-		_ = p.Close(true, types.ParticipantCloseReasonPeerConnectionDisconnected, false)
+
+		// a completed migration closes the participant
+		wait := p.helper().IsMigratingOut(p) && time.Now().Before(migrationWaitDeadline)
+
+		p.lock.Lock()
+		// a timer cleared during the check above stays cleared
+		if p.disconnectTimer != timer {
+			p.lock.Unlock()
+			return
+		}
+		if wait {
+			timer.Reset(cleanupDuration)
+			p.lock.Unlock()
+			return
+		}
+		p.disconnectTimer = nil
+		p.lock.Unlock()
+
+		expire()
 	})
+	p.disconnectTimer = timer
 	p.lock.Unlock()
 }
 
 func (p *ParticipantImpl) onAnyTransportFailed() {
-	// clients support resuming of connections when websocket becomes disconnected
-	p.sendLeaveRequest(types.ParticipantCloseReasonPeerConnectionDisconnected, true, false, true)
+	if p.params.UseOneShotSignallingMode {
+		// as there is no way to notify participant, close the participant on transport failure
+		_ = p.Close(false, types.ParticipantCloseReasonPeerConnectionDisconnected, false)
+		return
+	}
+
+	p.sendLeaveRequest(
+		types.ParticipantCloseReasonPeerConnectionDisconnected,
+		true,  // isExpectedToResume
+		false, // isExpectedToReconnect
+		true,  // sendOnlyIfSupportingLeaveRequestWithAction
+	)
+
+	// clients support resuming of connections when signalling becomes disconnected
 	p.CloseSignalConnection(types.SignallingCloseReasonTransportFailure)
 
 	// detect when participant has actually left.
-	p.setupDisconnectTimer()
+	p.setupDisconnectTimer(disconnectCleanupDuration, disconnectMigrationWaitMax, func() {
+		_ = p.Close(true, types.ParticipantCloseReasonPeerConnectionDisconnected, false)
+	})
 }
 
 // subscriberRTCPWorker sends SenderReports periodically when the participant is subscribed to
@@ -1912,11 +3153,7 @@ func (p *ParticipantImpl) onStreamStateChange(update *streamallocator.StreamStat
 		})
 	}
 
-	return p.writeMessage(&livekit.SignalResponse{
-		Message: &livekit.SignalResponse_StreamStateUpdate{
-			StreamStateUpdate: streamStateUpdate,
-		},
-	})
+	return p.sendStreamStateUpdate(streamStateUpdate)
 }
 
 func (p *ParticipantImpl) onSubscribedMaxQualityChange(
@@ -1939,15 +3176,14 @@ func (p *ParticipantImpl) onSubscribedMaxQualityChange(
 			Sid:  trackInfo.Sid,
 			Type: trackInfo.Type,
 		}
-		for _, layer := range trackInfo.Layers {
+		for _, layer := range buffer.GetVideoLayersForMimeType(maxSubscribedQuality.CodecMime, trackInfo) {
 			if layer.Quality == maxSubscribedQuality.Quality {
 				ti.Width = layer.Width
 				ti.Height = layer.Height
 				break
 			}
 		}
-		p.params.Telemetry.TrackMaxSubscribedVideoQuality(
-			context.Background(),
+		p.GetTelemetryListener().OnTrackMaxSubscribedVideoQuality(
 			p.ID(),
 			ti,
 			maxSubscribedQuality.CodecMime,
@@ -1957,7 +3193,7 @@ func (p *ParticipantImpl) onSubscribedMaxQualityChange(
 
 	// normalize the codec name
 	for _, subscribedQuality := range subscribedQualities {
-		subscribedQuality.Codec = strings.ToLower(strings.TrimPrefix(subscribedQuality.Codec, "video/"))
+		subscribedQuality.Codec = strings.ToLower(strings.TrimPrefix(subscribedQuality.Codec, mime.MimeTypePrefixVideo))
 	}
 
 	subscribedQualityUpdate := &livekit.SubscribedQualityUpdate{
@@ -1972,44 +3208,272 @@ func (p *ParticipantImpl) onSubscribedMaxQualityChange(
 		"qualities", subscribedQualities,
 		"max", maxSubscribedQualities,
 	)
-	return p.writeMessage(&livekit.SignalResponse{
-		Message: &livekit.SignalResponse_SubscribedQualityUpdate{
-			SubscribedQualityUpdate: subscribedQualityUpdate,
-		},
+	return p.sendSubscribedQualityUpdate(subscribedQualityUpdate)
+}
+
+func (p *ParticipantImpl) onSubscribedAudioCodecChange(
+	trackID livekit.TrackID,
+	codecs []*livekit.SubscribedAudioCodec,
+) error {
+	if p.params.DisableDynacast {
+		return nil
+	}
+
+	if len(codecs) == 0 {
+		return nil
+	}
+
+	// normalize the codec name
+	for _, codec := range codecs {
+		codec.Codec = strings.ToLower(strings.TrimPrefix(codec.Codec, mime.MimeTypePrefixAudio))
+	}
+
+	subscribedAudioCodecUpdate := &livekit.SubscribedAudioCodecUpdate{
+		TrackSid:              string(trackID),
+		SubscribedAudioCodecs: codecs,
+	}
+	p.pubLogger.Debugw(
+		"sending subscribed audio codec update",
+		"trackID", trackID,
+		"update", logger.Proto(subscribedAudioCodecUpdate),
+	)
+	return p.sendSubscribedAudioCodecUpdate(subscribedAudioCodecUpdate)
+}
+
+func (p *ParticipantImpl) onDataTrackDemandChange(pubHandle uint32, hasSubscribers bool) error {
+	if p.params.DisableDynacast || p.params.DisableDataTrackDynacast {
+		return nil
+	}
+
+	return p.sendDataTrackDemandUpdate(&livekit.DataTrackDemandUpdate{
+		PubHandle:      pubHandle,
+		HasSubscribers: hasSubscribers,
 	})
 }
 
-func (p *ParticipantImpl) addPendingTrackLocked(req *livekit.AddTrackRequest) *livekit.TrackInfo {
+// releasePendingTrackLocked drops every pending entry of a track whose media never arrived,
+// so it stops counting against cMaxPendingTracks. Must be called with pendingTracksLock held.
+func (p *ParticipantImpl) releasePendingTrackLocked(trackID livekit.TrackID, extraCids ...string) {
+	var (
+		released     *livekit.TrackInfo
+		releasedCids = slices.Clone(extraCids)
+	)
+	for cid, pti := range p.pendingTracks {
+		remaining := pti.trackInfos[:0]
+		for _, ti := range pti.trackInfos {
+			if livekit.TrackID(ti.Sid) == trackID {
+				released = ti
+				releasedCids = append(releasedCids, cid)
+				for _, c := range ti.Codecs {
+					releasedCids = append(releasedCids, c.Cid, c.SdpCid)
+				}
+				continue
+			}
+			remaining = append(remaining, ti)
+		}
+		pti.trackInfos = remaining
+		if len(pti.trackInfos) == 0 {
+			delete(p.pendingTracks, cid)
+		}
+	}
+	if released == nil {
+		return
+	}
+	p.addReleasedTrackCidsLocked(releasedCids)
+
+	p.pubLogger.Infow(
+		"releasing pending track that never received media",
+		"trackID", trackID,
+		"trackInfo", logger.Proto(released),
+		"numPendingTracks", len(p.pendingTracks),
+	)
+	if p.supervisor != nil {
+		p.supervisor.RemovePublication(trackID)
+	}
+	if p.ProtocolVersion().SupportsUnpublish() {
+		p.sendTrackUnpublished(trackID)
+	} else {
+		p.sendTrackMuted(trackID, true)
+	}
+}
+
+// releasePendingTrackOnUnknownCodecLocked releases a pending track whose media arrived in a codec that
+// its track info does not list, as it could never be forwarded. Must be called with pendingTracksLock held.
+func (p *ParticipantImpl) releasePendingTrackOnUnknownCodecLocked(signalCid string, ti *livekit.TrackInfo, webrtcTrackID string, mimeType string) bool {
+	if codecPriority(ti, mimeType) >= 0 {
+		return false
+	}
+	// a replacement queued on the cid shares the track id, releasing would drop it too
+	pti := p.pendingTracks[signalCid]
+	if pti != nil && len(pti.trackInfos) > 1 {
+		p.pubLogger.Warnw(
+			"not releasing pending track with a queued replacement, received codec is not in track info", nil,
+			"trackID", ti.Sid,
+			"mime", mimeType,
+			"trackInfo", logger.Proto(ti),
+		)
+		return false
+	}
+
+	p.pubLogger.Warnw(
+		"releasing pending track, received codec is not in track info", nil,
+		"trackID", ti.Sid,
+		"webrtcTrackID", webrtcTrackID,
+		"mime", mimeType,
+		"trackInfo", logger.Proto(ti),
+	)
+	prometheus.RecordTrackPublishFailures(ti.Type.String(), 1)
+	if pti != nil {
+		prometheus.RecordPubSubOutcome("publish", ti.Type, false, time.Since(pti.createdAt))
+	}
+	// later layers of this webrtc track must not claim another pending track, a new request
+	// for the track clears the webrtc track id along with its other cids
+	p.releasePendingTrackLocked(livekit.TrackID(ti.Sid), webrtcTrackID)
+	return true
+}
+
+// must be called with pendingTracksLock held
+func (p *ParticipantImpl) addReleasedTrackCidsLocked(cids []string) {
+	cids = slices.DeleteFunc(cids, func(cid string) bool { return cid == "" })
+	slices.Sort(cids)
+	cids = slices.Compact(cids)
+	if len(cids) == 0 {
+		return
+	}
+	p.releasedTrackCids = append(p.releasedTrackCids, cids)
+	if len(p.releasedTrackCids) > cMaxReleasedTracks {
+		p.releasedTrackCids = p.releasedTrackCids[1:]
+	}
+}
+
+// must be called with pendingTracksLock held
+func (p *ParticipantImpl) isReleasedTrackCidLocked(cid string) bool {
+	for _, cids := range p.releasedTrackCids {
+		if slices.Contains(cids, cid) {
+			return true
+		}
+	}
+	return false
+}
+
+// clearReleasedTrackCidsLocked drops every released track that shares a client id with
+// this request. A client re-adding a released track intends to publish on it again, so all
+// of its ids are cleared, including an SDP id a reused transceiver keeps.
+// Must be called with pendingTracksLock held.
+func (p *ParticipantImpl) clearReleasedTrackCidsLocked(req *livekit.AddTrackRequest) {
+	p.releasedTrackCids = slices.DeleteFunc(p.releasedTrackCids, func(cids []string) bool {
+		if slices.Contains(cids, req.Cid) {
+			return true
+		}
+		for _, sc := range req.SimulcastCodecs {
+			if sc.Cid != "" && slices.Contains(cids, sc.Cid) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func (p *ParticipantImpl) addPendingTrack(req *livekit.AddTrackRequest) *livekit.TrackInfo {
+	// spatial layer, rid and ssrcs are set by the server from SDP/RTP, never taken from the client
+	clearServerOwnedFields := func(layers []*livekit.VideoLayer) {
+		for _, layer := range layers {
+			layer.SpatialLayer, layer.Rid, layer.Ssrc, layer.RepairSsrc = 0, "", 0, 0
+		}
+	}
+	clearServerOwnedFields(req.Layers)
+	for _, codec := range req.SimulcastCodecs {
+		clearServerOwnedFields(codec.Layers)
+	}
+
+	p.pendingTracksLock.Lock()
 	if req.Sid != "" {
 		track := p.GetPublishedTrack(livekit.TrackID(req.Sid))
 		if track == nil {
 			p.pubLogger.Infow("could not find existing track for multi-codec simulcast", "trackID", req.Sid)
+			p.sendRequestResponse(&livekit.RequestResponse{
+				Reason: livekit.RequestResponse_NOT_FOUND,
+				Request: &livekit.RequestResponse_AddTrack{
+					AddTrack: proto.CloneOf(req),
+				},
+			})
+			p.pendingTracksLock.Unlock()
 			return nil
 		}
 
-		track.(*MediaTrack).UpdateCodecCid(req.SimulcastCodecs)
+		track.(*MediaTrack).UpdateCodecInfo(req.SimulcastCodecs)
 		ti := track.ToProto()
+		p.pendingTracksLock.Unlock()
 		return ti
 	}
 
-	ti := &livekit.TrackInfo{
-		Type:       req.Type,
-		Name:       req.Name,
-		Width:      req.Width,
-		Height:     req.Height,
-		Muted:      req.Muted,
-		DisableDtx: req.DisableDtx,
-		Source:     req.Source,
-		Layers:     req.Layers,
-		DisableRed: req.DisableRed,
-		Stereo:     req.Stereo,
-		Encryption: req.Encryption,
-		Stream:     req.Stream,
+	if len(p.pendingTracks) >= cMaxPendingTracks && p.supervisor != nil {
+		// a client can abandon a publish without any signal the server acts on,
+		// so before rejecting, release pending tracks the supervisor reports as timed out
+		for _, trackID := range p.supervisor.TimedOutPublications() {
+			p.releasePendingTrackLocked(trackID)
+		}
 	}
-	if req.Stereo {
+
+	if len(p.pendingTracks) >= cMaxPendingTracks {
+		p.pubLogger.Infow("too many pending tracks, rejecting new track", "numPendingTracks", len(p.pendingTracks))
+		p.sendRequestResponse(&livekit.RequestResponse{
+			Reason:  livekit.RequestResponse_LIMIT_EXCEEDED,
+			Message: fmt.Sprintf("too many pending tracks, rejecting new track, numPendingTracks: %d", len(p.pendingTracks)),
+			Request: &livekit.RequestResponse_AddTrack{
+				AddTrack: proto.CloneOf(req),
+			},
+		})
+		p.pendingTracksLock.Unlock()
+		return nil
+	}
+
+	p.clearReleasedTrackCidsLocked(req)
+
+	backupCodecPolicy := req.BackupCodecPolicy
+
+	// enable simulcast codec for audio by default
+	if (backupCodecPolicy != livekit.BackupCodecPolicy_REGRESSION && req.Type == livekit.TrackType_AUDIO) ||
+		(backupCodecPolicy != livekit.BackupCodecPolicy_SIMULCAST && p.params.DisableCodecRegression) {
+		backupCodecPolicy = livekit.BackupCodecPolicy_SIMULCAST
+	}
+
+	cloneLayers := func(layers []*livekit.VideoLayer) []*livekit.VideoLayer {
+		if len(layers) == 0 {
+			return nil
+		}
+
+		clonedLayers := make([]*livekit.VideoLayer, 0, len(layers))
+		for _, l := range layers {
+			clonedLayers = append(clonedLayers, proto.CloneOf(l))
+		}
+		slices.SortFunc(clonedLayers, func(i, j *livekit.VideoLayer) int {
+			return int(i.Quality) - int(j.Quality)
+		})
+		return clonedLayers
+	}
+
+	ti := &livekit.TrackInfo{
+		Type:                  req.Type,
+		Name:                  req.Name,
+		Width:                 req.Width,
+		Height:                req.Height,
+		Muted:                 req.Muted,
+		DisableDtx:            req.DisableDtx,
+		Source:                req.Source,
+		Layers:                cloneLayers(req.Layers),
+		DisableRed:            req.DisableRed,
+		Stereo:                req.Stereo,
+		Encryption:            req.Encryption,
+		Stream:                req.Stream,
+		BackupCodecPolicy:     backupCodecPolicy,
+		AudioFeatures:         sutils.DedupeSlice(req.AudioFeatures),
+		PacketTrailerFeatures: sutils.DedupeSlice(req.PacketTrailerFeatures),
+	}
+	if req.Stereo && !slices.Contains(ti.AudioFeatures, livekit.AudioTrackFeature_TF_STEREO) {
 		ti.AudioFeatures = append(ti.AudioFeatures, livekit.AudioTrackFeature_TF_STEREO)
 	}
-	if req.DisableDtx {
+	if req.DisableDtx && !slices.Contains(ti.AudioFeatures, livekit.AudioTrackFeature_TF_NO_DTX) {
 		ti.AudioFeatures = append(ti.AudioFeatures, livekit.AudioTrackFeature_TF_NO_DTX)
 	}
 	if ti.Stream == "" {
@@ -2018,69 +3482,197 @@ func (p *ParticipantImpl) addPendingTrackLocked(req *livekit.AddTrackRequest) *l
 	p.setTrackID(req.Cid, ti)
 
 	if len(req.SimulcastCodecs) == 0 {
-		if req.Type == livekit.TrackType_VIDEO {
-			// clients not supporting simulcast codecs, synthesise a codec
-			ti.Codecs = append(ti.Codecs, &livekit.SimulcastCodecInfo{
-				Cid:    req.Cid,
-				Layers: req.Layers,
-			})
+		// clients not supporting simulcast codecs, synthesise a codec
+		videoLayerMode := livekit.VideoLayer_ONE_SPATIAL_LAYER_PER_STREAM
+		if p.params.ClientInfo.isOBS() {
+			videoLayerMode = livekit.VideoLayer_ONE_SPATIAL_LAYER_PER_STREAM_INCOMPLETE_RTCP_SR
 		}
+		ti.Codecs = append(ti.Codecs, &livekit.SimulcastCodecInfo{
+			Cid:            req.Cid,
+			Layers:         cloneLayers(req.Layers),
+			VideoLayerMode: videoLayerMode,
+		})
 	} else {
 		seenCodecs := make(map[string]struct{})
 		for _, codec := range req.SimulcastCodecs {
-			mime := codec.Codec
-			if req.Type == livekit.TrackType_VIDEO {
-				if !strings.HasPrefix(mime, "video/") {
-					mime = "video/" + mime
+			if codec.Codec == "" {
+				p.pubLogger.Warnw(
+					"simulcast codec without mime type", nil,
+					"trackID", ti.Sid,
+					"track", logger.ProtoWithLimit(ti, limits.MaxLoggedProtoBytes),
+					"addTrackRequest", logger.ProtoWithLimit(req, limits.MaxLoggedProtoBytes),
+				)
+			}
+
+			mimeType := codec.Codec
+			videoLayerMode := codec.VideoLayerMode
+			switch req.Type {
+			case livekit.TrackType_VIDEO:
+				if !mime.IsMimeTypeStringVideo(mimeType) {
+					mimeType = mime.MimeTypePrefixVideo + mimeType
 				}
-				if !IsCodecEnabled(p.enabledPublishCodecs, webrtc.RTPCodecCapability{MimeType: mime}) {
+				if !IsCodecEnabled(p.enabledPublishCodecs, webrtc.RTPCodecCapability{MimeType: mimeType}) {
 					altCodec := selectAlternativeVideoCodec(p.enabledPublishCodecs)
-					p.pubLogger.Infow("falling back to alternative codec",
-						"codec", mime,
+					p.pubLogger.Infow(
+						"falling back to alternative video codec",
+						"codec", mimeType,
 						"altCodec", altCodec,
+						"enabledPublishCodecs", logger.ProtoSlice(p.enabledPublishCodecs),
 						"trackID", ti.Sid,
 					)
 					// select an alternative MIME type that's generally supported
-					mime = altCodec
+					mimeType = altCodec
 				}
-			} else if req.Type == livekit.TrackType_AUDIO && !strings.HasPrefix(mime, "audio/") {
-				mime = "audio/" + mime
+				serverVideoLayerMode := livekit.VideoLayer_ONE_SPATIAL_LAYER_PER_STREAM
+				if mime.IsMimeTypeStringSVCCapable(mimeType) {
+					serverVideoLayerMode = livekit.VideoLayer_MULTIPLE_SPATIAL_LAYERS_PER_STREAM
+				} else if p.params.ClientInfo.isOBS() {
+					serverVideoLayerMode = livekit.VideoLayer_ONE_SPATIAL_LAYER_PER_STREAM_INCOMPLETE_RTCP_SR
+				}
+				if videoLayerMode == livekit.VideoLayer_MODE_UNUSED {
+					videoLayerMode = serverVideoLayerMode
+				} else if videoLayerMode != serverVideoLayerMode {
+					p.pubLogger.Warnw(
+						"client video layer mode differs from server determined mode, using client mode", nil,
+						"codec", mimeType,
+						"clientVideoLayerMode", videoLayerMode,
+						"serverVideoLayerMode", serverVideoLayerMode,
+						"trackID", ti.Sid,
+					)
+				}
+
+			case livekit.TrackType_AUDIO:
+				if !mime.IsMimeTypeStringAudio(mimeType) {
+					mimeType = mime.MimeTypePrefixAudio + mimeType
+				}
+				if !IsCodecEnabled(p.enabledPublishCodecs, webrtc.RTPCodecCapability{MimeType: mimeType}) {
+					altCodec := selectAlternativeAudioCodec(p.enabledPublishCodecs)
+					p.pubLogger.Infow(
+						"falling back to alternative audio codec",
+						"codec", mimeType,
+						"altCodec", altCodec,
+						"enabledPublishCodecs", logger.ProtoSlice(p.enabledPublishCodecs),
+						"trackID", ti.Sid,
+					)
+					// select an alternative MIME type that's generally supported
+					mimeType = altCodec
+				}
 			}
 
-			if _, ok := seenCodecs[mime]; ok || mime == "" {
+			if _, ok := seenCodecs[mimeType]; ok || mimeType == "" {
 				continue
 			}
-			seenCodecs[mime] = struct{}{}
+			seenCodecs[mimeType] = struct{}{}
 
-			clonedLayers := make([]*livekit.VideoLayer, 0, len(req.Layers))
-			for _, l := range req.Layers {
-				clonedLayers = append(clonedLayers, utils.CloneProto(l))
-			}
 			ti.Codecs = append(ti.Codecs, &livekit.SimulcastCodecInfo{
-				MimeType: mime,
-				Cid:      codec.Cid,
-				Layers:   clonedLayers,
+				MimeType:       mimeType,
+				Cid:            codec.Cid,
+				VideoLayerMode: videoLayerMode,
 			})
+		}
+
+		// set up layers with codec specific layers,
+		// fall back to common layers if codec specific layer is not available
+		for idx, codec := range ti.Codecs {
+			found := false
+			for _, simulcastCodec := range req.SimulcastCodecs {
+				if mime.GetMimeTypeCodec(codec.MimeType) != mime.NormalizeMimeTypeCodec(simulcastCodec.Codec) {
+					continue
+				}
+
+				if len(simulcastCodec.Layers) != 0 {
+					codec.Layers = cloneLayers(simulcastCodec.Layers)
+				} else {
+					codec.Layers = cloneLayers(req.Layers)
+				}
+				found = true
+				break
+			}
+
+			if !found {
+				// could happen if an alternate codec is selected and that is not in the simulcast codecs list
+				codec.Layers = cloneLayers(req.Layers)
+			}
+
+			// populate simulcast flag for compatibility, true if primary codec is not SVC and has multiple layers
+			if idx == 0 && codec.VideoLayerMode != livekit.VideoLayer_MULTIPLE_SPATIAL_LAYERS_PER_STREAM && len(codec.Layers) > 1 {
+				ti.Simulcast = true
+			}
 		}
 	}
 
-	p.params.Telemetry.TrackPublishRequested(context.Background(), p.ID(), p.Identity(), ti)
+	if p.getPublishedTrackBySignalCid(req.Cid) != nil || p.getPublishedTrackBySdpCid(req.Cid) != nil || p.pendingTracks[req.Cid] != nil {
+		if p.pendingTracks[req.Cid] == nil {
+			pti := &pendingTrackInfo{
+				trackInfos: []*livekit.TrackInfo{ti},
+				createdAt:  time.Now(),
+				queued:     true,
+			}
+			if ti.Type == livekit.TrackType_VIDEO {
+				pti.sdpRids = buffer.DefaultVideoLayersRid // could get updated from SDP
+			}
+			p.pendingTracks[req.Cid] = pti
+		} else {
+			if len(p.pendingTracks[req.Cid].trackInfos) >= cMaxPendingQueuedTracks {
+				p.pubLogger.Infow("too many pending queued tracks, rejecting new track", "trackID", ti.Sid, "numPendingTracksQueued", len(p.pendingTracks[req.Cid].trackInfos))
+				p.sendRequestResponse(&livekit.RequestResponse{
+					Reason:  livekit.RequestResponse_LIMIT_EXCEEDED,
+					Message: fmt.Sprintf("too many pending queued tracks, rejecting new track, numPendingTracksQueued: %d", len(p.pendingTracks[req.Cid].trackInfos)),
+					Request: &livekit.RequestResponse_AddTrack{
+						AddTrack: proto.CloneOf(req),
+					},
+				})
+				p.pendingTracksLock.Unlock()
+				return nil
+			}
+
+			p.pendingTracks[req.Cid].trackInfos = append(p.pendingTracks[req.Cid].trackInfos, ti)
+		}
+		p.pubLogger.Infow(
+			"pending track queued",
+			"trackID", ti.Sid,
+			"request", logger.Proto(req),
+			"pendingTrack", p.pendingTracks[req.Cid],
+		)
+		p.sendRequestResponse(&livekit.RequestResponse{
+			Reason: livekit.RequestResponse_QUEUED,
+			Request: &livekit.RequestResponse_AddTrack{
+				AddTrack: proto.CloneOf(req),
+			},
+		})
+
+		if p.supervisor != nil {
+			p.supervisor.AddPublication(livekit.TrackID(ti.Sid))
+			p.supervisor.SetPublicationMute(livekit.TrackID(ti.Sid), ti.Muted)
+		}
+		p.pendingTracksLock.Unlock()
+
+		p.GetTelemetryListener().OnTrackPublishRequested(p.ID(), p.Identity(), proto.CloneOf(ti), true)
+		return nil
+	}
+
+	pti := &pendingTrackInfo{
+		trackInfos: []*livekit.TrackInfo{ti},
+		createdAt:  time.Now(),
+	}
+	if ti.Type == livekit.TrackType_VIDEO {
+		pti.sdpRids = buffer.DefaultVideoLayersRid // could get updated from SDP
+	}
+	p.pendingTracks[req.Cid] = pti
+	p.pubLogger.Debugw(
+		"pending track added",
+		"trackID", ti.Sid,
+		"request", logger.Proto(req),
+		"pendingTrack", p.pendingTracks[req.Cid],
+	)
+
 	if p.supervisor != nil {
 		p.supervisor.AddPublication(livekit.TrackID(ti.Sid))
 		p.supervisor.SetPublicationMute(livekit.TrackID(ti.Sid), ti.Muted)
 	}
-	if p.getPublishedTrackBySignalCid(req.Cid) != nil || p.getPublishedTrackBySdpCid(req.Cid) != nil || p.pendingTracks[req.Cid] != nil {
-		if p.pendingTracks[req.Cid] == nil {
-			p.pendingTracks[req.Cid] = &pendingTrackInfo{trackInfos: []*livekit.TrackInfo{ti}, createdAt: time.Now(), queued: true}
-		} else {
-			p.pendingTracks[req.Cid].trackInfos = append(p.pendingTracks[req.Cid].trackInfos, ti)
-		}
-		p.pubLogger.Infow("pending track queued", "trackID", ti.Sid, "track", logger.Proto(ti), "request", logger.Proto(req))
-		return nil
-	}
+	p.pendingTracksLock.Unlock()
 
-	p.pendingTracks[req.Cid] = &pendingTrackInfo{trackInfos: []*livekit.TrackInfo{ti}, createdAt: time.Now()}
-	p.pubLogger.Debugw("pending track added", "trackID", ti.Sid, "track", logger.Proto(ti), "request", logger.Proto(req))
+	p.GetTelemetryListener().OnTrackPublishRequested(p.ID(), p.Identity(), proto.CloneOf(ti), true)
 	return ti
 }
 
@@ -2097,74 +3689,91 @@ func (p *ParticipantImpl) GetPendingTrack(trackID livekit.TrackID) *livekit.Trac
 	return nil
 }
 
+func (p *ParticipantImpl) HasICEConnected() bool {
+	return p.TransportManager.HasSubscriberICEEverConnected() || p.TransportManager.HasPublisherICEEverConnected()
+}
+
 func (p *ParticipantImpl) HasConnected() bool {
 	return p.TransportManager.HasSubscriberEverConnected() || p.TransportManager.HasPublisherEverConnected()
 }
 
-func (p *ParticipantImpl) sendTrackPublished(cid string, ti *livekit.TrackInfo) {
-	p.pubLogger.Debugw("sending track published", "cid", cid, "trackInfo", logger.Proto(ti))
-	_ = p.writeMessage(&livekit.SignalResponse{
-		Message: &livekit.SignalResponse_TrackPublished{
-			TrackPublished: &livekit.TrackPublishedResponse{
-				Cid:   cid,
-				Track: ti,
-			},
-		},
-	})
-}
-
-func (p *ParticipantImpl) SetTrackMuted(trackID livekit.TrackID, muted bool, fromAdmin bool) *livekit.TrackInfo {
+func (p *ParticipantImpl) SetTrackMuted(mute *livekit.MuteTrackRequest, fromAdmin bool) *livekit.TrackInfo {
 	// when request is coming from admin, send message to current participant
 	if fromAdmin {
-		p.sendTrackMuted(trackID, muted)
+		p.sendTrackMuted(livekit.TrackID(mute.Sid), mute.Muted)
 	}
 
-	return p.setTrackMuted(trackID, muted)
+	return p.setTrackMuted(mute, fromAdmin)
 }
 
-func (p *ParticipantImpl) setTrackMuted(trackID livekit.TrackID, muted bool) *livekit.TrackInfo {
+func (p *ParticipantImpl) setTrackMuted(mute *livekit.MuteTrackRequest, fromAdmin bool) *livekit.TrackInfo {
+	trackID := livekit.TrackID(mute.Sid)
 	p.dirty.Store(true)
 	if p.supervisor != nil {
-		p.supervisor.SetPublicationMute(trackID, muted)
+		p.supervisor.SetPublicationMute(trackID, mute.Muted)
 	}
 
-	track := p.UpTrackManager.SetPublishedTrackMuted(trackID, muted)
 	var trackInfo *livekit.TrackInfo
-	if track != nil {
-		trackInfo = track.ToProto()
-	}
-
-	isPending := false
-	p.pendingTracksLock.RLock()
+	changed := false
+	p.pendingTracksLock.Lock()
+	// update mute status in any pending/queued add track requests too
 	for _, pti := range p.pendingTracks {
-		for _, ti := range pti.trackInfos {
+		for i, ti := range pti.trackInfos {
 			if livekit.TrackID(ti.Sid) == trackID {
-				ti.Muted = muted
-				isPending = true
-				trackInfo = ti
+				ti = proto.CloneOf(ti)
+				changed = changed || ti.Muted != mute.Muted
+				ti.Muted = mute.Muted
+				pti.trackInfos[i] = ti
+				if trackInfo == nil {
+					// callers marshal it unlocked, and updateRidsFromSDP writes the stored one in place
+					trackInfo = proto.CloneOf(ti)
+				}
 			}
 		}
 	}
-	p.pendingTracksLock.RUnlock()
+	p.pendingTracksLock.Unlock()
 
-	if trackInfo != nil {
-		if muted {
-			p.params.Telemetry.TrackMuted(context.Background(), p.ID(), trackInfo)
+	// after the pending pass, so a publish that moves the track in between is still found
+	if track, muteChanged := p.UpTrackManager.SetPublishedTrackMuted(trackID, mute.Muted); track != nil {
+		trackInfo = track.ToProto()
+		changed = changed || muteChanged
+	}
+
+	if trackInfo != nil && changed {
+		if mute.Muted {
+			p.GetTelemetryListener().OnTrackMuted(p.ID(), trackInfo)
 		} else {
-			p.params.Telemetry.TrackUnmuted(context.Background(), p.ID(), trackInfo)
+			p.GetTelemetryListener().OnTrackUnmuted(p.ID(), trackInfo)
 		}
 	}
 
-	if !isPending && track == nil {
-		p.pubLogger.Debugw("could not locate track", "trackID", trackID)
+	if trackInfo == nil && !fromAdmin {
+		p.sendRequestResponse(&livekit.RequestResponse{
+			Reason: livekit.RequestResponse_NOT_FOUND,
+			Request: &livekit.RequestResponse_Mute{
+				Mute: proto.CloneOf(mute),
+			},
+		})
 	}
 
 	return trackInfo
 }
 
-func (p *ParticipantImpl) mediaTrackReceived(track *webrtc.TrackRemote, rtpReceiver *webrtc.RTPReceiver) (*MediaTrack, bool) {
+func (p *ParticipantImpl) mediaTrackReceived(
+	track sfu.TrackRemote,
+	rtpReceiver *webrtc.RTPReceiver,
+) (*MediaTrack, bool, bool, buffer.VideoLayersRid) {
+	if !validMediaTrackCodec(track.Kind(), rtpReceiver.GetParameters(), track.Codec()) {
+		p.pubLogger.Warnw(
+			"media track codec not negotiated for its kind", nil,
+			"kind", track.Kind().String(),
+			"trackID", track.ID(),
+			"mime", track.Codec().MimeType,
+			"payloadType", track.Codec().PayloadType,
+		)
+		return nil, false, false, buffer.VideoLayersRid{}
+	}
 	p.pendingTracksLock.Lock()
-	newTrack := false
 
 	mid := p.TransportManager.GetPublisherMid(rtpReceiver)
 	p.pubLogger.Debugw(
@@ -2172,44 +3781,94 @@ func (p *ParticipantImpl) mediaTrackReceived(track *webrtc.TrackRemote, rtpRecei
 		"kind", track.Kind().String(),
 		"trackID", track.ID(),
 		"rid", track.RID(),
-		"SSRC", track.SSRC(),
-		"mime", track.Codec().MimeType,
+		"ssrc", track.SSRC(),
+		"rtxSsrc", track.RtxSSRC(),
+		"mime", mime.NormalizeMimeType(track.Codec().MimeType),
 		"mid", mid,
 	)
 	if mid == "" {
+		p.pendingRemoteTracks = append(
+			p.pendingRemoteTracks,
+			&pendingRemoteTrack{track: track.RTCTrack(), receiver: rtpReceiver},
+		)
 		p.pendingTracksLock.Unlock()
 		p.pubLogger.Warnw("could not get mid for track", nil, "trackID", track.ID())
-		return nil, false
+		return nil, false, false, buffer.VideoLayersRid{}
 	}
 
 	// use existing media track to handle simulcast
-	var pubTime time.Duration
+	var (
+		createdAt   time.Time
+		isNewTrack  bool
+		isMigrated  bool
+		ridsFromSdp buffer.VideoLayersRid
+		pubTime     time.Duration
+	)
 	mt, ok := p.getPublishedTrackBySdpCid(track.ID()).(*MediaTrack)
+	if ok && mt.Kind() != ToProtoTrackKind(track.Kind()) {
+		p.pendingTracksLock.Unlock()
+		p.pubLogger.Warnw(
+			"media kind does not match published track", nil,
+			"trackID", mt.ID(),
+			"kind", track.Kind().String(),
+		)
+		return nil, false, false, buffer.VideoLayersRid{}
+	}
 	if !ok {
-		signalCid, ti, migrated, createdAt := p.getPendingTrack(track.ID(), ToProtoTrackKind(track.Kind()), true)
-		if ti == nil {
+		if p.isReleasedTrackCidLocked(track.ID()) {
 			p.pendingTracksLock.Unlock()
-			return nil, false
+			p.pubLogger.Infow(
+				"dropping media for a released pending track",
+				"trackID", track.ID(),
+				"mid", mid,
+			)
+			return nil, false, false, buffer.VideoLayersRid{}
+		}
+
+		var (
+			signalCid string
+			ti        *livekit.TrackInfo
+		)
+		signalCid, ti, ridsFromSdp, isMigrated, createdAt = p.getPendingTrack(track.ID(), ToProtoTrackKind(track.Kind()), true)
+		if ti == nil {
+			p.pendingRemoteTracks = append(
+				p.pendingRemoteTracks,
+				&pendingRemoteTrack{track: track.RTCTrack(), receiver: rtpReceiver},
+			)
+			p.pendingTracksLock.Unlock()
+			return nil, false, false, ridsFromSdp
 		}
 
 		// check if the migrated track has correct codec
-		if migrated && len(ti.Codecs) > 0 {
+		if isMigrated && len(ti.Codecs) > 0 {
 			parameters := rtpReceiver.GetParameters()
 			var codecFound int
 			for _, c := range ti.Codecs {
 				for _, nc := range parameters.Codecs {
-					if strings.EqualFold(nc.MimeType, c.MimeType) {
+					if mime.IsMimeTypeStringEqual(nc.MimeType, c.MimeType) {
 						codecFound++
 						break
 					}
 				}
 			}
 			if codecFound != len(ti.Codecs) {
-				p.pubLogger.Warnw("migrated track codec mismatched", nil, "track", logger.Proto(ti), "webrtcCodec", parameters)
+				p.pubLogger.Warnw(
+					"migrated track codec mismatched", nil,
+					"trackID", ti.Sid,
+					"track", logger.Proto(ti),
+					"webrtcCodec", parameters,
+					"codecFound", codecFound,
+					"codecCount", len(ti.Codecs),
+				)
 				p.pendingTracksLock.Unlock()
 				p.IssueFullReconnect(types.ParticipantCloseReasonMigrateCodecMismatch)
-				return nil, false
+				return nil, false, false, ridsFromSdp
 			}
+		}
+
+		if !isMigrated && p.releasePendingTrackOnUnknownCodecLocked(signalCid, ti, track.ID(), track.Codec().MimeType) {
+			p.pendingTracksLock.Unlock()
+			return nil, false, false, ridsFromSdp
 		}
 
 		ti.MimeType = track.Codec().MimeType
@@ -2221,24 +3880,50 @@ func (p *ParticipantImpl) mediaTrackReceived(track *webrtc.TrackRemote, rtpRecei
 			// only assign version on a fresh publish, i. e. avoid updating version in scenarios like migration
 			ti.Version = p.params.VersionGenerator.Next().ToProto()
 		}
-		mt = p.addMediaTrack(signalCid, track.ID(), ti)
-		newTrack = true
 
-		// if the addTrackRequest is sent before participant active then it means the client tries to publish
-		// before fully connected, in this case we only record the time when the participant is active since
-		// we want this metric to represent the time cost by pubilshing.
-		if activeAt := p.lastActiveAt.Load(); activeAt != nil && createdAt.Before(*activeAt) {
-			createdAt = *activeAt
+		mimeType := mime.NormalizeMimeType(ti.MimeType)
+		for _, layer := range ti.Layers {
+			layer.SpatialLayer = buffer.VideoQualityToSpatialLayer(mimeType, layer.Quality, ti)
+			layer.Rid = buffer.VideoQualityToRid(mimeType, layer.Quality, ti, ridsFromSdp)
+		}
+
+		mt = p.addMediaTrack(signalCid, ti)
+		isNewTrack = true
+	}
+
+	// a track might have been set up in migrate-in path and won't show up as a new track here,
+	// so we need to check if it's migrated and published separately
+	if !isMigrated {
+		if isMigrated = mt.Migrated(); isMigrated {
+			if migratedInAt := p.migratedInAt.Load(); migratedInAt != nil {
+				createdAt = *migratedInAt
+			}
+		}
+	}
+	if !isNewTrack {
+		isNewTrack = !mt.Published()
+	}
+	mt.SetPublished(true)
+
+	if isNewTrack {
+		// if the addTrackRequest is sent before publisher peer connection is established, then it means the client tries to publish
+		// before fully connected, in this case we only record the time when publisher peer connection is established since
+		// we want this metric to represent the time cost by publishing.
+		if connectedAt := p.TransportManager.PublisherFirstConnectedAt(); !connectedAt.IsZero() && createdAt.Before(connectedAt) {
+			createdAt = connectedAt
 		}
 		pubTime = time.Since(createdAt)
 		p.dirty.Store(true)
 	}
-
 	p.pendingTracksLock.Unlock()
 
-	mt.AddReceiver(rtpReceiver, track, mid)
+	_, isReceiverAdded := mt.AddReceiver(rtpReceiver, track, mid)
+	if isNewTrack && !isReceiverAdded {
+		p.removeUnboundTrack(mt, isMigrated)
+		return nil, false, false, buffer.VideoLayersRid{}
+	}
 
-	if newTrack {
+	if isNewTrack {
 		go func() {
 			// TODO: remove this after we know where the high delay is coming from
 			if pubTime > 3*time.Second {
@@ -2249,6 +3934,7 @@ func (p *ParticipantImpl) mediaTrackReceived(track *webrtc.TrackRemote, rtpRecei
 					"cost", pubTime.Milliseconds(),
 					"rid", track.RID(),
 					"mime", track.Codec().MimeType,
+					"isMigrated", isMigrated,
 				)
 			} else {
 				p.pubLogger.Debugw(
@@ -2256,32 +3942,72 @@ func (p *ParticipantImpl) mediaTrackReceived(track *webrtc.TrackRemote, rtpRecei
 					"trackID", mt.ID(),
 					"track", logger.Proto(mt.ToProto()),
 					"cost", pubTime.Milliseconds(),
+					"isMigrated", isMigrated,
 				)
 			}
 
-			prometheus.RecordPublishTime(mt.Source(), mt.Kind(), pubTime, p.GetClientInfo().GetSdk(), p.Kind())
-			p.handleTrackPublished(mt)
+			prometheus.RecordPublishTime(
+				p.params.Country,
+				mt.Source(),
+				mt.Kind(),
+				pubTime,
+				p.GetClientInfo().GetSdk(),
+				p.Kind(),
+			)
+			prometheus.RecordPubSubOutcome("publish", mt.Kind(), true, pubTime)
+
+			p.handleTrackPublished(mt, isMigrated, false)
 		}()
 	}
 
-	return mt, newTrack
+	return mt, isNewTrack, isReceiverAdded, ridsFromSdp
 }
 
 func (p *ParticipantImpl) addMigratedTrack(cid string, ti *livekit.TrackInfo) *MediaTrack {
 	p.pubLogger.Infow("add migrated track", "cid", cid, "trackID", ti.Sid, "track", logger.Proto(ti))
 	rtpReceiver := p.TransportManager.GetPublisherRTPReceiver(ti.Mid)
 	if rtpReceiver == nil {
-		p.pubLogger.Errorw("could not find receiver for migrated track", nil, "trackID", ti.Sid, "mid", ti.Mid)
+		p.pubLogger.Errorw(
+			"could not find receiver for migrated track", nil,
+			"trackID", ti.Sid,
+			"mid", ti.Mid,
+		)
 		return nil
 	}
 
-	mt := p.addMediaTrack(cid, cid, ti)
+	// check if the migrated track has correct codec
+	if len(ti.Codecs) > 0 {
+		parameters := rtpReceiver.GetParameters()
+		var codecFound int
+		for _, c := range ti.Codecs {
+			for _, nc := range parameters.Codecs {
+				if mime.IsMimeTypeStringEqual(nc.MimeType, c.MimeType) {
+					codecFound++
+					break
+				}
+			}
+		}
+		if codecFound != len(ti.Codecs) {
+			p.pubLogger.Warnw(
+				"migrated track codec mismatched", nil,
+				"trackID", ti.Sid,
+				"track", logger.Proto(ti),
+				"webrtcCodec", parameters,
+				"codecFound", codecFound,
+				"codecCount", len(ti.Codecs),
+			)
+			return nil
+		}
+	}
+
+	mt := p.addMediaTrack(cid, ti)
+	mt.SetMigrated(true)
 
 	potentialCodecs := make([]webrtc.RTPCodecParameters, 0, len(ti.Codecs))
 	parameters := rtpReceiver.GetParameters()
 	for _, c := range ti.Codecs {
 		for _, nc := range parameters.Codecs {
-			if strings.EqualFold(nc.MimeType, c.MimeType) {
+			if mime.IsMimeTypeStringEqual(nc.MimeType, c.MimeType) {
 				potentialCodecs = append(potentialCodecs, nc)
 				break
 			}
@@ -2290,10 +4016,10 @@ func (p *ParticipantImpl) addMigratedTrack(cid string, ti *livekit.TrackInfo) *M
 	// check for mime_type for tracks that do not have simulcast_codecs set
 	if ti.MimeType != "" {
 		for _, nc := range parameters.Codecs {
-			if strings.EqualFold(nc.MimeType, ti.MimeType) {
+			if mime.IsMimeTypeStringEqual(nc.MimeType, ti.MimeType) {
 				alreadyAdded := false
 				for _, pc := range potentialCodecs {
-					if strings.EqualFold(pc.MimeType, ti.MimeType) {
+					if mime.IsMimeTypeStringEqual(pc.MimeType, ti.MimeType) {
 						alreadyAdded = true
 						break
 					}
@@ -2309,39 +4035,47 @@ func (p *ParticipantImpl) addMigratedTrack(cid string, ti *livekit.TrackInfo) *M
 
 	for _, codec := range ti.Codecs {
 		for ssrc, info := range p.params.SimTracks {
-			if info.Mid == codec.Mid {
-				mt.SetLayerSsrc(codec.MimeType, info.Rid, ssrc)
+			if info.Mid == codec.Mid && !info.IsRepairStream {
+				mt.SetLayerSsrcsForRid(mime.NormalizeMimeType(codec.MimeType), info.StreamID, ssrc, info.RepairSSRC)
 			}
 		}
 	}
-	mt.SetSimulcast(ti.Simulcast)
-	mt.SetMuted(ti.Muted)
 
 	return mt
 }
 
-func (p *ParticipantImpl) addMediaTrack(signalCid string, sdpCid string, ti *livekit.TrackInfo) *MediaTrack {
+func (p *ParticipantImpl) addMediaTrack(signalCid string, ti *livekit.TrackInfo) *MediaTrack {
 	mt := NewMediaTrack(MediaTrackParams{
-		SignalCid:             signalCid,
-		SdpCid:                sdpCid,
-		ParticipantID:         p.params.SID,
-		ParticipantIdentity:   p.params.Identity,
-		ParticipantVersion:    p.version.Load(),
-		BufferFactory:         p.params.Config.BufferFactory,
-		ReceiverConfig:        p.params.Config.Receiver,
-		AudioConfig:           p.params.AudioConfig,
-		VideoConfig:           p.params.VideoConfig,
-		Telemetry:             p.params.Telemetry,
-		Logger:                LoggerWithTrack(p.pubLogger, livekit.TrackID(ti.Sid), false),
-		SubscriberConfig:      p.params.Config.Subscriber,
-		PLIThrottleConfig:     p.params.PLIThrottleConfig,
-		SimTracks:             p.params.SimTracks,
-		OnRTCP:                p.postRtcp,
-		ForwardStats:          p.params.ForwardStats,
-		OnTrackEverSubscribed: p.sendTrackHasBeenSubscribed,
+		ParticipantID:          p.ID,
+		ParticipantIdentity:    p.params.Identity,
+		ParticipantVersion:     p.version.Load(),
+		ParticipantCountry:     p.params.Country,
+		ParticipantKind:        p.Kind(),
+		ParticipantKindDetails: p.KindDetails(),
+		BufferFactory:          p.params.Config.BufferFactory,
+		ReceiverConfig:         p.params.Config.Receiver,
+		AudioConfig:            p.params.AudioConfig,
+		VideoConfig:            p.params.VideoConfig,
+		TelemetryListener:      p.GetTelemetryListener,
+		Logger:                 LoggerWithTrack(p.pubLogger, livekit.TrackID(ti.Sid), false),
+		Reporter:               p.params.Reporter.WithTrack(ti.Sid),
+		SubscriberConfig:       p.params.Config.Subscriber,
+		PLIThrottleConfig:      p.params.PLIThrottleConfig,
+		SimTracks:              p.params.SimTracks,
+		OnRTCP:                 p.postRtcp,
+		ForwardStats:           p.params.ForwardStats,
+		OnTrackEverSubscribed:  p.sendTrackHasBeenSubscribed,
+		ShouldRegressCodec: func() bool {
+			return p.helper().ShouldRegressCodec()
+		},
+		PreferVideoSizeFromMedia:         p.params.PreferVideoSizeFromMedia,
+		EnableRTPStreamRestartDetection:  p.params.EnableRTPStreamRestartDetection,
+		UpdateTrackInfoByVideoSizeChange: p.params.UseOneShotSignallingMode || ti.Source == livekit.TrackSource_SCREEN_SHARE,
+		ForceBackupCodecPolicySimulcast:  p.params.ForceBackupCodecPolicySimulcast,
+		MediaBatchIOEnabled:              p.params.MediaBatchIOEnabled,
+		OnSubscribedMaxQualityChange:     p.onSubscribedMaxQualityChange,
+		OnSubscribedAudioCodecChange:     p.onSubscribedAudioCodecChange,
 	}, ti)
-
-	mt.OnSubscribedMaxQualityChange(p.onSubscribedMaxQualityChange)
 
 	// add to published and clean up pending
 	if p.supervisor != nil {
@@ -2369,53 +4103,87 @@ func (p *ParticipantImpl) addMediaTrack(signalCid string, sdpCid string, ti *liv
 	}
 
 	trackID := livekit.TrackID(ti.Sid)
-	mt.AddOnClose(func(_isExpectedToRsume bool) {
+	mt.AddOnClose(func(isExpectedToResume bool) {
 		if p.supervisor != nil {
 			p.supervisor.ClearPublishedTrack(trackID, mt)
 		}
 
-		// not logged when closing
-		p.params.Telemetry.TrackUnpublished(
-			context.Background(),
+		p.GetTelemetryListener().OnTrackUnpublished(
 			p.ID(),
 			p.Identity(),
 			mt.ToProto(),
-			true,
+			mt.Published(),
+			// a track that is neither published here nor migrated in was never announced
+			!isExpectedToResume && (mt.Published() || mt.Migrated()),
 		)
 
-		// re-use Track sid
 		p.pendingTracksLock.Lock()
-		if pti := p.pendingTracks[signalCid]; pti != nil {
-			p.sendTrackPublished(signalCid, pti.trackInfos[0])
-			pti.queued = false
+		// a replacement queued behind any cid of this track waits till no open track holds that cid,
+		// this close may be an older track's
+		for cid, pti := range p.pendingTracks {
+			if pti.queued && (cid == signalCid || mt.HasSdpCid(cid)) &&
+				p.getPublishedTrackBySignalCid(cid) == nil && p.getPublishedTrackBySdpCid(cid) == nil {
+				p.sendTrackPublished(cid, pti.trackInfos[0])
+				pti.queued = false
+			}
 		}
 		p.pendingTracksLock.Unlock()
 		p.handlePendingRemoteTracks()
 
 		p.dirty.Store(true)
 
-		p.pubLogger.Debugw("track unpublished", "trackID", ti.Sid, "track", logger.Proto(ti))
-		if onTrackUnpublished := p.getOnTrackUnpublished(); onTrackUnpublished != nil {
-			onTrackUnpublished(p, mt)
-		}
+		p.pubLogger.Debugw(
+			"track unpublished",
+			"trackID", ti.Sid,
+			"expectedToResume", isExpectedToResume,
+			"track", logger.Proto(ti),
+		)
+		p.listener().OnTrackUnpublished(p, mt)
 	})
 
 	return mt
 }
 
-func (p *ParticipantImpl) handleTrackPublished(track types.MediaTrack) {
-	if onTrackPublished := p.getOnTrackPublished(); onTrackPublished != nil {
-		onTrackPublished(p, track)
-	}
-
-	// send webhook after callbacks are complete, persistence and state handling happens
-	// in `onTrackPublished` cb
-	p.params.Telemetry.TrackPublished(
-		context.Background(),
-		p.ID(),
-		p.Identity(),
-		track.ToProto(),
+// removeUnboundTrack removes a new track whose first receiver could not bind. This node did
+// not announce the track, so it is marked unpublished before it closes: the close handler
+// then does not count it as published here, and sends track_unpublished only for a
+// migrated track, which the previous node announced. The publisher was told that the track
+// was published, so it is told that the track is removed.
+func (p *ParticipantImpl) removeUnboundTrack(mt *MediaTrack, isMigrated bool) {
+	p.pubLogger.Warnw(
+		"removing track, receiver could not bind", nil,
+		"trackID", mt.ID(),
+		"isMigrated", isMigrated,
 	)
+
+	p.pendingTracksLock.Lock()
+	mt.SetPublished(false)
+	mt.SetMigrated(isMigrated)
+	delete(p.pendingPublishingTracks, mt.ID())
+	p.pendingTracksLock.Unlock()
+
+	// Notify before closing, which can acknowledge a queued replacement with the same SID.
+	if p.ProtocolVersion().SupportsUnpublish() {
+		p.sendTrackUnpublished(mt.ID())
+	} else {
+		p.sendTrackMuted(mt.ID(), true)
+	}
+	p.RemovePublishedTrack(mt, false)
+}
+
+func (p *ParticipantImpl) handleTrackPublished(track types.MediaTrack, isMigrated bool, isSynthetic bool) {
+	p.listener().OnTrackPublished(p, track)
+
+	if !isSynthetic {
+		// send webhook after callbacks are complete, persistence and state handling happens
+		// in `onTrackPublished` cb
+		p.GetTelemetryListener().OnTrackPublished(
+			p.ID(),
+			p.Identity(),
+			track.ToProto(),
+			!isMigrated,
+		)
+	}
 
 	p.pendingTracksLock.Lock()
 	delete(p.pendingPublishingTracks, track.ID())
@@ -2445,8 +4213,13 @@ func (p *ParticipantImpl) onUpTrackManagerClose() {
 	p.pubRTCPQueue.Stop()
 }
 
-func (p *ParticipantImpl) getPendingTrack(clientId string, kind livekit.TrackType, skipQueued bool) (string, *livekit.TrackInfo, bool, time.Time) {
+func (p *ParticipantImpl) getPendingTrack(clientId string, kind livekit.TrackType, skipQueued bool) (string, *livekit.TrackInfo, buffer.VideoLayersRid, bool, time.Time) {
 	signalCid := clientId
+	if p.isReleasedTrackCidLocked(clientId) {
+		// do not fall back to matching by type, it would hand this to another pending track
+		return signalCid, nil, buffer.VideoLayersRid{}, false, time.Time{}
+	}
+
 	pendingInfo := p.pendingTracks[clientId]
 	if pendingInfo == nil {
 	track_loop:
@@ -2479,18 +4252,32 @@ func (p *ParticipantImpl) getPendingTrack(clientId string, kind livekit.TrackTyp
 	}
 
 	// if still not found, we are done
-	if pendingInfo == nil || (skipQueued && pendingInfo.queued) {
-		return signalCid, nil, false, time.Time{}
+	if pendingInfo == nil || pendingInfo.trackInfos[0].Type != kind || (skipQueued && pendingInfo.queued) {
+		return signalCid, nil, buffer.VideoLayersRid{}, false, time.Time{}
 	}
 
-	return signalCid, pendingInfo.trackInfos[0], pendingInfo.migrated, pendingInfo.createdAt
+	return signalCid, proto.CloneOf(pendingInfo.trackInfos[0]), pendingInfo.sdpRids, pendingInfo.migrated, pendingInfo.createdAt
+}
+
+func (p *ParticipantImpl) getPendingTrackPrimaryBySdpCid(sdpCid string) *pendingTrackInfo {
+	for _, pti := range p.pendingTracks {
+		ti := pti.trackInfos[0]
+		if len(ti.Codecs) == 0 {
+			continue
+		}
+		if ti.Codecs[0].Cid == sdpCid || ti.Codecs[0].SdpCid == sdpCid {
+			return pti
+		}
+	}
+
+	return nil
 }
 
 // setTrackID either generates a new TrackID for an AddTrackRequest
 func (p *ParticipantImpl) setTrackID(cid string, info *livekit.TrackInfo) {
 	var trackID string
 	// if already pending, use the same SID
-	// should not happen as this means multiple `AddTrack` requests have been called, but check anyway
+	// it is possible to have multiple AddTrackRequests for the same track
 	if pti := p.pendingTracks[cid]; pti != nil {
 		trackID = pti.trackInfos[0].Sid
 	}
@@ -2498,11 +4285,13 @@ func (p *ParticipantImpl) setTrackID(cid string, info *livekit.TrackInfo) {
 	// otherwise generate
 	if trackID == "" {
 		trackPrefix := utils.TrackPrefix
-		if info.Type == livekit.TrackType_VIDEO {
+		switch info.Type {
+		case livekit.TrackType_VIDEO:
 			trackPrefix += "V"
-		} else if info.Type == livekit.TrackType_AUDIO {
+		case livekit.TrackType_AUDIO:
 			trackPrefix += "A"
 		}
+
 		switch info.Source {
 		case livekit.TrackSource_CAMERA:
 			trackPrefix += "C"
@@ -2518,9 +4307,11 @@ func (p *ParticipantImpl) setTrackID(cid string, info *livekit.TrackInfo) {
 	info.Sid = trackID
 }
 
+// a track whose receiver closed stays published while its subscribers flush, a republish of its cid must not land on it
 func (p *ParticipantImpl) getPublishedTrackBySignalCid(clientId string) types.MediaTrack {
 	for _, publishedTrack := range p.GetPublishedTracks() {
-		if publishedTrack.(types.LocalMediaTrack).SignalCid() == clientId {
+		if publishedTrack.IsOpen() && publishedTrack.(types.LocalMediaTrack).HasSignalCid(clientId) {
+			p.pubLogger.Debugw("found track by signal cid", "signalCid", clientId, "trackID", publishedTrack.ID())
 			return publishedTrack
 		}
 	}
@@ -2530,7 +4321,7 @@ func (p *ParticipantImpl) getPublishedTrackBySignalCid(clientId string) types.Me
 
 func (p *ParticipantImpl) getPublishedTrackBySdpCid(clientId string) types.MediaTrack {
 	for _, publishedTrack := range p.GetPublishedTracks() {
-		if publishedTrack.(types.LocalMediaTrack).HasSdpCid(clientId) {
+		if publishedTrack.IsOpen() && publishedTrack.(types.LocalMediaTrack).HasSdpCid(clientId) {
 			p.pubLogger.Debugw("found track by SDP cid", "sdpCid", clientId, "trackID", publishedTrack.ID())
 			return publishedTrack
 		}
@@ -2539,13 +4330,26 @@ func (p *ParticipantImpl) getPublishedTrackBySdpCid(clientId string) types.Media
 	return nil
 }
 
-func (p *ParticipantImpl) DebugInfo() map[string]interface{} {
-	info := map[string]interface{}{
-		"ID":    p.params.SID,
+// The move from pending to published in mediaTrackReceived happens under this lock, so holding it
+// across both lookups keeps a moving track from being missed by both.
+func (p *ParticipantImpl) getTrackInfoBySdpCid(sdpCid string, kind livekit.TrackType) *livekit.TrackInfo {
+	p.pendingTracksLock.RLock()
+	defer p.pendingTracksLock.RUnlock()
+
+	if mt := p.getPublishedTrackBySdpCid(sdpCid); mt != nil {
+		return mt.ToProto()
+	}
+	_, ti, _, _, _ := p.getPendingTrack(sdpCid, kind, false)
+	return ti
+}
+
+func (p *ParticipantImpl) DebugInfo() map[string]any {
+	info := map[string]any{
+		"ID":    p.ID(),
 		"State": p.State().String(),
 	}
 
-	pendingTrackInfo := make(map[string]interface{})
+	pendingTrackInfo := make(map[string]any)
 	p.pendingTracksLock.RLock()
 	for clientID, pti := range p.pendingTracks {
 		var trackInfos []string
@@ -2553,7 +4357,7 @@ func (p *ParticipantImpl) DebugInfo() map[string]interface{} {
 			trackInfos = append(trackInfos, ti.String())
 		}
 
-		pendingTrackInfo[clientID] = map[string]interface{}{
+		pendingTrackInfo[clientID] = map[string]any{
 			"TrackInfos": trackInfos,
 			"Migrated":   pti.migrated,
 		}
@@ -2604,11 +4408,15 @@ func (p *ParticipantImpl) setDownTracksConnected() {
 
 func (p *ParticipantImpl) cacheForwarderState() {
 	// if migrating in, get forwarder state from migrating out node to facilitate resume
-	if f := p.params.GetSubscriberForwarderState; f != nil {
-		if fs, err := f(p); err == nil {
-			p.lock.Lock()
-			p.forwarderState = fs
-			p.lock.Unlock()
+	if fs, err := p.helper().GetSubscriberForwarderState(p); err == nil && fs != nil {
+		p.lock.Lock()
+		p.forwarderState = fs
+		p.lock.Unlock()
+
+		for _, t := range p.SubscriptionManager.GetSubscribedTracks() {
+			if dt := t.DownTrack(); dt != nil {
+				dt.SeedState(sfu.DownTrackState{ForwarderState: p.getAndDeleteForwarderState(t.ID())})
+			}
 		}
 	}
 }
@@ -2658,7 +4466,12 @@ func (p *ParticipantImpl) GetCachedDownTrack(trackID livekit.TrackID) (*webrtc.R
 }
 
 func (p *ParticipantImpl) IssueFullReconnect(reason types.ParticipantCloseReason) {
-	p.sendLeaveRequest(reason, false, true, false)
+	p.sendLeaveRequest(
+		reason,
+		false, // isExpectedToResume
+		true,  // isExpectedToReconnect
+		false, // sendOnlyIfSupportingLeaveRequestWithAction
+	)
 
 	scr := types.SignallingCloseReasonUnknown
 	switch reason {
@@ -2668,7 +4481,7 @@ func (p *ParticipantImpl) IssueFullReconnect(reason types.ParticipantCloseReason
 		scr = types.SignallingCloseReasonFullReconnectSubscriptionError
 	case types.ParticipantCloseReasonDataChannelError:
 		scr = types.SignallingCloseReasonFullReconnectDataChannelError
-	case types.ParticipantCloseReasonNegotiateFailed:
+	case types.ParticipantCloseReasonNegotiateFailed, types.ParticipantCloseReasonMigrationSyncStateTimeout:
 		scr = types.SignallingCloseReasonFullReconnectNegotiateFailed
 	}
 	p.CloseSignalConnection(scr)
@@ -2684,6 +4497,13 @@ func (p *ParticipantImpl) onPublicationError(trackID livekit.TrackID) {
 	}
 }
 
+// onSubscribedTrackCodecUnmatched tears down a subscription whose codecs the subscriber
+// did not offer. The transport parks the sender before the answer, so the subscriber
+// never sees the track, and this ends the subscription as a failed bind does.
+func (p *ParticipantImpl) onSubscribedTrackCodecUnmatched(trackID livekit.TrackID) {
+	p.SubscriptionManager.FailTrackBind(trackID, webrtc.ErrUnsupportedCodec)
+}
+
 func (p *ParticipantImpl) onSubscriptionError(trackID livekit.TrackID, fatal bool, err error) {
 	signalErr := livekit.SubscriptionError_SE_UNKNOWN
 	switch {
@@ -2693,14 +4513,7 @@ func (p *ParticipantImpl) onSubscriptionError(trackID livekit.TrackID, fatal boo
 		signalErr = livekit.SubscriptionError_SE_TRACK_NOTFOUND
 	}
 
-	_ = p.writeMessage(&livekit.SignalResponse{
-		Message: &livekit.SignalResponse_SubscriptionResponse{
-			SubscriptionResponse: &livekit.SubscriptionResponse{
-				TrackSid: string(trackID),
-				Err:      signalErr,
-			},
-		},
-	})
+	p.sendSubscriptionResponse(trackID, signalErr)
 
 	if p.params.ReconnectOnSubscriptionError && fatal {
 		p.subLogger.Infow("issuing full reconnect on subscription error", "trackID", trackID)
@@ -2709,6 +4522,15 @@ func (p *ParticipantImpl) onSubscriptionError(trackID livekit.TrackID, fatal boo
 }
 
 func (p *ParticipantImpl) onAnyTransportNegotiationFailed() {
+	// the client signals the node taking over, so no answer can arrive here
+	if p.helper().IsMigratingOut(p) {
+		p.params.Logger.Infow("negotiation failed while migrating out, waiting for migration")
+		p.setupDisconnectTimer(disconnectCleanupDuration, disconnectMigrationWaitMax, func() {
+			p.IssueFullReconnect(types.ParticipantCloseReasonNegotiateFailed)
+		})
+		return
+	}
+
 	if p.TransportManager.SinceLastSignal() < negotiationFailedTimeout/2 {
 		p.params.Logger.Infow("negotiation failed, starting full reconnect")
 	}
@@ -2723,6 +4545,17 @@ func (p *ParticipantImpl) UpdateSubscribedQuality(nodeID livekit.NodeID, trackID
 	}
 
 	track.(types.LocalMediaTrack).NotifySubscriberNodeMaxQuality(nodeID, maxQualities)
+	return nil
+}
+
+func (p *ParticipantImpl) UpdateSubscribedAudioCodecs(nodeID livekit.NodeID, trackID livekit.TrackID, codecs []*livekit.SubscribedAudioCodec) error {
+	track := p.GetPublishedTrack(trackID)
+	if track == nil {
+		p.pubLogger.Debugw("could not find track", "trackID", trackID)
+		return errors.New("could not find published track")
+	}
+
+	track.(types.LocalMediaTrack).NotifySubscriptionNode(nodeID, codecs)
 	return nil
 }
 
@@ -2742,19 +4575,119 @@ func (p *ParticipantImpl) GetPlayoutDelayConfig() *livekit.PlayoutDelay {
 }
 
 func (p *ParticipantImpl) SupportsSyncStreamID() bool {
-	return p.ProtocolVersion().SupportSyncStreamID() && !p.params.ClientInfo.isFirefox() && p.params.SyncStreams
+	return p.ProtocolVersion().SupportsSyncStreamID() && !p.params.ClientInfo.isFirefox() && p.params.SyncStreams
 }
 
-func (p *ParticipantImpl) SupportsTransceiverReuse() bool {
-	return p.ProtocolVersion().SupportsTransceiverReuse() && !p.SupportsSyncStreamID()
-}
-
-func (p *ParticipantImpl) SendDataPacket(kind livekit.DataPacket_Kind, encoded []byte) error {
-	if p.State() != livekit.ParticipantInfo_ACTIVE {
-		return ErrDataChannelUnavailable
+func (p *ParticipantImpl) SupportsTransceiverReuse(mt types.MediaTrack) bool {
+	// ONE-SHOT-SIGNALLING-MODE: the client cannot negotiate again, so the transceivers of its offer
+	// are the only place for a subscribed track. This holds for every client, also for one that
+	// does not re-use transceivers in regular signalling.
+	if p.params.UseOneShotSignallingMode {
+		return p.ProtocolVersion().SupportsTransceiverReuse()
 	}
 
-	return p.TransportManager.SendDataPacket(kind, encoded)
+	if !p.params.ClientInfo.SupportsTransceiverReuse() {
+		return false
+	}
+
+	return p.ProtocolVersion().SupportsTransceiverReuse() && !p.SupportsSyncStreamID() && (!mt.IsEncrypted() || !p.params.DisableTransceiverReuseForE2EE)
+}
+
+func (p *ParticipantImpl) SendDataMessage(kind livekit.DataPacket_Kind, data []byte, sender livekit.ParticipantID, seq uint32) error {
+	if kind != livekit.DataPacket_RELIABLE {
+		if p.State() != livekit.ParticipantInfo_ACTIVE {
+			return ErrDataChannelUnavailable
+		}
+		return p.TransportManager.SendDataMessage(kind, data)
+	}
+
+	if sender == "" || seq == 0 {
+		// Unsequenced reliable data, i. e. not published by a participant, room service
+		// SendData for example. Such a message cannot be recovered by
+		// replayJoiningReliableMessages as the data message cache is keyed on
+		// sender/sequence number, so hold on to the message itself here till the
+		// reliable data channel is writable.
+		p.reliableDataInfo.joiningMessageLock.Lock()
+		if !p.reliableDataInfo.canWriteReliable {
+			if sender != "" {
+				// Only server API messages use the unsequenced join hold queue.
+				p.reliableDataInfo.joiningMessageLock.Unlock()
+				return nil
+			}
+			if p.reliableDataInfo.joiningUnsequencedBytes+len(data) > cMaxJoiningUnsequencedReliableBytes {
+				p.reliableDataInfo.joiningUnsequencedDropped++
+				p.reliableDataInfo.joiningMessageLock.Unlock()
+				return ErrDataChannelUnavailable
+			}
+
+			p.reliableDataInfo.joiningUnsequencedMessages = append(
+				p.reliableDataInfo.joiningUnsequencedMessages,
+				slices.Clone(data),
+			)
+			p.reliableDataInfo.joiningUnsequencedBytes += len(data)
+			p.reliableDataInfo.joiningMessageLock.Unlock()
+			return nil
+		}
+		p.reliableDataInfo.joiningMessageLock.Unlock()
+
+		if p.State() != livekit.ParticipantInfo_ACTIVE {
+			return ErrDataChannelUnavailable
+		}
+		return p.TransportManager.SendDataMessage(kind, data)
+	}
+
+	p.reliableDataInfo.joiningMessageLock.Lock()
+	if !p.reliableDataInfo.canWriteReliable {
+		if _, ok := p.reliableDataInfo.joiningMessageFirstSeqs[sender]; !ok {
+			p.reliableDataInfo.joiningMessageFirstSeqs[sender] = seq
+		}
+		p.reliableDataInfo.joiningMessageLock.Unlock()
+		return nil
+	}
+
+	lastWrittenSeq, ok := p.reliableDataInfo.joiningMessageLastWrittenSeqs[sender]
+	if ok {
+		if seq <= lastWrittenSeq {
+			// already sent by replayJoiningReliableMessages
+			p.reliableDataInfo.joiningMessageLock.Unlock()
+			return nil
+		} else {
+			delete(p.reliableDataInfo.joiningMessageLastWrittenSeqs, sender)
+		}
+	}
+
+	p.reliableDataInfo.joiningMessageLock.Unlock()
+
+	return p.TransportManager.SendDataMessage(kind, data)
+}
+
+func (p *ParticipantImpl) SendDataMessageUnlabeled(data []byte, useRaw bool, sender livekit.ParticipantIdentity) error {
+	if useRaw || p.params.UseOneShotSignallingMode {
+		if p.State() != livekit.ParticipantInfo_ACTIVE {
+			return ErrDataChannelUnavailable
+		}
+		return p.TransportManager.SendDataMessageUnlabeled(data)
+	}
+
+	// Unlabeled messages come from participants, including relays without a
+	// sender identity, so they must not consume the server join queue.
+	p.reliableDataInfo.joiningMessageLock.Lock()
+	canWriteReliable := p.reliableDataInfo.canWriteReliable
+	p.reliableDataInfo.joiningMessageLock.Unlock()
+	if !canWriteReliable {
+		return nil
+	}
+
+	dpData, err := proto.Marshal(&livekit.DataPacket{
+		ParticipantIdentity: string(sender),
+		Value: &livekit.DataPacket_User{
+			User: &livekit.UserPacket{Payload: data},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	return p.SendDataMessage(livekit.DataPacket_RELIABLE, dpData, "", 0)
 }
 
 func (p *ParticipantImpl) onDataSendError(err error) {
@@ -2768,33 +4701,40 @@ func (p *ParticipantImpl) setupEnabledCodecs(publishEnabledCodecs []*livekit.Cod
 	shouldDisable := func(c *livekit.Codec, disabled []*livekit.Codec) bool {
 		for _, disableCodec := range disabled {
 			// disable codec's fmtp is empty means disable this codec entirely
-			if strings.EqualFold(c.Mime, disableCodec.Mime) {
+			if mime.IsMimeTypeStringEqual(c.Mime, disableCodec.Mime) {
 				return true
 			}
 		}
 		return false
 	}
 
-	publishCodecs := make([]*livekit.Codec, 0, len(publishEnabledCodecs))
+	publishCodecsAudio := make([]*livekit.Codec, 0, len(publishEnabledCodecs))
+	publishCodecsVideo := make([]*livekit.Codec, 0, len(publishEnabledCodecs))
 	for _, c := range publishEnabledCodecs {
 		if shouldDisable(c, disabledCodecs.GetCodecs()) || shouldDisable(c, disabledCodecs.GetPublish()) {
 			continue
 		}
 
 		// sort by compatibility, since we will look for backups in these.
-		if strings.EqualFold(c.Mime, webrtc.MimeTypeVP8) {
+		if mime.IsMimeTypeStringVP8(c.Mime) {
 			if len(p.enabledPublishCodecs) > 0 {
 				p.enabledPublishCodecs = slices.Insert(p.enabledPublishCodecs, 0, c)
 			} else {
 				p.enabledPublishCodecs = append(p.enabledPublishCodecs, c)
 			}
-		} else if strings.EqualFold(c.Mime, webrtc.MimeTypeH264) {
+		} else if mime.IsMimeTypeStringH264(c.Mime) {
 			p.enabledPublishCodecs = append(p.enabledPublishCodecs, c)
 		} else {
-			publishCodecs = append(publishCodecs, c)
+			if mime.IsMimeTypeStringAudio(c.Mime) {
+				publishCodecsAudio = append(publishCodecsAudio, c)
+			} else {
+				publishCodecsVideo = append(publishCodecsVideo, c)
+			}
 		}
 	}
-	p.enabledPublishCodecs = append(p.enabledPublishCodecs, publishCodecs...)
+	// list all video first and then audio to work around a client side issue with Flutter SDK 2.4.2
+	p.enabledPublishCodecs = append(p.enabledPublishCodecs, publishCodecsVideo...)
+	p.enabledPublishCodecs = append(p.enabledPublishCodecs, publishCodecsAudio...)
 
 	subscribeCodecs := make([]*livekit.Codec, 0, len(subscribeEnabledCodecs))
 	for _, c := range subscribeEnabledCodecs {
@@ -2804,25 +4744,77 @@ func (p *ParticipantImpl) setupEnabledCodecs(publishEnabledCodecs []*livekit.Cod
 		subscribeCodecs = append(subscribeCodecs, c)
 	}
 	p.enabledSubscribeCodecs = subscribeCodecs
+	p.params.Logger.Debugw(
+		"setup enabled codecs",
+		"publish", logger.ProtoSlice(p.enabledPublishCodecs),
+		"subscribe", logger.ProtoSlice(p.enabledSubscribeCodecs),
+		"disabled", logger.Proto(disabledCodecs),
+	)
+}
+
+func (p *ParticipantImpl) replayJoiningReliableMessages() {
+	p.reliableDataInfo.joiningMessageLock.Lock()
+	for _, msgCache := range p.helper().GetCachedReliableDataMessage(p.reliableDataInfo.joiningMessageFirstSeqs) {
+		// same destination match as BroadcastDataPacketForRoom: identity or SID
+		if (len(msgCache.DestIdentities) != 0 || len(msgCache.DestSIDs) != 0) &&
+			!slices.Contains(msgCache.DestIdentities, p.Identity()) &&
+			!slices.Contains(msgCache.DestSIDs, p.ID()) {
+			continue
+		}
+		if p.params.ReceiveFilter != nil {
+			var dp livekit.DataPacket
+			if err := proto.Unmarshal(msgCache.Data, &dp); err != nil || !p.CanReceiveDataPacket(&dp) {
+				continue
+			}
+		}
+		if lastSeq, ok := p.reliableDataInfo.joiningMessageLastWrittenSeqs[msgCache.SenderID]; !ok || lastSeq < msgCache.Seq {
+			p.reliableDataInfo.joiningMessageLastWrittenSeqs[msgCache.SenderID] = msgCache.Seq
+		}
+
+		p.TransportManager.SendDataMessage(livekit.DataPacket_RELIABLE, msgCache.Data)
+	}
+
+	for _, msg := range p.reliableDataInfo.joiningUnsequencedMessages {
+		p.TransportManager.SendDataMessage(livekit.DataPacket_RELIABLE, msg)
+	}
+	if p.reliableDataInfo.joiningUnsequencedDropped != 0 {
+		p.params.Logger.Warnw(
+			"dropped unsequenced reliable data messages while joining", nil,
+			"numDropped", p.reliableDataInfo.joiningUnsequencedDropped,
+			"numReplayed", len(p.reliableDataInfo.joiningUnsequencedMessages),
+		)
+	}
+	p.reliableDataInfo.joiningUnsequencedMessages = nil
+	p.reliableDataInfo.joiningUnsequencedBytes = 0
+	p.reliableDataInfo.joiningUnsequencedDropped = 0
+
+	p.reliableDataInfo.joiningMessageFirstSeqs = make(map[livekit.ParticipantID]uint32)
+	p.reliableDataInfo.canWriteReliable = true
+	p.reliableDataInfo.joiningMessageLock.Unlock()
 }
 
 func (p *ParticipantImpl) GetEnabledPublishCodecs() []*livekit.Codec {
-	return p.enabledPublishCodecs
+	codecs := make([]*livekit.Codec, 0, len(p.enabledPublishCodecs))
+	for _, c := range p.enabledPublishCodecs {
+		if mime.IsMimeTypeStringRTX(c.Mime) {
+			continue
+		}
+		codecs = append(codecs, c)
+	}
+	return codecs
 }
 
 func (p *ParticipantImpl) UpdateAudioTrack(update *livekit.UpdateLocalAudioTrack) error {
-	if track := p.UpTrackManager.UpdatePublishedAudioTrack(update); track != nil {
-		return nil
-	}
-
 	isPending := false
-	p.pendingTracksLock.RLock()
+	p.pendingTracksLock.Lock()
 	for _, pti := range p.pendingTracks {
-		for _, ti := range pti.trackInfos {
-			if ti.Sid == update.TrackSid {
+		for i, ti := range pti.trackInfos {
+			// an update of the other kind does not match, as MediaTrackReceiver ignores it for a published track
+			if ti.Sid == update.TrackSid && ti.Type == livekit.TrackType_AUDIO {
 				isPending = true
 
-				ti.AudioFeatures = update.Features
+				ti = proto.CloneOf(ti)
+				ti.AudioFeatures = sutils.DedupeSlice(update.Features)
 				ti.Stereo = false
 				ti.DisableDtx = false
 				for _, feature := range update.Features {
@@ -2833,43 +4825,59 @@ func (p *ParticipantImpl) UpdateAudioTrack(update *livekit.UpdateLocalAudioTrack
 						ti.DisableDtx = true
 					}
 				}
+				pti.trackInfos[i] = ti
 
 				p.pubLogger.Debugw("updated pending track", "trackID", ti.Sid, "trackInfo", logger.Proto(ti))
 			}
 		}
 	}
-	p.pendingTracksLock.RUnlock()
-	if isPending {
+	p.pendingTracksLock.Unlock()
+
+	// after the pending pass, so a publish that moves the track in between is still found
+	if p.UpTrackManager.UpdatePublishedAudioTrack(update) != nil || isPending {
 		return nil
 	}
 
 	p.pubLogger.Debugw("could not locate track", "trackID", update.TrackSid)
+	p.sendRequestResponse(&livekit.RequestResponse{
+		Reason: livekit.RequestResponse_NOT_FOUND,
+		Request: &livekit.RequestResponse_UpdateAudioTrack{
+			UpdateAudioTrack: proto.CloneOf(update),
+		},
+	})
 	return errors.New("could not find track")
 }
 
 func (p *ParticipantImpl) UpdateVideoTrack(update *livekit.UpdateLocalVideoTrack) error {
-	if track := p.UpTrackManager.UpdatePublishedVideoTrack(update); track != nil {
-		return nil
-	}
-
 	isPending := false
-	p.pendingTracksLock.RLock()
+	p.pendingTracksLock.Lock()
 	for _, pti := range p.pendingTracks {
-		for _, ti := range pti.trackInfos {
-			if ti.Sid == update.TrackSid {
+		for i, ti := range pti.trackInfos {
+			// an update of the other kind does not match, as MediaTrackReceiver ignores it for a published track
+			if ti.Sid == update.TrackSid && ti.Type == livekit.TrackType_VIDEO {
 				isPending = true
 
+				ti = proto.CloneOf(ti)
 				ti.Width = update.Width
 				ti.Height = update.Height
+				pti.trackInfos[i] = ti
 			}
 		}
 	}
-	p.pendingTracksLock.RUnlock()
-	if isPending {
+	p.pendingTracksLock.Unlock()
+
+	// after the pending pass, so a publish that moves the track in between is still found
+	if p.UpTrackManager.UpdatePublishedVideoTrack(update) != nil || isPending {
 		return nil
 	}
 
 	p.pubLogger.Debugw("could not locate track", "trackID", update.TrackSid)
+	p.sendRequestResponse(&livekit.RequestResponse{
+		Reason: livekit.RequestResponse_NOT_FOUND,
+		Request: &livekit.RequestResponse_UpdateVideoTrack{
+			UpdateVideoTrack: proto.CloneOf(update),
+		},
+	})
 	return errors.New("could not find track")
 }
 
@@ -2882,50 +4890,384 @@ func (p *ParticipantImpl) HandleMetrics(senderParticipantID livekit.ParticipantI
 		return ErrNoSubscribeMetricsPermission
 	}
 
-	if !p.SubscriptionManager.IsSubscribedTo(senderParticipantID) {
+	if senderParticipantID != p.ID() && !p.SubscriptionManager.IsSubscribedTo(senderParticipantID) {
 		return nil
 	}
 
-	// METRICS-TODO:  This is just forwarding. Will have to do more, including but not limited to
-	//   1. Filtering: subscriber metrics from self only should be sent to that participant.
-	//   2. Batching: could include re-mapping labels to consolidate multiple batches.
-	//   3. (Maybe) Time stamps: this is done on receive, TBD if required here also
-	dpData, err := proto.Marshal(&livekit.DataPacket{
-		Value: &livekit.DataPacket_Metrics{
-			Metrics: metrics,
-		},
-	})
-	if err != nil {
-		p.params.Logger.Errorw("failed to marshal data packet", err)
-		return err
-	}
-
-	return p.TransportManager.SendDataPacket(livekit.DataPacket_RELIABLE, dpData)
+	p.metricsReporter.Merge(metrics)
+	return nil
 }
 
-// ----------------------------------------------
+func (p *ParticipantImpl) SupportsCodecChange() bool {
+	return p.params.ClientInfo.SupportsCodecChange()
+}
 
-func codecsFromMediaDescription(m *sdp.MediaDescription) (out []sdp.Codec, err error) {
-	s := &sdp.SessionDescription{
-		MediaDescriptions: []*sdp.MediaDescription{m},
+func (p *ParticipantImpl) SupportsMoving() error {
+	if !p.ProtocolVersion().SupportsMoving() {
+		return ErrMoveOldClientVersion
 	}
 
-	for _, payloadStr := range m.MediaName.Formats {
-		payloadType, err := strconv.ParseUint(payloadStr, 10, 8)
-		if err != nil {
-			return nil, err
+	if kind := p.Kind(); kind == livekit.ParticipantInfo_EGRESS || kind == livekit.ParticipantInfo_AGENT || p.params.UseOneShotSignallingMode {
+		return psrpc.NewErrorf(
+			psrpc.FailedPrecondition,
+			"%s participants cannot be moved, one-shot signaling mode: %t",
+			kind.String(),
+			p.params.UseOneShotSignallingMode,
+		)
+	}
+
+	return nil
+}
+
+// LeaveSession takes the participant out of its session in its current room without
+// closing the participant, for it to join another session (see JoinSession): its
+// published tracks are reported unpublished, the session end is reported, and the
+// telemetry guard and deferred resolvers are reset for the next session. `leave` runs in
+// between, while the left session's guard is still in place, for the caller to report the
+// leave.
+func (p *ParticipantImpl) LeaveSession(leave func()) {
+	for _, track := range p.GetPublishedTracks() {
+		p.GetTelemetryListener().OnTrackUnpublished(
+			p.ID(),
+			p.Identity(),
+			track.ToProto(),
+			track.(types.LocalMediaTrack).Published(),
+			true,
+		)
+	}
+
+	p.params.Reporter.ReportEndTime(time.Now())
+
+	if leave != nil {
+		leave()
+	}
+
+	p.lock.Lock()
+	p.telemetryGuard = &telemetry.ReferenceGuard{}
+	p.lock.Unlock()
+
+	p.params.LoggerResolver.Reset()
+	p.params.ReporterResolver.Reset()
+}
+
+// JoinSession takes the participant, after LeaveSession, into the session its current
+// room now serves: `join` runs first, for the caller to report the join, then the
+// published tracks are reported published again, in that order as on a fresh join.
+func (p *ParticipantImpl) JoinSession(join func()) {
+	if join != nil {
+		join()
+	}
+
+	for _, track := range p.GetPublishedTracks() {
+		ti := track.ToProto()
+		// no AddTrack on a re-report, so record a synthetic publish request to pair with the success
+		p.GetTelemetryListener().OnTrackPublishRequested(p.ID(), p.Identity(), ti, false)
+		p.GetTelemetryListener().OnTrackPublished(p.ID(), p.Identity(), ti, true)
+	}
+}
+
+func (p *ParticipantImpl) MoveToRoom(params types.MoveToRoomParams) {
+	for _, track := range p.GetPublishedTracks() {
+		for _, sub := range track.GetAllSubscribers() {
+			track.RemoveSubscriber(sub, false)
 		}
 
-		codec, err := s.GetCodecForPayloadType(uint8(payloadType))
-		if err != nil {
-			if payloadType == 0 {
-				continue
+		// clear the subscriber node max quality/audio codecs as the remote quality notify
+		// from source room would not reach the moving out participant.
+		track.(types.LocalMediaTrack).ClearSubscriberNodes()
+	}
+
+	for _, track := range p.UpDataTrackManager.GetPublishedDataTracks() {
+		for _, sub := range track.GetAllSubscribers() {
+			track.RemoveSubscriber(sub)
+		}
+		track.ClearSubscriberNodes()
+	}
+
+	p.LeaveSession(func() {
+		p.SubscriptionManager.ClearAllSubscriptions()
+
+		// fire onClose callback for original room
+		p.lock.Lock()
+		onClose := p.onClose
+		p.onClose = make(map[string]func(types.LocalParticipant))
+		p.lock.Unlock()
+		for _, cb := range onClose {
+			cb(p)
+		}
+	})
+
+	p.params.Logger.Infow("move participant to new room", "newRoomName", params.RoomName, "newID", params.ParticipantID)
+
+	p.setListener(params.Listener)
+	p.setTelemetryListener(params.TelemetryListener)
+	p.participantHelper.Store(params.Helper)
+
+	p.id.Store(params.ParticipantID)
+
+	grants := p.grants.Load().Clone()
+	grants.Video.Room = string(params.RoomName)
+	p.grants.Store(grants)
+}
+
+func (p *ParticipantImpl) helper() types.LocalParticipantHelper {
+	return p.participantHelper.Load().(types.LocalParticipantHelper)
+}
+
+func (p *ParticipantImpl) GetLastReliableSequence(migrateOut bool) uint32 {
+	if migrateOut {
+		p.reliableDataInfo.stopReliableByMigrateOut.Store(true)
+	}
+	return p.reliableDataInfo.lastPubReliableSeq.Load()
+}
+
+func (p *ParticipantImpl) HandleUpdateSubscriptions(
+	trackIDs []livekit.TrackID,
+	participantTracks []*livekit.ParticipantTracks,
+	subscribe bool,
+) {
+	p.listener().OnUpdateSubscriptions(p, trackIDs, participantTracks, subscribe)
+}
+
+func (p *ParticipantImpl) HandleUpdateSubscriptionPermission(subscriptionPermission *livekit.SubscriptionPermission) error {
+	return p.listener().OnUpdateSubscriptionPermission(p, subscriptionPermission)
+}
+
+func (p *ParticipantImpl) HandleSyncState(syncState *livekit.SyncState) error {
+	return p.listener().OnSyncState(p, syncState)
+}
+
+func (p *ParticipantImpl) HandleSimulateScenario(simulateScenario *livekit.SimulateScenario) error {
+	return p.listener().OnSimulateScenario(p, simulateScenario)
+}
+
+func (p *ParticipantImpl) HandleLeaveRequest(reason types.ParticipantCloseReason) {
+	p.listener().OnLeave(p, reason)
+}
+
+func (p *ParticipantImpl) HandleSignalMessage(msg proto.Message) error {
+	return p.signalHandler.HandleMessage(msg)
+}
+
+func (p *ParticipantImpl) IsUsingSinglePeerConnection() bool {
+	return p.params.UseSinglePeerConnection
+}
+
+func (p *ParticipantImpl) GetCandidateProtocol() livekit.CandidateProtocol {
+	return p.params.CandidateProtocol
+}
+
+func (p *ParticipantImpl) AddTrackLocal(
+	trackLocal webrtc.TrackLocal,
+	params types.AddTrackParams,
+) (*webrtc.RTPSender, *webrtc.RTPTransceiver, error) {
+	if p.params.UseSinglePeerConnection {
+		return p.TransportManager.AddTrackLocal(
+			trackLocal,
+			params,
+			p.enabledSubscribeCodecs,
+			p.params.Config.Subscriber.RTCPFeedback,
+		)
+	} else {
+		return p.TransportManager.AddTrackLocal(trackLocal, params, nil, RTCPFeedbackConfig{})
+	}
+}
+
+func (p *ParticipantImpl) AddTransceiverFromTrackLocal(
+	trackLocal webrtc.TrackLocal,
+	params types.AddTrackParams,
+) (*webrtc.RTPSender, *webrtc.RTPTransceiver, error) {
+	if p.params.UseSinglePeerConnection {
+		return p.TransportManager.AddTransceiverFromTrackLocal(
+			trackLocal,
+			params,
+			p.enabledSubscribeCodecs,
+			p.params.Config.Subscriber.RTCPFeedback,
+		)
+	} else {
+		return p.TransportManager.AddTransceiverFromTrackLocal(
+			trackLocal,
+			params,
+			nil,
+			RTCPFeedbackConfig{},
+		)
+	}
+}
+
+func (p *ParticipantImpl) handleIncomingRpcAck(requestId string) bool {
+	p.rpcLock.Lock()
+	defer p.rpcLock.Unlock()
+
+	handler, ok := p.rpcPendingAcks[requestId]
+	if !ok {
+		return false
+	}
+
+	handler.Resolve()
+	delete(p.rpcPendingAcks, requestId)
+	return true
+}
+
+func (p *ParticipantImpl) handleIncomingRpcResponse(requestId string, payload string, err *utils.DataChannelRpcError) bool {
+	p.rpcLock.Lock()
+	defer p.rpcLock.Unlock()
+
+	handler, ok := p.rpcPendingResponses[requestId]
+	if !ok {
+		return false
+	}
+
+	handler.Resolve(payload, err)
+	delete(p.rpcPendingResponses, requestId)
+	return true
+}
+
+func (p *ParticipantImpl) PerformRpc(req *livekit.PerformRpcRequest, resultCh chan string, errorCh chan error) {
+	responseTimeout := req.GetResponseTimeoutMs()
+	if responseTimeout <= 0 {
+		responseTimeout = uint32(utils.DataChannelRpcDefaultResponseTimeout.Milliseconds())
+	}
+
+	go func() {
+		if len([]byte(req.GetPayload())) > utils.DataChannelRpcMaxPayloadBytes {
+			errorCh <- utils.DataChannelRpcErrorFromBuiltInCodes(utils.DataChannelRpcRequestPayloadTooLarge, "").PsrpcError()
+			return
+		}
+
+		id := uuid.NewString()
+
+		responseTimer := time.AfterFunc(time.Duration(responseTimeout)*time.Millisecond, func() {
+			p.rpcLock.Lock()
+			delete(p.rpcPendingResponses, id)
+			p.rpcLock.Unlock()
+
+			select {
+			case errorCh <- utils.DataChannelRpcErrorFromBuiltInCodes(utils.DataChannelRpcResponseTimeout, "").PsrpcError():
+			default:
 			}
-			return nil, err
+		})
+		ackTimer := time.AfterFunc(utils.DataChannelRpcMaxRoundTripLatency, func() {
+			p.rpcLock.Lock()
+			delete(p.rpcPendingAcks, id)
+			delete(p.rpcPendingResponses, id)
+			p.rpcLock.Unlock()
+			responseTimer.Stop()
+
+			select {
+			case errorCh <- utils.DataChannelRpcErrorFromBuiltInCodes(utils.DataChannelRpcConnectionTimeout, "").PsrpcError():
+			default:
+			}
+		})
+
+		p.lock.RLock()
+		rtt := p.lastRTT
+		p.lock.RUnlock()
+
+		requestTimeout := responseTimeout
+		if rtt < requestTimeout {
+			requestTimeout -= rtt
 		}
 
-		out = append(out, codec)
-	}
+		rpcRequest := &livekit.DataPacket{
+			Kind:                livekit.DataPacket_RELIABLE,
+			ParticipantIdentity: id,
+			Value: &livekit.DataPacket_RpcRequest{
+				RpcRequest: &livekit.RpcRequest{
+					Id:                id,
+					Method:            req.GetMethod(),
+					Payload:           req.GetPayload(),
+					ResponseTimeoutMs: requestTimeout,
+					Version:           1,
+				},
+			},
+		}
+		data, err := proto.Marshal(rpcRequest)
+		if err != nil {
+			ackTimer.Stop()
+			responseTimer.Stop()
+			errorCh <- psrpc.NewError(psrpc.Internal, err)
+			return
+		}
 
-	return out, nil
+		// server-originated, so no sender; the response is matched on the RPC ID in the packet
+		err = p.SendDataMessage(livekit.DataPacket_RELIABLE, data, "", 0)
+		if err != nil {
+			ackTimer.Stop()
+			responseTimer.Stop()
+			errorCh <- psrpc.NewError(psrpc.Internal, err)
+			return
+		}
+
+		p.rpcLock.Lock()
+		p.rpcPendingAcks[id] = &utils.DataChannelRpcPendingAckHandler{
+			Resolve: func() {
+				ackTimer.Stop()
+			},
+			ParticipantIdentity: req.GetDestinationIdentity(),
+		}
+		p.rpcPendingResponses[id] = &utils.DataChannelRpcPendingResponseHandler{
+			Resolve: func(payload string, error *utils.DataChannelRpcError) {
+				responseTimer.Stop()
+				if _, ok := p.rpcPendingAcks[id]; ok {
+					p.rpcPendingAcks[id].Resolve()
+					ackTimer.Stop()
+				}
+
+				if error != nil {
+					errorCh <- error.PsrpcError()
+				} else {
+					resultCh <- payload
+				}
+			},
+			ParticipantIdentity: req.GetDestinationIdentity(),
+		}
+		p.rpcLock.Unlock()
+	}()
+}
+
+func (p *ParticipantImpl) IsWarpEnabled() bool {
+	return p.params.EnableWarp
+}
+
+// validAddTrackRequest bounds the track description retained for the lifetime of a publication.
+func validAddTrackRequest(req *livekit.AddTrackRequest) bool {
+	const maxLayers = int(buffer.DefaultMaxLayerSpatial) + 1
+	if proto.Size(req) > limits.MaxTrackDescriptionSize ||
+		len(req.Cid) > limits.MaxIdentifierLength || len(req.Sid) > limits.MaxIdentifierLength ||
+		len(req.Name) > limits.MaxIdentifierLength || len(req.Stream) > limits.MaxIdentifierLength ||
+		len(req.Layers) > maxLayers || len(req.SimulcastCodecs) > limits.MaxSimulcastCodecs {
+		return false
+	}
+	for _, codec := range req.SimulcastCodecs {
+		if len(codec.Cid) > limits.MaxIdentifierLength || len(codec.Codec) > limits.MaxIdentifierLength || len(codec.Layers) > maxLayers {
+			return false
+		}
+	}
+	return true
+}
+
+func validMediaTrackCodec(kind webrtc.RTPCodecType, params webrtc.RTPParameters, codec webrtc.RTPCodecParameters) bool {
+	if kind != webrtc.RTPCodecTypeAudio && kind != webrtc.RTPCodecTypeVideo {
+		return false
+	}
+	if codec.ClockRate == 0 || (kind == webrtc.RTPCodecTypeAudio && !mime.IsMimeTypeStringAudio(codec.MimeType)) || (kind == webrtc.RTPCodecTypeVideo && !mime.IsMimeTypeStringVideo(codec.MimeType)) {
+		return false
+	}
+	for _, negotiated := range params.Codecs {
+		if negotiated.PayloadType == codec.PayloadType && negotiated.ClockRate == codec.ClockRate && mime.IsMimeTypeStringEqual(negotiated.MimeType, codec.MimeType) {
+			return true
+		}
+	}
+	return false
+}
+
+func validTrackSourceKind(source livekit.TrackSource, kind livekit.TrackType) bool {
+	switch source {
+	case livekit.TrackSource_MICROPHONE, livekit.TrackSource_SCREEN_SHARE_AUDIO:
+		return kind == livekit.TrackType_AUDIO
+	case livekit.TrackSource_CAMERA, livekit.TrackSource_SCREEN_SHARE:
+		return kind == livekit.TrackType_VIDEO
+	default:
+		return true
+	}
 }

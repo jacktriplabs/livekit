@@ -16,38 +16,46 @@ package streamallocator
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
 
 	"github.com/pion/interceptor/pkg/cc"
 	"github.com/pion/rtcp"
-	"github.com/pion/webrtc/v3"
+	"github.com/pion/webrtc/v4"
 	"go.uber.org/atomic"
 
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 
-	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/sfu"
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
+	"github.com/livekit/livekit-server/pkg/sfu/bwe"
+	"github.com/livekit/livekit-server/pkg/sfu/ccutils"
+	"github.com/livekit/livekit-server/pkg/sfu/pacer"
 	"github.com/livekit/livekit-server/pkg/utils"
 )
 
 const (
-	ChannelCapacityInfinity = 100 * 1000 * 1000 // 100 Mbps
+	cChannelCapacityInfinity = 100 * 1000 * 1000 // 100 Mbps
 
-	PriorityMin                = uint8(1)
-	PriorityMax                = uint8(255)
-	PriorityDefaultScreenshare = PriorityMax
-	PriorityDefaultVideo       = PriorityMin
+	cPriorityMin                = uint8(1)
+	cPriorityMax                = uint8(255)
+	cPriorityDefaultScreenshare = cPriorityMax
+	cPriorityDefaultVideo       = cPriorityMin
 
-	FlagAllowOvershootWhileOptimal              = true
-	FlagAllowOvershootWhileDeficient            = false
-	FlagAllowOvershootExemptTrackWhileDeficient = true
-	FlagAllowOvershootInProbe                   = true
-	FlagAllowOvershootInCatchup                 = false
-	FlagAllowOvershootInBoost                   = true
+	cFlagAllowOvershootWhileOptimal              = true
+	cFlagAllowOvershootWhileDeficient            = false
+	cFlagAllowOvershootExemptTrackWhileDeficient = true
+	cFlagAllowOvershootInProbe                   = true
+	cFlagAllowOvershootInCatchup                 = false
+	cFlagAllowOvershootInBoost                   = true
+
+	cRTTPullInterval = 30 * time.Second
+
+	cPingLong  = cRTTPullInterval / 2
+	cPingShort = 100 * time.Millisecond
 )
 
 // ---------------------------------------------------------------------------
@@ -79,14 +87,15 @@ const (
 	streamAllocatorSignalAllocateAllTracks
 	streamAllocatorSignalAdjustState
 	streamAllocatorSignalEstimate
+	streamAllocatorSignalFeedback
 	streamAllocatorSignalPeriodicPing
+	streamAllocatorSignalProbeClusterSwitch
 	streamAllocatorSignalSendProbe
-	streamAllocatorSignalProbeClusterDone
+	streamAllocatorSignalPacerProbeObserverClusterComplete
 	streamAllocatorSignalResume
 	streamAllocatorSignalSetAllowPause
 	streamAllocatorSignalSetChannelCapacity
-	// STREAM-ALLOCATOR-DATA streamAllocatorSignalNACK
-	// STREAM-ALLOCATOR-DATA streamAllocatorSignalRTCPReceiverReport
+	streamAllocatorSignalCongestionStateChange
 )
 
 func (s streamAllocatorSignal) String() string {
@@ -99,24 +108,24 @@ func (s streamAllocatorSignal) String() string {
 		return "ADJUST_STATE"
 	case streamAllocatorSignalEstimate:
 		return "ESTIMATE"
+	case streamAllocatorSignalFeedback:
+		return "FEEDBACK"
 	case streamAllocatorSignalPeriodicPing:
 		return "PERIODIC_PING"
+	case streamAllocatorSignalProbeClusterSwitch:
+		return "PROBE_CLUSTER_SWITCH"
 	case streamAllocatorSignalSendProbe:
 		return "SEND_PROBE"
-	case streamAllocatorSignalProbeClusterDone:
-		return "PROBE_CLUSTER_DONE"
+	case streamAllocatorSignalPacerProbeObserverClusterComplete:
+		return "PACER_PROBE_OBSERVER_CLUSTER_COMPLETE"
 	case streamAllocatorSignalResume:
 		return "RESUME"
 	case streamAllocatorSignalSetAllowPause:
 		return "SET_ALLOW_PAUSE"
 	case streamAllocatorSignalSetChannelCapacity:
 		return "SET_CHANNEL_CAPACITY"
-		/* STREAM-ALLOCATOR-DATA
-		case streamAllocatorSignalNACK:
-			return "NACK"
-		case streamAllocatorSignalRTCPReceiverReport:
-			return "RTCP_RECEIVER_REPORT"
-		*/
+	case streamAllocatorSignalCongestionStateChange:
+		return "CONGESTION_STATE_CHANGE"
 	default:
 		return fmt.Sprintf("%d", int(s))
 	}
@@ -126,20 +135,90 @@ func (s streamAllocatorSignal) String() string {
 
 type Event struct {
 	*StreamAllocator
-	Signal  streamAllocatorSignal
-	TrackID livekit.TrackID
-	Data    interface{}
+	signal streamAllocatorSignal
+
+	// only one of these fields will be set based on event type
+	trackID                   livekit.TrackID
+	allowPause                bool
+	channelCapacity           int64
+	twccFeedback              *rtcp.TransportLayerCC
+	congestionStateChangeData congestionStateChangeData
+	probeBytesToSend          int
+	probeClusterId            ccutils.ProbeClusterId
+	probeClusterInfo          ccutils.ProbeClusterInfo
 }
 
 func (e Event) String() string {
-	return fmt.Sprintf("StreamAllocator:Event{signal: %s, trackID: %s, data: %+v}", e.Signal, e.TrackID, e.Data)
+	value := ""
+	switch e.signal {
+	case streamAllocatorSignalAllocateTrack, streamAllocatorSignalResume:
+		value = fmt.Sprintf("trackID: %s", e.trackID)
+	case streamAllocatorSignalEstimate, streamAllocatorSignalSetChannelCapacity:
+		value = fmt.Sprintf("channelCapacity: %d", e.channelCapacity)
+	case streamAllocatorSignalFeedback:
+		value = fmt.Sprintf("twccFeedback: %+v", e.twccFeedback)
+	case streamAllocatorSignalProbeClusterSwitch:
+		value = fmt.Sprintf("probeClusterInfo: %+v", e.probeClusterInfo)
+	case streamAllocatorSignalSendProbe:
+		value = fmt.Sprintf("probeBytesToSend: %d", e.probeBytesToSend)
+	case streamAllocatorSignalPacerProbeObserverClusterComplete:
+		value = fmt.Sprintf("probeClusterId: %v", e.probeClusterId)
+	case streamAllocatorSignalSetAllowPause:
+		value = fmt.Sprintf("allowPause: %v", e.allowPause)
+	case streamAllocatorSignalCongestionStateChange:
+		value = fmt.Sprintf("congestStatecChangeData: %+v", e.congestionStateChangeData)
+	}
+
+	if value == "" {
+		return fmt.Sprintf("StreamAllocator:Event{signal: %s}", e.signal)
+	}
+
+	return fmt.Sprintf("StreamAllocator:Event{signal: %s, %s}", e.signal, value)
 }
 
 // ---------------------------------------------------------------------------
 
+type (
+	ProbeMode string
+)
+
+const (
+	ProbeModePadding ProbeMode = "padding"
+	ProbeModeMedia   ProbeMode = "media"
+)
+
+type StreamAllocatorConfig struct {
+	MinChannelCapacity               int64 `yaml:"min_channel_capacity,omitempty"`
+	DisableEstimationUnmanagedTracks bool  `yaml:"disable_etimation_unmanaged_tracks,omitempty"`
+
+	ProbeMode       ProbeMode `yaml:"probe_mode,omitempty"`
+	ProbeOveragePct int64     `yaml:"probe_overage_pct,omitempty"`
+	ProbeMinBps     int64     `yaml:"probe_min_bps,omitempty"`
+
+	PausedMinWait time.Duration `yaml:"paused_min_wait,omitempty"`
+}
+
+var (
+	DefaultStreamAllocatorConfig = StreamAllocatorConfig{
+		MinChannelCapacity:               0,
+		DisableEstimationUnmanagedTracks: false,
+
+		ProbeMode:       ProbeModePadding,
+		ProbeOveragePct: 120,
+		ProbeMinBps:     200_000,
+
+		PausedMinWait: 5 * time.Second,
+	}
+)
+
+// ---------------------------------------------------------------------------
+
 type StreamAllocatorParams struct {
-	Config config.CongestionControlConfig
-	Logger logger.Logger
+	Config    StreamAllocatorConfig
+	BWE       bwe.BWE
+	Pacer     pacer.Pacer
+	RTTGetter func() (float64, bool)
+	Logger    logger.Logger
 }
 
 type StreamAllocator struct {
@@ -147,65 +226,67 @@ type StreamAllocator struct {
 
 	onStreamStateChange func(update *StreamStateUpdate) error
 
-	bwe cc.BandwidthEstimator
+	sendSideBWEInterceptor cc.BandwidthEstimator
 
+	enabled    bool
 	allowPause bool
 
-	lastReceivedEstimate      int64
 	committedChannelCapacity  int64
 	overriddenChannelCapacity int64
 
-	probeController *ProbeController
-
-	prober *Prober
-
-	channelObserver *ChannelObserver
-	// STREAM-ALLOCATOR-DATA rateMonitor     *RateMonitor
+	prober *ccutils.Prober
 
 	videoTracksMu        sync.RWMutex
 	videoTracks          map[livekit.TrackID]*Track
+	videoTracksShadow    []*Track
 	isAllocateAllPending bool
 	rembTrackingSSRC     uint32
 
 	state streamAllocatorState
 
+	activeProbeClusterId   ccutils.ProbeClusterId
+	activeProbeGoalReached bool
+	activeProbeCongesting  bool
+
 	eventsQueue *utils.TypedOpsQueue[Event]
+
+	lastRTTTime time.Time
+
+	pingGeneration atomic.Uint32
 
 	isStopped atomic.Bool
 }
 
-func NewStreamAllocator(params StreamAllocatorParams) *StreamAllocator {
+func NewStreamAllocator(params StreamAllocatorParams, enabled bool, allowPause bool) *StreamAllocator {
 	s := &StreamAllocator{
-		params:     params,
-		allowPause: params.Config.AllowPause,
-		prober: NewProber(ProberParams{
-			Logger: params.Logger,
-		}),
-		// STREAM-ALLOCATOR-DATA rateMonitor: NewRateMonitor(),
-		videoTracks: make(map[livekit.TrackID]*Track),
+		params:               params,
+		enabled:              enabled,
+		allowPause:           allowPause,
+		videoTracks:          make(map[livekit.TrackID]*Track),
+		state:                streamAllocatorStateStable,
+		activeProbeClusterId: ccutils.ProbeClusterIdInvalid,
 		eventsQueue: utils.NewTypedOpsQueue[Event](utils.OpsQueueParams{
 			Name:    "stream-allocator",
 			MinSize: 64,
 			Logger:  params.Logger,
 		}),
+		lastRTTTime: time.Now().Add(-cRTTPullInterval),
 	}
 
-	s.probeController = NewProbeController(ProbeControllerParams{
-		Config: s.params.Config.ProbeConfig,
-		Prober: s.prober,
-		Logger: params.Logger,
+	s.prober = ccutils.NewProber(ccutils.ProberParams{
+		Listener: s,
+		Logger:   params.Logger,
 	})
 
-	s.resetState()
-
-	s.prober.SetProberListener(s)
+	s.params.BWE.SetBWEListener(s)
+	s.params.Pacer.SetPacerProbeObserverListener(s)
 
 	return s
 }
 
 func (s *StreamAllocator) Start() {
 	s.eventsQueue.Start()
-	go s.ping()
+	go s.ping(s.pingGeneration.Inc(), cPingLong)
 }
 
 func (s *StreamAllocator) Stop() {
@@ -215,25 +296,26 @@ func (s *StreamAllocator) Stop() {
 
 	// wait for eventsQueue to be done
 	<-s.eventsQueue.Stop()
-	s.probeController.StopProbe()
+
+	s.maybeStopProbe()
 }
 
 func (s *StreamAllocator) OnStreamStateChange(f func(update *StreamStateUpdate) error) {
 	s.onStreamStateChange = f
 }
 
-func (s *StreamAllocator) SetBandwidthEstimator(bwe cc.BandwidthEstimator) {
-	if bwe != nil {
-		bwe.OnTargetBitrateChange(s.onTargetBitrateChange)
+func (s *StreamAllocator) SetSendSideBWEInterceptor(sendSideBWEInterceptor cc.BandwidthEstimator) {
+	if sendSideBWEInterceptor != nil {
+		sendSideBWEInterceptor.OnTargetBitrateChange(s.onTargetBitrateChange)
 	}
-	s.bwe = bwe
+	s.sendSideBWEInterceptor = sendSideBWEInterceptor
 }
 
 type AddTrackParams struct {
-	Source      livekit.TrackSource
-	Priority    uint8
-	IsSimulcast bool
-	PublisherID livekit.ParticipantID
+	Source         livekit.TrackSource
+	Priority       uint8
+	IsMultiLayered bool
+	PublisherID    livekit.ParticipantID
 }
 
 func (s *StreamAllocator) AddTrack(downTrack *sfu.DownTrack, params AddTrackParams) {
@@ -241,13 +323,14 @@ func (s *StreamAllocator) AddTrack(downTrack *sfu.DownTrack, params AddTrackPara
 		return
 	}
 
-	track := NewTrack(downTrack, params.Source, params.IsSimulcast, params.PublisherID, s.params.Logger)
+	track := NewTrack(downTrack, params.Source, params.IsMultiLayered, params.PublisherID, s.params.Logger)
 	track.SetPriority(params.Priority)
 
 	trackID := livekit.TrackID(downTrack.ID())
 	s.videoTracksMu.Lock()
 	oldTrack := s.videoTracks[trackID]
 	s.videoTracks[trackID] = track
+	s.shadowVideoTracksLocked()
 	s.videoTracksMu.Unlock()
 
 	if oldTrack != nil {
@@ -255,10 +338,7 @@ func (s *StreamAllocator) AddTrack(downTrack *sfu.DownTrack, params AddTrackPara
 	}
 
 	downTrack.SetStreamAllocatorListener(s)
-	if s.prober.IsRunning() {
-		// STREAM-ALLOCATOR-TODO: this can be changed to adapt to probe rate
-		downTrack.SetStreamAllocatorReportInterval(50 * time.Millisecond)
-	}
+	downTrack.SetProbeClusterId(s.activeProbeClusterId)
 
 	s.maybePostEventAllocateTrack(downTrack)
 }
@@ -267,12 +347,13 @@ func (s *StreamAllocator) RemoveTrack(downTrack *sfu.DownTrack) {
 	s.videoTracksMu.Lock()
 	if existing := s.videoTracks[livekit.TrackID(downTrack.ID())]; existing != nil && existing.DownTrack() == downTrack {
 		delete(s.videoTracks, livekit.TrackID(downTrack.ID()))
+		s.shadowVideoTracksLocked()
 	}
 	s.videoTracksMu.Unlock()
 
 	// STREAM-ALLOCATOR-TODO: use any saved bandwidth to re-distribute
 	s.postEvent(Event{
-		Signal: streamAllocatorSignalAdjustState,
+		signal: streamAllocatorSignalAdjustState,
 	})
 }
 
@@ -284,7 +365,7 @@ func (s *StreamAllocator) SetTrackPriority(downTrack *sfu.DownTrack, priority ui
 			// do a full allocation on a track priority change to keep it simple
 			s.isAllocateAllPending = true
 			s.postEvent(Event{
-				Signal: streamAllocatorSignalAllocateAllTracks,
+				signal: streamAllocatorSignalAllocateAllTracks,
 			})
 		}
 	}
@@ -293,23 +374,16 @@ func (s *StreamAllocator) SetTrackPriority(downTrack *sfu.DownTrack, priority ui
 
 func (s *StreamAllocator) SetAllowPause(allowPause bool) {
 	s.postEvent(Event{
-		Signal: streamAllocatorSignalSetAllowPause,
-		Data:   allowPause,
+		signal:     streamAllocatorSignalSetAllowPause,
+		allowPause: allowPause,
 	})
 }
 
 func (s *StreamAllocator) SetChannelCapacity(channelCapacity int64) {
 	s.postEvent(Event{
-		Signal: streamAllocatorSignalSetChannelCapacity,
-		Data:   channelCapacity,
+		signal:          streamAllocatorSignalSetChannelCapacity,
+		channelCapacity: channelCapacity,
 	})
-}
-
-func (s *StreamAllocator) resetState() {
-	s.channelObserver = s.newChannelObserverNonProbe()
-	s.probeController.Reset()
-
-	s.state = streamAllocatorStateStable
 }
 
 // called when a new REMB is received (receive side bandwidth estimation)
@@ -344,19 +418,15 @@ func (s *StreamAllocator) OnREMB(downTrack *sfu.DownTrack, remb *rtcp.ReceiverEs
 		return
 	}
 
-	track := s.videoTracks[livekit.TrackID(downTrack.ID())]
 	downTrackSSRC := uint32(0)
+	downTrackSSRCRTX := uint32(0)
+	track := s.videoTracks[livekit.TrackID(downTrack.ID())]
 	if track != nil {
 		downTrackSSRC = track.DownTrack().SSRC()
+		downTrackSSRCRTX = track.DownTrack().SSRCRTX()
 	}
 
-	found := false
-	for _, ssrc := range remb.SSRCs {
-		if ssrc == s.rembTrackingSSRC {
-			found = true
-			break
-		}
-	}
+	found := slices.Contains(remb.SSRCs, s.rembTrackingSSRC)
 	if !found {
 		if len(remb.SSRCs) == 0 {
 			s.params.Logger.Warnw("stream allocator: no SSRC to track REMB", nil)
@@ -365,13 +435,20 @@ func (s *StreamAllocator) OnREMB(downTrack *sfu.DownTrack, remb *rtcp.ReceiverEs
 		}
 
 		// try to lock to track which is sending this update
-		if downTrackSSRC != 0 {
-			for _, ssrc := range remb.SSRCs {
-				if ssrc == downTrackSSRC {
-					s.rembTrackingSSRC = downTrackSSRC
-					found = true
-					break
-				}
+		for _, ssrc := range remb.SSRCs {
+			if ssrc == 0 {
+				continue
+			}
+
+			if ssrc == downTrackSSRC {
+				s.rembTrackingSSRC = downTrackSSRC
+				found = true
+				break
+			}
+			if ssrc == downTrackSSRCRTX {
+				s.rembTrackingSSRC = downTrackSSRCRTX
+				found = true
+				break
 			}
 		}
 
@@ -380,30 +457,46 @@ func (s *StreamAllocator) OnREMB(downTrack *sfu.DownTrack, remb *rtcp.ReceiverEs
 		}
 	}
 
-	if s.rembTrackingSSRC == 0 || s.rembTrackingSSRC != downTrackSSRC {
+	if s.rembTrackingSSRC == 0 || (s.rembTrackingSSRC != downTrackSSRC && s.rembTrackingSSRC != downTrackSSRCRTX) {
 		s.videoTracksMu.Unlock()
 		return
 	}
 	s.videoTracksMu.Unlock()
 
 	s.postEvent(Event{
-		Signal: streamAllocatorSignalEstimate,
-		Data:   int64(remb.Bitrate),
+		signal:          streamAllocatorSignalEstimate,
+		channelCapacity: int64(remb.Bitrate),
 	})
 }
 
 // called when a new transport-cc feedback is received
 func (s *StreamAllocator) OnTransportCCFeedback(downTrack *sfu.DownTrack, fb *rtcp.TransportLayerCC) {
-	if s.bwe != nil {
-		s.bwe.WriteRTCP([]rtcp.Packet{fb}, nil)
-	}
+	s.postEvent(Event{
+		signal:       streamAllocatorSignalFeedback,
+		twccFeedback: fb,
+	})
 }
 
 // called when target bitrate changes (send side bandwidth estimation)
 func (s *StreamAllocator) onTargetBitrateChange(bitrate int) {
 	s.postEvent(Event{
-		Signal: streamAllocatorSignalEstimate,
-		Data:   int64(bitrate),
+		signal:          streamAllocatorSignalEstimate,
+		channelCapacity: int64(bitrate),
+	})
+}
+
+// called when congestion state changes (send side bandwidth estimation)
+type congestionStateChangeData struct {
+	fromState                         bwe.CongestionState
+	toState                           bwe.CongestionState
+	estimatedAvailableChannelCapacity int64
+}
+
+// BWEListener implementation
+func (s *StreamAllocator) OnCongestionStateChange(fromState bwe.CongestionState, toState bwe.CongestionState, estimatedAvailableChannelCapacity int64) {
+	s.postEvent(Event{
+		signal:                    streamAllocatorSignalCongestionStateChange,
+		congestionStateChangeData: congestionStateChangeData{fromState, toState, estimatedAvailableChannelCapacity},
 	})
 }
 
@@ -445,8 +538,8 @@ func (s *StreamAllocator) OnSubscribedLayerChanged(downTrack *sfu.DownTrack, lay
 
 	if shouldPost {
 		s.postEvent(Event{
-			Signal:  streamAllocatorSignalAllocateTrack,
-			TrackID: livekit.TrackID(downTrack.ID()),
+			signal:  streamAllocatorSignalAllocateTrack,
+			trackID: livekit.TrackID(downTrack.ID()),
 		})
 	}
 }
@@ -454,63 +547,33 @@ func (s *StreamAllocator) OnSubscribedLayerChanged(downTrack *sfu.DownTrack, lay
 // called when forwarder resumes a track
 func (s *StreamAllocator) OnResume(downTrack *sfu.DownTrack) {
 	s.postEvent(Event{
-		Signal:  streamAllocatorSignalResume,
-		TrackID: livekit.TrackID(downTrack.ID()),
+		signal:  streamAllocatorSignalResume,
+		trackID: livekit.TrackID(downTrack.ID()),
 	})
 }
 
-// called by a video DownTrack to report packet send
-func (s *StreamAllocator) OnPacketsSent(downTrack *sfu.DownTrack, size int) {
-	s.prober.PacketsSent(size)
-}
-
-/* STREAM-ALLOCATOR-DATA
-// called by a video DownTrack when it processes NACKs
-func (s *StreamAllocator) OnNACK(downTrack *sfu.DownTrack, nackInfos []sfu.NackInfo) {
+// called when probe cluster changes
+func (s *StreamAllocator) OnProbeClusterSwitch(pci ccutils.ProbeClusterInfo) {
 	s.postEvent(Event{
-		Signal:  streamAllocatorSignalNACK,
-		TrackID: livekit.TrackID(downTrack.ID()),
-		Data:    nackInfos,
+		signal:           streamAllocatorSignalProbeClusterSwitch,
+		probeClusterInfo: pci,
 	})
 }
-
-// called by a video DownTrack when it receives an RTCP Receiver Report
-// STREAM-ALLOCATOR-TODO: this should probably be done for audio tracks also
-func (s *StreamAllocator) OnRTCPReceiverReport(downTrack *sfu.DownTrack, rr rtcp.ReceptionReport) {
-	s.postEvent(Event{
-		Signal:  streamAllocatorSignalRTCPReceiverReport,
-		TrackID: livekit.TrackID(downTrack.ID()),
-		Data:    rr,
-	})
-}
-*/
 
 // called when prober wants to send packet(s)
 func (s *StreamAllocator) OnSendProbe(bytesToSend int) {
 	s.postEvent(Event{
-		Signal: streamAllocatorSignalSendProbe,
-		Data:   bytesToSend,
+		signal:           streamAllocatorSignalSendProbe,
+		probeBytesToSend: bytesToSend,
 	})
 }
 
-// called when prober finishes a probe cluster, could be called when prober is reset which stops an active cluster
-func (s *StreamAllocator) OnProbeClusterDone(info ProbeClusterInfo) {
+// called when pacer probe observer observes a cluster completion
+func (s *StreamAllocator) OnPacerProbeObserverClusterComplete(probeClusterId ccutils.ProbeClusterId) {
 	s.postEvent(Event{
-		Signal: streamAllocatorSignalProbeClusterDone,
-		Data:   info,
+		signal:         streamAllocatorSignalPacerProbeObserverClusterComplete,
+		probeClusterId: probeClusterId,
 	})
-}
-
-// called when prober active state changes
-func (s *StreamAllocator) OnActiveChanged(isActive bool) {
-	for _, t := range s.getTracks() {
-		if isActive {
-			// STREAM-ALLOCATOR-TODO: this can be changed to adapt to probe rate
-			t.DownTrack().SetStreamAllocatorReportInterval(50 * time.Millisecond)
-		} else {
-			t.DownTrack().ClearStreamAllocatorReportInterval()
-		}
-	}
 }
 
 // called to check if track should participate in BWE
@@ -527,6 +590,10 @@ func (s *StreamAllocator) IsBWEEnabled(downTrack *sfu.DownTrack) bool {
 	}
 
 	return true
+}
+
+func (s *StreamAllocator) BWEType() bwe.BWEType {
+	return s.params.BWE.Type()
 }
 
 // called to check if track subscription mute can be applied
@@ -551,24 +618,24 @@ func (s *StreamAllocator) maybePostEventAllocateTrack(downTrack *sfu.DownTrack) 
 
 	if shouldPost {
 		s.postEvent(Event{
-			Signal:  streamAllocatorSignalAllocateTrack,
-			TrackID: livekit.TrackID(downTrack.ID()),
+			signal:  streamAllocatorSignalAllocateTrack,
+			trackID: livekit.TrackID(downTrack.ID()),
 		})
 	}
 }
 
-func (s *StreamAllocator) ping() {
-	ticker := time.NewTicker(100 * time.Millisecond)
+func (s *StreamAllocator) ping(pingGeneration uint32, interval time.Duration) {
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
 		<-ticker.C
-		if s.isStopped.Load() {
+		if s.isStopped.Load() || (pingGeneration != s.pingGeneration.Load()) {
 			return
 		}
 
 		s.postEvent(Event{
-			Signal: streamAllocatorSignalPeriodicPing,
+			signal: streamAllocatorSignalPeriodicPing,
 		})
 	}
 }
@@ -576,7 +643,7 @@ func (s *StreamAllocator) ping() {
 func (s *StreamAllocator) postEvent(event Event) {
 	event.StreamAllocator = s
 	s.eventsQueue.Enqueue(func(event Event) {
-		switch event.Signal {
+		switch event.signal {
 		case streamAllocatorSignalAllocateTrack:
 			event.handleSignalAllocateTrack(event)
 		case streamAllocatorSignalAllocateAllTracks:
@@ -585,31 +652,31 @@ func (s *StreamAllocator) postEvent(event Event) {
 			event.handleSignalAdjustState(event)
 		case streamAllocatorSignalEstimate:
 			event.handleSignalEstimate(event)
+		case streamAllocatorSignalFeedback:
+			event.handleSignalFeedback(event)
 		case streamAllocatorSignalPeriodicPing:
 			event.handleSignalPeriodicPing(event)
+		case streamAllocatorSignalProbeClusterSwitch:
+			event.handleSignalProbeClusterSwitch(event)
 		case streamAllocatorSignalSendProbe:
 			event.handleSignalSendProbe(event)
-		case streamAllocatorSignalProbeClusterDone:
-			event.handleSignalProbeClusterDone(event)
+		case streamAllocatorSignalPacerProbeObserverClusterComplete:
+			event.handleSignalPacerProbeObserverClusterComplete(event)
 		case streamAllocatorSignalResume:
 			event.handleSignalResume(event)
 		case streamAllocatorSignalSetAllowPause:
 			event.handleSignalSetAllowPause(event)
 		case streamAllocatorSignalSetChannelCapacity:
 			event.handleSignalSetChannelCapacity(event)
-			/* STREAM-ALLOCATOR-DATA
-			case streamAllocatorSignalNACK:
-				event.s.handleSignalNACK(event)
-			case streamAllocatorSignalRTCPReceiverReport:
-				event.s.handleSignalRTCPReceiverReport(event)
-			*/
+		case streamAllocatorSignalCongestionStateChange:
+			s.handleSignalCongestionStateChange(event)
 		}
 	}, event)
 }
 
 func (s *StreamAllocator) handleSignalAllocateTrack(event Event) {
 	s.videoTracksMu.Lock()
-	track := s.videoTracks[event.TrackID]
+	track := s.videoTracks[event.trackID]
 	if track != nil {
 		track.SetDirty(false)
 	}
@@ -635,28 +702,67 @@ func (s *StreamAllocator) handleSignalAdjustState(Event) {
 }
 
 func (s *StreamAllocator) handleSignalEstimate(event Event) {
-	receivedEstimate, _ := event.Data.(int64)
-	s.lastReceivedEstimate = receivedEstimate
-	// s.monitorRate(receivedEstimate)
+	// always update NACKs
+	packetDelta, repeatedNackDelta := s.getNackDelta()
 
-	// while probing, maintain estimate separately to enable keeping current committed estimate if probe fails
-	if s.probeController.IsInProbe() {
-		s.handleNewEstimateInProbe()
-	} else {
-		s.handleNewEstimateInNonProbe()
+	s.params.BWE.HandleREMB(
+		event.channelCapacity,
+		s.getExpectedBandwidthUsage(),
+		packetDelta,
+		repeatedNackDelta,
+	)
+}
+
+func (s *StreamAllocator) handleSignalFeedback(event Event) {
+	fb := event.twccFeedback
+	if s.sendSideBWEInterceptor != nil {
+		s.sendSideBWEInterceptor.WriteRTCP([]rtcp.Packet{fb}, nil)
 	}
+
+	s.params.BWE.HandleTWCCFeedback(fb)
 }
 
 func (s *StreamAllocator) handleSignalPeriodicPing(Event) {
-	// finalize probe if necessary
-	trend, _ := s.channelObserver.GetTrend()
-	isHandled, isNotFailing, isGoalReached := s.probeController.MaybeFinalizeProbe(
-		s.channelObserver.HasEnoughEstimateSamples(),
-		trend,
-		s.channelObserver.GetLowestEstimate(),
-	)
-	if isHandled {
-		s.onProbeDone(isNotFailing, isGoalReached)
+	// if pause is allowed, there may be no packets sent and BWE could be in congested state,
+	// reset BWE if that persists for a while
+	if s.allowPause && s.state == streamAllocatorStateDeficient && s.params.BWE.CongestionState() != bwe.CongestionStateNone && s.params.Pacer.TimeSinceLastSentPacket() > s.params.Config.PausedMinWait {
+		s.params.Logger.Infow("stream allocator: resetting bwe to enable probing")
+		s.maybeStopProbe()
+		s.params.BWE.Reset()
+
+		// as BWE is reset, there is no finalizing for active cluster, so reset active cluster id
+		s.activeProbeClusterId = ccutils.ProbeClusterIdInvalid
+	}
+
+	if s.activeProbeClusterId != ccutils.ProbeClusterIdInvalid {
+		if !s.activeProbeCongesting && !s.activeProbeGoalReached && s.params.BWE.ProbeClusterIsGoalReached() {
+			s.params.Logger.Debugw(
+				"stream allocator: probe goal reached",
+				"activeProbeClusterId", s.activeProbeClusterId,
+			)
+			s.activeProbeGoalReached = true
+			s.maybeStopProbe()
+		}
+
+		// finalize any probe that may have finished/aborted
+		if probeSignal, channelCapacity, isFinalized := s.params.BWE.ProbeClusterFinalize(); isFinalized {
+			s.params.Logger.Debugw(
+				"stream allocator: probe result",
+				"activeProbeClusterId", s.activeProbeClusterId,
+				"probeSignal", probeSignal,
+				"channelCapacity", channelCapacity,
+			)
+
+			s.activeProbeClusterId = ccutils.ProbeClusterIdInvalid
+
+			if probeSignal != ccutils.ProbeSignalCongesting {
+				if channelCapacity > s.committedChannelCapacity {
+					s.committedChannelCapacity = channelCapacity
+				}
+
+				s.maybeBoostDeficientTracks()
+			}
+		}
 	}
 
 	// probe if necessary and timing is right
@@ -664,18 +770,41 @@ func (s *StreamAllocator) handleSignalPeriodicPing(Event) {
 		s.maybeProbe()
 	}
 
-	// s.updateTracksHistory()
+	if time.Since(s.lastRTTTime) > cRTTPullInterval {
+		s.lastRTTTime = time.Now()
+
+		if s.params.RTTGetter != nil {
+			if rtt, ok := s.params.RTTGetter(); ok {
+				s.params.BWE.UpdateRTT(rtt)
+			}
+		}
+	}
+}
+
+func (s *StreamAllocator) handleSignalProbeClusterSwitch(event Event) {
+	pci := event.probeClusterInfo
+	s.activeProbeClusterId = pci.Id
+	s.activeProbeGoalReached = false
+	s.activeProbeCongesting = false
+
+	s.params.BWE.ProbeClusterStarting(pci)
+
+	s.params.Pacer.StartProbeCluster(pci)
+
+	for _, t := range s.getVideoTracks() {
+		t.DownTrack().SetProbeClusterId(pci.Id)
+	}
 }
 
 func (s *StreamAllocator) handleSignalSendProbe(event Event) {
-	bytesToSend := event.Data.(int)
+	bytesToSend := event.probeBytesToSend
 	if bytesToSend <= 0 {
 		return
 	}
 
 	bytesSent := 0
-	for _, track := range s.getTracks() {
-		sent := track.WritePaddingRTP(bytesToSend)
+	for _, track := range s.getVideoTracks() {
+		sent := track.WriteProbePackets(bytesToSend)
 		bytesSent += sent
 		bytesToSend -= sent
 		if bytesToSend <= 0 {
@@ -683,19 +812,23 @@ func (s *StreamAllocator) handleSignalSendProbe(event Event) {
 		}
 	}
 
-	if bytesSent != 0 {
-		s.prober.ProbeSent(bytesSent)
-	}
+	s.prober.ProbesSent(bytesSent)
 }
 
-func (s *StreamAllocator) handleSignalProbeClusterDone(event Event) {
-	info, _ := event.Data.(ProbeClusterInfo)
-	s.probeController.ProbeClusterDone(info)
+func (s *StreamAllocator) handleSignalPacerProbeObserverClusterComplete(event Event) {
+	pci := s.params.Pacer.EndProbeCluster(event.probeClusterId)
+
+	for _, t := range s.getVideoTracks() {
+		t.DownTrack().SwapProbeClusterId(pci.Id, ccutils.ProbeClusterIdInvalid)
+	}
+
+	s.params.BWE.ProbeClusterDone(pci)
+	s.prober.ClusterDone(pci)
 }
 
 func (s *StreamAllocator) handleSignalResume(event Event) {
 	s.videoTracksMu.Lock()
-	track := s.videoTracks[event.TrackID]
+	track := s.videoTracks[event.trackID]
 	updated := track != nil && track.SetStreamState(StreamStateActive)
 	s.videoTracksMu.Unlock()
 
@@ -707,11 +840,11 @@ func (s *StreamAllocator) handleSignalResume(event Event) {
 }
 
 func (s *StreamAllocator) handleSignalSetAllowPause(event Event) {
-	s.allowPause = event.Data.(bool)
+	s.allowPause = event.allowPause
 }
 
 func (s *StreamAllocator) handleSignalSetChannelCapacity(event Event) {
-	s.overriddenChannelCapacity = event.Data.(int64)
+	s.overriddenChannelCapacity = event.channelCapacity
 	if s.overriddenChannelCapacity > 0 {
 		s.params.Logger.Infow("allocating on override channel capacity", "override", s.overriddenChannelCapacity)
 		s.allocateAllTracks()
@@ -720,31 +853,48 @@ func (s *StreamAllocator) handleSignalSetChannelCapacity(event Event) {
 	}
 }
 
-/* STREAM-ALLOCATOR-DATA
-func (s *StreamAllocator) handleSignalNACK(event Event) {
-	nackInfos := event.Data.([]sfu.NackInfo)
+func (s *StreamAllocator) handleSignalCongestionStateChange(event Event) {
+	cscd := event.congestionStateChangeData
+	if cscd.toState != bwe.CongestionStateNone {
+		// end/abort any running probe if channel is not clear
+		s.maybeStopProbe()
+	}
 
-	s.videoTracksMu.Lock()
-	track := s.videoTracks[event.TrackID]
-	s.videoTracksMu.Unlock()
+	// some tracks may have been held at sub-optimal allocation
+	// during early warning hold (if there was one)
+	if isHoldableCongestionState(cscd.fromState) && cscd.toState == bwe.CongestionStateNone && s.state == streamAllocatorStateStable {
+		update := NewStreamStateUpdate()
+		for _, track := range s.getVideoTracks() {
+			allocation := track.AllocateOptimal(cFlagAllowOvershootWhileOptimal, false)
+			updateStreamStateChange(track, allocation, update)
+		}
+		s.maybeSendUpdate(update)
+	}
 
-	if track != nil {
-		track.UpdateNack(nackInfos)
+	if cscd.toState == bwe.CongestionStateCongested {
+		if s.activeProbeClusterId != ccutils.ProbeClusterIdInvalid {
+			if !s.activeProbeCongesting {
+				s.activeProbeCongesting = true
+				s.params.Logger.Debugw(
+					"stream allocator: channel congestion detected, not updating channel capacity in active probe",
+					"old(bps)", s.committedChannelCapacity,
+					"new(bps)", cscd.estimatedAvailableChannelCapacity,
+					"expectedUsage(bps)", s.getExpectedBandwidthUsage(),
+				)
+			}
+		} else {
+			s.params.Logger.Debugw(
+				"stream allocator: channel congestion detected, updating channel capacity",
+				"old(bps)", s.committedChannelCapacity,
+				"new(bps)", cscd.estimatedAvailableChannelCapacity,
+				"expectedUsage(bps)", s.getExpectedBandwidthUsage(),
+			)
+			s.committedChannelCapacity = cscd.estimatedAvailableChannelCapacity
+
+			s.allocateAllTracks()
+		}
 	}
 }
-
-func (s *StreamAllocator) handleSignalRTCPReceiverReport(event Event) {
-	rr := event.Data.(rtcp.ReceptionReport)
-
-	s.videoTracksMu.Lock()
-	track := s.videoTracks[event.TrackID]
-	s.videoTracksMu.Unlock()
-
-	if track != nil {
-		track.ProcessRTCPReceiverReport(rr)
-	}
-}
-*/
 
 func (s *StreamAllocator) setState(state streamAllocatorState) {
 	if s.state == state {
@@ -754,14 +904,21 @@ func (s *StreamAllocator) setState(state streamAllocatorState) {
 	s.params.Logger.Infow("stream allocator: state change", "from", s.state, "to", state)
 	s.state = state
 
-	// reset probe to enforce a delay after state change before probing
-	s.probeController.Reset()
-	// a fresh channel observer after state transition to get clean data
-	s.channelObserver = s.newChannelObserverNonProbe()
+	// restart everything when state is STABLE
+	if state == streamAllocatorStateStable {
+		s.maybeStopProbe()
+
+		s.params.BWE.Reset()
+
+		s.activeProbeClusterId = ccutils.ProbeClusterIdInvalid
+		go s.ping(s.pingGeneration.Inc(), cPingLong)
+	} else {
+		go s.ping(s.pingGeneration.Inc(), cPingShort)
+	}
 }
 
 func (s *StreamAllocator) adjustState() {
-	for _, track := range s.getTracks() {
+	for _, track := range s.getVideoTracks() {
 		if track.IsDeficient() {
 			s.setState(streamAllocatorStateDeficient)
 			return
@@ -771,107 +928,15 @@ func (s *StreamAllocator) adjustState() {
 	s.setState(streamAllocatorStateStable)
 }
 
-func (s *StreamAllocator) handleNewEstimateInProbe() {
-	// always update NACKs, even if aborted
-	packetDelta, repeatedNackDelta := s.getNackDelta()
-
-	if s.probeController.DoesProbeNeedFinalize() {
-		// waiting for aborted probe to finalize
-		return
-	}
-
-	s.channelObserver.AddEstimate(s.lastReceivedEstimate)
-	s.channelObserver.AddNack(packetDelta, repeatedNackDelta)
-
-	trend, _ := s.channelObserver.GetTrend()
-	s.probeController.CheckProbe(trend, s.channelObserver.GetHighestEstimate())
-}
-
-func (s *StreamAllocator) handleNewEstimateInNonProbe() {
-	s.channelObserver.AddEstimate(s.lastReceivedEstimate)
-
-	packetDelta, repeatedNackDelta := s.getNackDelta()
-	s.channelObserver.AddNack(packetDelta, repeatedNackDelta)
-
-	trend, reason := s.channelObserver.GetTrend()
-	if trend != ChannelTrendCongesting {
-		return
-	}
-
-	var estimateToCommit int64
-	expectedBandwidthUsage := s.getExpectedBandwidthUsage()
-	switch reason {
-	case ChannelCongestionReasonLoss:
-		estimateToCommit = int64(float64(expectedBandwidthUsage) * (1.0 - s.params.Config.NackRatioAttenuator*s.channelObserver.GetNackRatio()))
-	default:
-		estimateToCommit = s.lastReceivedEstimate
-	}
-	if estimateToCommit > s.lastReceivedEstimate {
-		estimateToCommit = s.lastReceivedEstimate
-	}
-
-	commitThreshold := int64(s.params.Config.ExpectedUsageThreshold * float64(expectedBandwidthUsage))
-	action := "applying"
-	if estimateToCommit > commitThreshold {
-		action = "skipping"
-	}
-
-	if action == "applying" {
-		s.params.Logger.Infow(
-			fmt.Sprintf("stream allocator: channel congestion detected, %s channel capacity update", action),
-			"reason", reason,
-			"old(bps)", s.committedChannelCapacity,
-			"new(bps)", estimateToCommit,
-			"lastReceived(bps)", s.lastReceivedEstimate,
-			"expectedUsage(bps)", expectedBandwidthUsage,
-			"commitThreshold(bps)", commitThreshold,
-			"channel", s.channelObserver.ToString(),
-		)
-	} else {
-		s.params.Logger.Debugw(
-			fmt.Sprintf("stream allocator: channel congestion detected, %s channel capacity update", action),
-			"reason", reason,
-			"old(bps)", s.committedChannelCapacity,
-			"new(bps)", estimateToCommit,
-			"lastReceived(bps)", s.lastReceivedEstimate,
-			"expectedUsage(bps)", expectedBandwidthUsage,
-			"commitThreshold(bps)", commitThreshold,
-			"channel", s.channelObserver.ToString(),
-		)
-	}
-	/* STREAM-ALLOCATOR-DATA
-	s.params.Logger.Debugw(
-		fmt.Sprintf("stream allocator: channel congestion detected, %s channel capacity: experimental", action),
-		"rateHistory", s.rateMonitor.GetHistory(),
-		"expectedQueuing", s.rateMonitor.GetQueuingGuess(),
-		"nackHistory", s.channelObserver.GetNackHistory(),
-		"trackHistory", s.getTracksHistory(),
-	)
-	*/
-	if estimateToCommit > commitThreshold {
-		// estimate to commit is either higher or within tolerance of expected uage, skip committing and re-allocating
-		return
-	}
-
-	s.committedChannelCapacity = estimateToCommit
-
-	// reset to get new set of samples for next trend
-	s.channelObserver = s.newChannelObserverNonProbe()
-
-	// reset probe to ensure it does not start too soon after a downward trend
-	s.probeController.Reset()
-
-	s.allocateAllTracks()
-}
-
 func (s *StreamAllocator) allocateTrack(track *Track) {
-	// abort any probe that may be running when a track specific change needs allocation
-	s.probeController.AbortProbe()
+	// end/abort any probe that may be running when a track specific change needs allocation
+	s.maybeStopProbe()
 
 	// if not deficient, free pass allocate track
-	if !s.params.Config.Enabled || s.state == streamAllocatorStateStable || !track.IsManaged() {
+	bweCongestionState := s.params.BWE.CongestionState()
+	if !s.enabled || (s.state == streamAllocatorStateStable && !isDeficientCongestionState(bweCongestionState)) || !track.IsManaged() {
 		update := NewStreamStateUpdate()
-		allocation := track.AllocateOptimal(FlagAllowOvershootWhileOptimal)
+		allocation := track.AllocateOptimal(cFlagAllowOvershootWhileOptimal, isHoldableCongestionState(bweCongestionState))
 		updateStreamStateChange(track, allocation, update)
 		s.maybeSendUpdate(update)
 		return
@@ -897,7 +962,7 @@ func (s *StreamAllocator) allocateTrack(track *Track) {
 	//        track needing change is not currently streaming, i. e. it has to be resumed.
 	//
 	track.ProvisionalAllocatePrepare()
-	transition := track.ProvisionalAllocateGetCooperativeTransition(FlagAllowOvershootWhileDeficient)
+	transition := track.ProvisionalAllocateGetCooperativeTransition(cFlagAllowOvershootWhileDeficient)
 
 	// downgrade, giving back bits
 	if transition.From.GreaterThan(transition.To) {
@@ -943,7 +1008,7 @@ func (s *StreamAllocator) allocateTrack(track *Track) {
 					availableChannelCapacity,
 					layer,
 					s.allowPause,
-					FlagAllowOvershootWhileDeficient,
+					cFlagAllowOvershootWhileDeficient,
 				)
 				if availableChannelCapacity < usedChannelCapacity {
 					break alloc_loop
@@ -969,14 +1034,14 @@ func (s *StreamAllocator) allocateTrack(track *Track) {
 		}
 
 		track.ProvisionalAllocateReset()
-		transition = track.ProvisionalAllocateGetCooperativeTransition(FlagAllowOvershootWhileDeficient) // get transition again to reset above allocation attempt using available headroom
+		transition = track.ProvisionalAllocateGetCooperativeTransition(cFlagAllowOvershootWhileDeficient) // get transition again to reset above allocation attempt using available headroom
 	}
 
 	// if there is not enough headroom, try to redistribute starting with tracks that are closest to their desired.
 	bandwidthAcquired := int64(0)
 	var contributingTracks []*Track
 
-	minDistanceSorted := s.getMinDistanceSorted(track)
+	minDistanceSorted := s.getMinDistanceSortedVideoTracks(track)
 	for _, t := range minDistanceSorted {
 		t.ProvisionalAllocatePrepare()
 	}
@@ -1019,54 +1084,40 @@ func (s *StreamAllocator) allocateTrack(track *Track) {
 	s.adjustState()
 }
 
-func (s *StreamAllocator) onProbeDone(isNotFailing bool, isGoalReached bool) {
-	highestEstimateInProbe := s.channelObserver.GetHighestEstimate()
-
-	//
-	// Reset estimator at the end of a probe irrespective of probe result to get fresh readings.
-	// With a failed probe, the latest estimate could be lower than committed estimate.
-	// As bandwidth estimator (remote in REMB case, local in TWCC case) holds state,
-	// subsequent estimates could start from the lower point. That should not trigger a
-	// downward trend and get latched to committed estimate as that would trigger a re-allocation.
-	// With fresh readings, as long as the trend is not going downward, it will not get latched.
-	//
-	// NOTE: With TWCC, it is possible to reset bandwidth estimation to clean state as
-	// the send side is in full control of bandwidth estimation.
-	//
-	channelObserverString := s.channelObserver.ToString()
-	s.channelObserver = s.newChannelObserverNonProbe()
-	s.params.Logger.Debugw(
-		"probe done",
-		"isNotFailing", isNotFailing,
-		"isGoalReached", isGoalReached,
-		"committedEstimate", s.committedChannelCapacity,
-		"highestEstimate", highestEstimateInProbe,
-		"channel", channelObserverString,
-	)
-	if !isNotFailing {
+func (s *StreamAllocator) maybeStopProbe() {
+	if s.activeProbeClusterId == ccutils.ProbeClusterIdInvalid {
 		return
 	}
 
-	if highestEstimateInProbe > s.committedChannelCapacity {
-		s.committedChannelCapacity = highestEstimateInProbe
+	pci := s.params.Pacer.EndProbeCluster(s.activeProbeClusterId)
+
+	for _, t := range s.getVideoTracks() {
+		t.DownTrack().SwapProbeClusterId(pci.Id, ccutils.ProbeClusterIdInvalid)
 	}
 
-	s.maybeBoostDeficientTracks()
+	s.params.BWE.ProbeClusterDone(pci)
+	s.prober.Reset(pci)
 }
 
 func (s *StreamAllocator) maybeBoostDeficientTracks() {
 	availableChannelCapacity := s.getAvailableHeadroom(false)
 	if availableChannelCapacity <= 0 {
+		s.params.Logger.Debugw(
+			"stream allocator: no available headroom to boost deficient tracks",
+			"committedChannelCapacity", s.committedChannelCapacity,
+			"availableChannelCapacity", availableChannelCapacity,
+			"expectedBandwidthUsage", s.getExpectedBandwidthUsage(),
+		)
 		return
 	}
 
 	update := NewStreamStateUpdate()
 
-	sortedTracks := s.getMaxDistanceSortedDeficient()
+	sortedTracks := s.getMaxDistanceSortedDeficientVideoTracks()
 boost_loop:
 	for {
 		for idx, track := range sortedTracks {
-			allocation, boosted := track.AllocateNextHigher(availableChannelCapacity, FlagAllowOvershootInCatchup)
+			allocation, boosted := track.AllocateNextHigher(availableChannelCapacity, cFlagAllowOvershootInCatchup)
 			if !boosted {
 				if idx == len(sortedTracks)-1 {
 					// all tracks tried
@@ -1084,7 +1135,7 @@ boost_loop:
 
 			break // sort again below as the track that was just boosted could still be farthest from its desired
 		}
-		sortedTracks = s.getMaxDistanceSortedDeficient()
+		sortedTracks = s.getMaxDistanceSortedDeficientVideoTracks()
 		if len(sortedTracks) == 0 {
 			break // nothing available to boost
 		}
@@ -1096,7 +1147,7 @@ boost_loop:
 }
 
 func (s *StreamAllocator) allocateAllTracks() {
-	if !s.params.Config.Enabled {
+	if !s.enabled {
 		// nothing else to do when disabled
 		return
 	}
@@ -1121,13 +1172,13 @@ func (s *StreamAllocator) allocateAllTracks() {
 	// This pass is to find out if there is any leftover channel capacity after allocating exempt tracks.
 	// Exempt tracks are given optimal allocation (i. e. no bandwidth constraint) so that they do not fail allocation.
 	//
-	videoTracks := s.getTracks()
+	videoTracks := s.getVideoTracks()
 	for _, track := range videoTracks {
 		if track.IsManaged() {
 			continue
 		}
 
-		allocation := track.AllocateOptimal(FlagAllowOvershootExemptTrackWhileDeficient)
+		allocation := track.AllocateOptimal(cFlagAllowOvershootExemptTrackWhileDeficient, false)
 		updateStreamStateChange(track, allocation, update)
 
 		// STREAM-ALLOCATOR-TODO: optimistic allocation before bitrate is available will return 0. How to account for that?
@@ -1150,7 +1201,7 @@ func (s *StreamAllocator) allocateAllTracks() {
 			updateStreamStateChange(track, allocation, update)
 		}
 	} else {
-		sorted := s.getSorted()
+		sorted := s.getSortedVideoTracks()
 		for _, track := range sorted {
 			track.ProvisionalAllocatePrepare()
 		}
@@ -1163,7 +1214,7 @@ func (s *StreamAllocator) allocateAllTracks() {
 				}
 
 				for _, track := range sorted {
-					_, usedChannelCapacity := track.ProvisionalAllocate(availableChannelCapacity, layer, s.allowPause, FlagAllowOvershootWhileDeficient)
+					_, usedChannelCapacity := track.ProvisionalAllocate(availableChannelCapacity, layer, s.allowPause, cFlagAllowOvershootWhileDeficient)
 					availableChannelCapacity -= usedChannelCapacity
 					if availableChannelCapacity < 0 {
 						availableChannelCapacity = 0
@@ -1227,7 +1278,7 @@ func (s *StreamAllocator) getAvailableChannelCapacity(allowOverride bool) int64 
 
 func (s *StreamAllocator) getExpectedBandwidthUsage() int64 {
 	expected := int64(0)
-	for _, track := range s.getTracks() {
+	for _, track := range s.getVideoTracks() {
 		expected += track.BandwidthRequested()
 	}
 
@@ -1236,14 +1287,8 @@ func (s *StreamAllocator) getExpectedBandwidthUsage() int64 {
 
 func (s *StreamAllocator) getExpectedBandwidthUsageWithoutTracks(filteredTracks []*Track) int64 {
 	expected := int64(0)
-	for _, track := range s.getTracks() {
-		filtered := false
-		for _, ft := range filteredTracks {
-			if ft == track {
-				filtered = true
-				break
-			}
-		}
+	for _, track := range s.getVideoTracks() {
+		filtered := slices.Contains(filteredTracks, track)
 		if !filtered {
 			expected += track.BandwidthRequested()
 		}
@@ -1263,7 +1308,7 @@ func (s *StreamAllocator) getAvailableHeadroomWithoutTracks(allowOverride bool, 
 func (s *StreamAllocator) getNackDelta() (uint32, uint32) {
 	aggPacketDelta := uint32(0)
 	aggRepeatedNackDelta := uint32(0)
-	for _, track := range s.getTracks() {
+	for _, track := range s.getVideoTracks() {
 		packetDelta, nackDelta := track.GetNackDelta()
 		aggPacketDelta += packetDelta
 		aggRepeatedNackDelta += nackDelta
@@ -1272,71 +1317,29 @@ func (s *StreamAllocator) getNackDelta() (uint32, uint32) {
 	return aggPacketDelta, aggRepeatedNackDelta
 }
 
-func (s *StreamAllocator) newChannelObserverProbe() *ChannelObserver {
-	return NewChannelObserver(
-		ChannelObserverParams{
-			Name:   "probe",
-			Config: s.params.Config.ChannelObserverProbeConfig,
-		},
-		s.params.Logger,
-	)
-}
-
-func (s *StreamAllocator) newChannelObserverNonProbe() *ChannelObserver {
-	return NewChannelObserver(
-		ChannelObserverParams{
-			Name:   "non-probe",
-			Config: s.params.Config.ChannelObserverNonProbeConfig,
-		},
-		s.params.Logger,
-	)
-}
-
-func (s *StreamAllocator) initProbe(probeGoalDeltaBps int64) {
-	expectedBandwidthUsage := s.getExpectedBandwidthUsage()
-	probeClusterId, probeGoalBps := s.probeController.InitProbe(probeGoalDeltaBps, expectedBandwidthUsage)
-
-	channelState := ""
-	if s.channelObserver != nil {
-		channelState = s.channelObserver.ToString()
-	}
-	s.channelObserver = s.newChannelObserverProbe()
-	s.channelObserver.SeedEstimate(s.lastReceivedEstimate)
-
-	s.params.Logger.Debugw(
-		"stream allocator: starting probe",
-		"probeClusterId", probeClusterId,
-		"current usage", expectedBandwidthUsage,
-		"committed", s.committedChannelCapacity,
-		"lastReceived", s.lastReceivedEstimate,
-		"channel", channelState,
-		"probeGoalDeltaBps", probeGoalDeltaBps,
-		"goalBps", probeGoalBps,
-	)
-}
-
 func (s *StreamAllocator) maybeProbe() {
 	if s.overriddenChannelCapacity > 0 {
 		// do not probe if channel capacity is overridden
 		return
 	}
-	if !s.probeController.CanProbe() {
+
+	if !s.params.BWE.CanProbe() {
 		return
 	}
 
 	switch s.params.Config.ProbeMode {
-	case config.CongestionControlProbeModeMedia:
+	case ProbeModeMedia:
 		s.maybeProbeWithMedia()
 		s.adjustState()
-	case config.CongestionControlProbeModePadding:
+	case ProbeModePadding:
 		s.maybeProbeWithPadding()
 	}
 }
 
 func (s *StreamAllocator) maybeProbeWithMedia() {
 	// boost deficient track farthest from desired layer
-	for _, track := range s.getMaxDistanceSortedDeficient() {
-		allocation, boosted := track.AllocateNextHigher(ChannelCapacityInfinity, FlagAllowOvershootInBoost)
+	for _, track := range s.getMaxDistanceSortedDeficientVideoTracks() {
+		allocation, boosted := track.AllocateNextHigher(cChannelCapacityInfinity, cFlagAllowOvershootInBoost)
 		if !boosted {
 			continue
 		}
@@ -1345,130 +1348,97 @@ func (s *StreamAllocator) maybeProbeWithMedia() {
 		updateStreamStateChange(track, allocation, update)
 		s.maybeSendUpdate(update)
 
-		s.probeController.Reset()
+		s.params.BWE.Reset()
 		break
 	}
 }
 
 func (s *StreamAllocator) maybeProbeWithPadding() {
 	// use deficient track farthest from desired layer to find how much to probe
-	for _, track := range s.getMaxDistanceSortedDeficient() {
-		transition, available := track.GetNextHigherTransition(FlagAllowOvershootInProbe)
+	for _, track := range s.getMaxDistanceSortedDeficientVideoTracks() {
+		transition, available := track.GetNextHigherTransition(cFlagAllowOvershootInProbe)
 		if !available || transition.BandwidthDelta < 0 {
 			continue
 		}
 
-		s.initProbe(transition.BandwidthDelta)
+		// overshoot a bit to account for noise (in measurement/estimate etc)
+		desiredIncreaseBps := max((transition.BandwidthDelta*s.params.Config.ProbeOveragePct)/100, s.params.Config.ProbeMinBps)
+		expectedBandwidthUsage := s.getExpectedBandwidthUsage()
+		pci := s.prober.AddCluster(
+			ccutils.ProbeClusterModeUniform,
+			ccutils.ProbeClusterGoal{
+				AvailableBandwidthBps: int(s.committedChannelCapacity),
+				ExpectedUsageBps:      int(expectedBandwidthUsage),
+				DesiredBps:            int(expectedBandwidthUsage + desiredIncreaseBps),
+				Duration:              s.params.BWE.ProbeDuration(),
+			},
+		)
+		s.params.Logger.Debugw(
+			"stream allocator: adding probe",
+			"probeClusterInfo", pci,
+		)
 		break
 	}
 }
 
-func (s *StreamAllocator) getTracks() []*Track {
+func (s *StreamAllocator) getVideoTracks() []*Track {
 	s.videoTracksMu.RLock()
-	tracks := make([]*Track, 0, len(s.videoTracks))
-	for _, track := range s.videoTracks {
-		tracks = append(tracks, track)
-	}
-	s.videoTracksMu.RUnlock()
+	defer s.videoTracksMu.RUnlock()
 
-	return tracks
+	return s.videoTracksShadow
 }
 
-func (s *StreamAllocator) getSorted() TrackSorter {
-	s.videoTracksMu.RLock()
+func (s *StreamAllocator) getSortedVideoTracks() TrackSorter {
 	var trackSorter TrackSorter
-	for _, track := range s.videoTracks {
+	for _, track := range s.getVideoTracks() {
 		if !track.IsManaged() {
 			continue
 		}
 
 		trackSorter = append(trackSorter, track)
 	}
-	s.videoTracksMu.RUnlock()
 
 	sort.Sort(trackSorter)
 
 	return trackSorter
 }
 
-func (s *StreamAllocator) getMinDistanceSorted(exclude *Track) MinDistanceSorter {
-	s.videoTracksMu.RLock()
+func (s *StreamAllocator) getMinDistanceSortedVideoTracks(exclude *Track) MinDistanceSorter {
 	var minDistanceSorter MinDistanceSorter
-	for _, track := range s.videoTracks {
+	for _, track := range s.getVideoTracks() {
 		if !track.IsManaged() || track == exclude {
 			continue
 		}
 
 		minDistanceSorter = append(minDistanceSorter, track)
 	}
-	s.videoTracksMu.RUnlock()
 
 	sort.Sort(minDistanceSorter)
 
 	return minDistanceSorter
 }
 
-func (s *StreamAllocator) getMaxDistanceSortedDeficient() MaxDistanceSorter {
-	s.videoTracksMu.RLock()
+func (s *StreamAllocator) getMaxDistanceSortedDeficientVideoTracks() MaxDistanceSorter {
 	var maxDistanceSorter MaxDistanceSorter
-	for _, track := range s.videoTracks {
+	for _, track := range s.getVideoTracks() {
 		if !track.IsManaged() || !track.IsDeficient() {
 			continue
 		}
 
 		maxDistanceSorter = append(maxDistanceSorter, track)
 	}
-	s.videoTracksMu.RUnlock()
 
 	sort.Sort(maxDistanceSorter)
 
 	return maxDistanceSorter
 }
 
-/* STREAM-ALLOCATOR-DATA
-// STREAM-ALLOCATOR-EXPERIMENTAL-TODO
-// Monitor sent rate vs estimate to figure out queuing on congestion.
-// Idea here is to pause all managed tracks on congestion detection immediately till queue drains.
-// That will allow channel to clear up without more traffic added and a re-allocation can start afresh.
-// Some bits to work out
-//   - how good is queuing estimate?
-//   - should we pause unmanaged tracks also? But, they will restart at highest layer and request a key frame.
-//   - what should be the channel capacity to use when resume re-allocation happens?
-func (s *StreamAllocator) monitorRate(estimate int64) {
-	managedBytesSent := uint32(0)
-	managedBytesRetransmitted := uint32(0)
-	unmanagedBytesSent := uint32(0)
-	unmanagedBytesRetransmitted := uint32(0)
-	for _, track := range s.getTracks() {
-		b, r := track.GetAndResetBytesSent()
-		if track.IsManaged() {
-			managedBytesSent += b
-			managedBytesRetransmitted += r
-		} else {
-			unmanagedBytesSent += b
-			unmanagedBytesRetransmitted += r
-		}
-	}
-
-	s.rateMonitor.Update(estimate, managedBytesSent, managedBytesRetransmitted, unmanagedBytesSent, unmanagedBytesRetransmitted)
-}
-
-func (s *StreamAllocator) updateTracksHistory() {
-	for _, track := range s.getTracks() {
-		track.UpdateHistory()
+func (s *StreamAllocator) shadowVideoTracksLocked() {
+	s.videoTracksShadow = make([]*Track, 0, len(s.videoTracks))
+	for _, t := range s.videoTracks {
+		s.videoTracksShadow = append(s.videoTracksShadow, t)
 	}
 }
-
-func (s *StreamAllocator) getTracksHistory() map[livekit.TrackID]string {
-	tracks := s.getTracks()
-	history := make(map[livekit.TrackID]string, len(tracks))
-	for _, track := range tracks {
-		history[track.ID()] = track.GetHistory()
-	}
-
-	return history
-}
-*/
 
 // ------------------------------------------------
 
@@ -1491,6 +1461,14 @@ func updateStreamStateChange(track *Track, allocation sfu.VideoAllocation, updat
 	if updated {
 		update.HandleStreamingChange(track, streamState)
 	}
+}
+
+func isHoldableCongestionState(bweCongestionState bwe.CongestionState) bool {
+	return bweCongestionState == bwe.CongestionStateEarlyWarning
+}
+
+func isDeficientCongestionState(bweCongestionState bwe.CongestionState) bool {
+	return bweCongestionState == bwe.CongestionStateCongested
 }
 
 // ------------------------------------------------

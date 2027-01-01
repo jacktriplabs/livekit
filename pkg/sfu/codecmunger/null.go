@@ -20,22 +20,22 @@ import (
 )
 
 type Null struct {
-	seededState interface{}
+	seededState any
 }
 
 func NewNull(_logger logger.Logger) *Null {
 	return &Null{}
 }
 
-func (n *Null) GetState() interface{} {
+func (n *Null) GetState() any {
 	return nil
 }
 
-func (n *Null) SeedState(state interface{}) {
+func (n *Null) SeedState(state any) {
 	n.seededState = state
 }
 
-func (n *Null) GetSeededState() interface{} {
+func (n *Null) GetSeededState() any {
 	return n.seededState
 }
 
@@ -45,8 +45,8 @@ func (n *Null) SetLast(_extPkt *buffer.ExtPacket) {
 func (n *Null) UpdateOffsets(_extPkt *buffer.ExtPacket) {
 }
 
-func (n *Null) UpdateAndGet(_extPkt *buffer.ExtPacket, snOutOfOrder bool, snHasGap bool, maxTemporal int32) (int, []byte, error) {
-	return 0, nil, nil
+func (n *Null) UpdateAndGet(_extPkt *buffer.ExtPacket, snOutOfOrder bool, snHasGap bool, maxTemporal int32) (int, [MaxHeaderSize]byte, int, error) {
+	return 0, [MaxHeaderSize]byte{}, 0, nil
 }
 
 func (n *Null) UpdateAndGetPadding(newPicture bool) ([]byte, error) {

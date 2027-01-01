@@ -15,6 +15,7 @@
 package rtc
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -33,6 +34,16 @@ func (c ClientInfo) isSafari() bool {
 	return c.ClientInfo != nil && strings.EqualFold(c.ClientInfo.Browser, "safari")
 }
 
+func (c ClientInfo) isWebKit() bool {
+	if c.isSafari() {
+		return true
+	}
+	// Unity WebGL runs livekit-client in the browser, so it is subject to the same WebKit limitations as JS
+	return c.ClientInfo != nil &&
+		(c.ClientInfo.Sdk == livekit.ClientInfo_JS || c.ClientInfo.Sdk == livekit.ClientInfo_UNITY_WEB) &&
+		strings.EqualFold(c.ClientInfo.Os, "ios")
+}
+
 func (c ClientInfo) isGo() bool {
 	return c.ClientInfo != nil && c.ClientInfo.Sdk == livekit.ClientInfo_GO
 }
@@ -45,17 +56,25 @@ func (c ClientInfo) isAndroid() bool {
 	return c.ClientInfo != nil && strings.EqualFold(c.ClientInfo.Os, "android")
 }
 
-func (c ClientInfo) SupportsAudioRED() bool {
-	return !c.isFirefox() && !c.isSafari()
+func (c ClientInfo) isOBS() bool {
+	return c.ClientInfo != nil && strings.Contains(c.ClientInfo.Browser, "OBS")
 }
 
-func (c ClientInfo) SupportPrflxOverRelay() bool {
+func (c ClientInfo) SupportsAudioRED() bool {
+	return !c.isFirefox() && !c.isWebKit()
+}
+
+func (c ClientInfo) SupportsPrflxOverRelay() bool {
 	return !c.isFirefox()
 }
 
 // GoSDK(pion) relies on rtp packets to fire ontrack event, browsers and native (libwebrtc) rely on sdp
 func (c ClientInfo) FireTrackByRTPPacket() bool {
 	return c.isGo()
+}
+
+func (c ClientInfo) SupportsCodecChange() bool {
+	return c.ClientInfo != nil && c.ClientInfo.Sdk != livekit.ClientInfo_GO && c.ClientInfo.Sdk != livekit.ClientInfo_UNKNOWN
 }
 
 func (c ClientInfo) CanHandleReconnectResponse() bool {
@@ -89,16 +108,41 @@ func (c ClientInfo) SupportsChangeRTPSenderEncodingActive() bool {
 }
 
 func (c ClientInfo) ComplyWithCodecOrderInSDPAnswer() bool {
-	return !((c.isLinux() || c.isAndroid()) && c.isFirefox())
+	return (!c.isLinux() && !c.isAndroid()) || !c.isFirefox()
 }
 
 // Rust SDK can't decode unknown signal message (TrackSubscribed and ErrorResponse)
-func (c ClientInfo) SupportTrackSubscribedEvent() bool {
-	return !(c.ClientInfo.GetSdk() == livekit.ClientInfo_RUST && c.ClientInfo.GetProtocol() < 10)
+func (c ClientInfo) SupportsTrackSubscribedEvent() bool {
+	return c.ClientInfo.GetSdk() != livekit.ClientInfo_RUST || c.ClientInfo.GetProtocol() >= 10
 }
 
-func (c ClientInfo) SupportErrorResponse() bool {
-	return c.SupportTrackSubscribedEvent()
+func (c ClientInfo) SupportsRequestResponse() bool {
+	return c.SupportsTrackSubscribedEvent()
+}
+
+func (c ClientInfo) SupportsSctpZeroChecksum() bool {
+	return c.ClientInfo.GetSdk() != livekit.ClientInfo_UNKNOWN &&
+		(!c.isGo() || c.compareVersion("2.4.0") >= 0)
+}
+
+func (c ClientInfo) SupportsAnswerDTLSRoleServer() bool {
+	sdk := c.ClientInfo.GetSdk()
+	return sdk != livekit.ClientInfo_UNKNOWN && sdk != livekit.ClientInfo_ESP32
+}
+
+func (c ClientInfo) SupportsTransceiverReuse() bool {
+	return !c.isWebKit()
+}
+
+func (c ClientInfo) HasCapability(cap livekit.ClientInfo_Capability) bool {
+	if c.ClientInfo == nil {
+		return false
+	}
+	return slices.Contains(c.ClientInfo.Capabilities, cap)
+}
+
+func (c ClientInfo) SupportsPacketTrailer() bool {
+	return c.HasCapability(livekit.ClientInfo_CAP_PACKET_TRAILER)
 }
 
 // compareVersion compares a semver against the current client SDK version
@@ -112,7 +156,7 @@ func (c ClientInfo) compareVersion(version string) int {
 	parts1 := strings.Split(version, ".")
 	ints0 := make([]int, 3)
 	ints1 := make([]int, 3)
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if len(parts0) > i {
 			ints0[i], _ = strconv.Atoi(parts0[i])
 		}

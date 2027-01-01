@@ -17,7 +17,6 @@ package videolayerselector
 import (
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
 	"github.com/livekit/protocol/logger"
-	"github.com/pion/rtp/codecs"
 )
 
 type VP9 struct {
@@ -30,10 +29,8 @@ func NewVP9(logger logger.Logger) *VP9 {
 	}
 }
 
-func NewVP9FromNull(vls VideoLayerSelector) *VP9 {
-	return &VP9{
-		Base: vls.(*Null).Base,
-	}
+func NewVP9FromOther(vls VideoLayerSelector) *VP9 {
+	return &VP9{Base: vls.getBase()}
 }
 
 func (v *VP9) IsOvershootOkay() bool {
@@ -41,8 +38,8 @@ func (v *VP9) IsOvershootOkay() bool {
 }
 
 func (v *VP9) Select(extPkt *buffer.ExtPacket, _layer int32) (result VideoLayerSelectorResult) {
-	vp9, ok := extPkt.Payload.(codecs.VP9Packet)
-	if !ok {
+	vp9 := extPkt.VP9
+	if vp9 == nil {
 		return
 	}
 
@@ -51,7 +48,7 @@ func (v *VP9) Select(extPkt *buffer.ExtPacket, _layer int32) (result VideoLayerS
 		updatedLayer := v.currentLayer
 
 		if !v.currentLayer.IsValid() {
-			if !extPkt.KeyFrame {
+			if !extPkt.IsKeyFrame {
 				return
 			}
 

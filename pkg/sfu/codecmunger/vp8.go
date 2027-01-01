@@ -15,8 +15,9 @@
 package codecmunger
 
 import (
-	"github.com/elliotchance/orderedmap/v2"
+	"github.com/elliotchance/orderedmap/v3"
 
+	"github.com/livekit/mediatransportutil/pkg/codec"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 
@@ -60,13 +61,18 @@ func NewVP8(logger logger.Logger) *VP8 {
 	}
 }
 
-func NewVP8FromNull(cm CodecMunger, logger logger.Logger) *VP8 {
+func NewVP8FromOther(cm CodecMunger, logger logger.Logger) *VP8 {
 	v := NewVP8(logger)
-	v.SeedState(cm.(*Null).GetSeededState())
+	switch cm := cm.(type) {
+	case *Null:
+		v.SeedState(cm.GetSeededState())
+	case *VP8:
+		v.SeedState(cm.GetState())
+	}
 	return v
 }
 
-func (v *VP8) GetState() interface{} {
+func (v *VP8) GetState() any {
 	return &livekit.VP8MungerState{
 		ExtLastPictureId: v.extLastPictureId,
 		PictureIdUsed:    v.pictureIdUsed,
@@ -78,10 +84,15 @@ func (v *VP8) GetState() interface{} {
 	}
 }
 
-func (v *VP8) SeedState(seed interface{}) {
+func (v *VP8) SeedState(seed any) {
+	var state *livekit.VP8MungerState
 	switch cm := seed.(type) {
 	case *livekit.RTPForwarderState_Vp8Munger:
-		state := cm.Vp8Munger
+		state = cm.Vp8Munger
+	case *livekit.VP8MungerState:
+		state = cm
+	}
+	if state != nil {
 		v.extLastPictureId = state.ExtLastPictureId
 		v.pictureIdUsed = state.PictureIdUsed
 		v.lastTl0PicIdx = uint8(state.LastTl0PicIdx)
@@ -93,8 +104,8 @@ func (v *VP8) SeedState(seed interface{}) {
 }
 
 func (v *VP8) SetLast(extPkt *buffer.ExtPacket) {
-	vp8, ok := extPkt.Payload.(buffer.VP8)
-	if !ok {
+	vp8 := extPkt.VP8
+	if vp8 == nil {
 		return
 	}
 
@@ -118,8 +129,8 @@ func (v *VP8) SetLast(extPkt *buffer.ExtPacket) {
 }
 
 func (v *VP8) UpdateOffsets(extPkt *buffer.ExtPacket) {
-	vp8, ok := extPkt.Payload.(buffer.VP8)
-	if !ok {
+	vp8 := extPkt.VP8
+	if vp8 == nil {
 		return
 	}
 
@@ -142,10 +153,11 @@ func (v *VP8) UpdateOffsets(extPkt *buffer.ExtPacket) {
 	v.exemptedPictureIds = orderedmap.NewOrderedMap[int32, bool]()
 }
 
-func (v *VP8) UpdateAndGet(extPkt *buffer.ExtPacket, snOutOfOrder bool, snHasGap bool, maxTemporalLayer int32) (int, []byte, error) {
-	vp8, ok := extPkt.Payload.(buffer.VP8)
-	if !ok {
-		return 0, nil, ErrNotVP8
+func (v *VP8) UpdateAndGet(extPkt *buffer.ExtPacket, snOutOfOrder bool, snHasGap bool, maxTemporalLayer int32) (int, [MaxHeaderSize]byte, int, error) {
+	var hdr [MaxHeaderSize]byte
+	vp8 := extPkt.VP8
+	if vp8 == nil {
+		return 0, hdr, 0, ErrNotVP8
 	}
 
 	extPictureId := v.pictureIdWrapHandler.Unwrap(vp8.PictureID, vp8.M)
@@ -154,7 +166,7 @@ func (v *VP8) UpdateAndGet(extPkt *buffer.ExtPacket, snOutOfOrder bool, snHasGap
 	if snOutOfOrder {
 		pictureIdOffset, ok := v.missingPictureIds.Get(extPictureId)
 		if !ok {
-			return 0, nil, ErrOutOfOrderVP8PictureIdCacheMiss
+			return 0, hdr, 0, ErrOutOfOrderVP8PictureIdCacheMiss
 		}
 
 		// the out-of-order picture id cannot be deleted from the cache
@@ -164,7 +176,7 @@ func (v *VP8) UpdateAndGet(extPkt *buffer.ExtPacket, snOutOfOrder bool, snHasGap
 		// when it reaches a certain size.
 
 		mungedPictureId := uint16((extPictureId - pictureIdOffset) & 0x7fff)
-		vp8Packet := &buffer.VP8{
+		vp8Packet := codec.VP8{
 			FirstByte:  vp8.FirstByte,
 			I:          vp8.I,
 			M:          mungedPictureId > 127,
@@ -177,13 +189,13 @@ func (v *VP8) UpdateAndGet(extPkt *buffer.ExtPacket, snOutOfOrder bool, snHasGap
 			K:          vp8.K,
 			KEYIDX:     vp8.KEYIDX - v.keyIdxOffset,
 			IsKeyFrame: vp8.IsKeyFrame,
-			HeaderSize: vp8.HeaderSize + buffer.VPxPictureIdSizeDiff(mungedPictureId > 127, vp8.M),
+			HeaderSize: vp8.HeaderSize + codec.VPxPictureIdSizeDiff(mungedPictureId > 127, vp8.M),
 		}
-		vp8HeaderBytes, err := vp8Packet.Marshal()
+		n, err := vp8Packet.MarshalTo(hdr[:])
 		if err != nil {
-			return 0, nil, err
+			return 0, hdr, 0, err
 		}
-		return vp8.HeaderSize, vp8HeaderBytes, nil
+		return vp8.HeaderSize, hdr, n, nil
 	}
 
 	prevMaxPictureId := v.pictureIdWrapHandler.MaxPictureId()
@@ -203,7 +215,15 @@ func (v *VP8) UpdateAndGet(extPkt *buffer.ExtPacket, snOutOfOrder bool, snHasGap
 	// and check if that was the last packet of Picture 10), it could get complicated when
 	// the gap is larger.
 	if snHasGap {
-		for lostPictureId := prevMaxPictureId; lostPictureId <= extPictureId; lostPictureId++ {
+		// Only the newest entries can survive cache trimming. Use a bounded
+		// int64 walk so an extended picture ID at MaxInt32 cannot wrap the loop.
+		first := int64(prevMaxPictureId)
+		last := int64(extPictureId)
+		if last-first >= missingPictureIdsThreshold {
+			first = last - missingPictureIdsThreshold + 1
+		}
+		for pictureID := first; pictureID <= last; pictureID++ {
+			lostPictureId := int32(pictureID)
 			// Record missing only if picture id was not dropped. This is to avoid a subsequent packet of dropped frame going through.
 			// A sequence like this
 			//   o Packet 10 - Picture 11 - TID that should be dropped
@@ -226,7 +246,7 @@ func (v *VP8) UpdateAndGet(extPkt *buffer.ExtPacket, snOutOfOrder bool, snHasGap
 		// which layer the missing packets belong to. A layer could have multiple packets. So, keep track
 		// of pictures that are forwarded even though they will be filtered out based on temporal layer
 		// requirements. That allows forwarding of the complete picture.
-		if vp8.T && vp8.TID > uint8(maxTemporalLayer) {
+		if extPkt.Temporal > maxTemporalLayer {
 			v.exemptedPictureIds.Set(extPictureId, true)
 			// trim cache if necessary
 			for v.exemptedPictureIds.Len() > exemptedPictureIdsThreshold {
@@ -235,7 +255,7 @@ func (v *VP8) UpdateAndGet(extPkt *buffer.ExtPacket, snOutOfOrder bool, snHasGap
 			}
 		}
 	} else {
-		if vp8.T && vp8.TID > uint8(maxTemporalLayer) {
+		if extPkt.Temporal > maxTemporalLayer {
 			// drop only if not exempted
 			_, ok := v.exemptedPictureIds.Get(extPictureId)
 			if !ok {
@@ -251,7 +271,7 @@ func (v *VP8) UpdateAndGet(extPkt *buffer.ExtPacket, snOutOfOrder bool, snHasGap
 
 					v.pictureIdOffset += 1
 				}
-				return 0, nil, ErrFilteredVP8TemporalLayer
+				return 0, hdr, 0, ErrFilteredTemporalLayer
 			}
 		}
 	}
@@ -271,7 +291,7 @@ func (v *VP8) UpdateAndGet(extPkt *buffer.ExtPacket, snOutOfOrder bool, snHasGap
 	v.lastTl0PicIdx = mungedTl0PicIdx
 	v.lastKeyIdx = mungedKeyIdx
 
-	vp8Packet := &buffer.VP8{
+	vp8Packet := codec.VP8{
 		FirstByte:  vp8.FirstByte,
 		I:          vp8.I,
 		M:          mungedPictureId > 127,
@@ -284,13 +304,13 @@ func (v *VP8) UpdateAndGet(extPkt *buffer.ExtPacket, snOutOfOrder bool, snHasGap
 		K:          vp8.K,
 		KEYIDX:     mungedKeyIdx,
 		IsKeyFrame: vp8.IsKeyFrame,
-		HeaderSize: vp8.HeaderSize + buffer.VPxPictureIdSizeDiff(mungedPictureId > 127, vp8.M),
+		HeaderSize: vp8.HeaderSize + codec.VPxPictureIdSizeDiff(mungedPictureId > 127, vp8.M),
 	}
-	vp8HeaderBytes, err := vp8Packet.Marshal()
+	n, err := vp8Packet.MarshalTo(hdr[:])
 	if err != nil {
-		return 0, nil, err
+		return 0, hdr, 0, err
 	}
-	return vp8.HeaderSize, vp8HeaderBytes, nil
+	return vp8.HeaderSize, hdr, n, nil
 }
 
 func (v *VP8) UpdateAndGetPadding(newPicture bool) ([]byte, error) {
@@ -336,7 +356,7 @@ func (v *VP8) UpdateAndGetPadding(newPicture bool) ([]byte, error) {
 		v.keyIdxOffset -= uint8(offset)
 	}
 
-	vp8Packet := &buffer.VP8{
+	vp8Packet := &codec.VP8{
 		FirstByte:  0x10, // partition 0, start of VP8 Partition, reference frame
 		I:          v.pictureIdUsed,
 		M:          pictureId > 127,

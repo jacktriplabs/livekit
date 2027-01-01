@@ -15,18 +15,17 @@
 package sfu
 
 import (
-	"sort"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/frostbyte73/core"
-	"go.uber.org/atomic"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/livekit/protocol/codecs/mime"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
-	"github.com/livekit/protocol/utils"
 
-	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
 	"github.com/livekit/livekit-server/pkg/sfu/streamtracker"
 )
@@ -44,15 +43,82 @@ type StreamTrackerManagerListener interface {
 
 // ---------------------------------------------------
 
-type StreamTrackerManager struct {
-	logger    logger.Logger
-	trackInfo atomic.Pointer[livekit.TrackInfo]
-	isSVC     bool
-	clockRate uint32
+type (
+	StreamTrackerType string
+)
 
-	trackerConfig config.StreamTrackerConfig
+const (
+	StreamTrackerTypePacket StreamTrackerType = "packet"
+	StreamTrackerTypeFrame  StreamTrackerType = "frame"
+)
+
+type StreamTrackerPacketConfig struct {
+	SamplesRequired uint32        `yaml:"samples_required,omitempty"` // number of samples needed per cycle
+	CyclesRequired  uint32        `yaml:"cycles_required,omitempty"`  // number of cycles needed to be active
+	CycleDuration   time.Duration `yaml:"cycle_duration,omitempty"`
+}
+
+type StreamTrackerFrameConfig struct {
+	MinFPS float64 `yaml:"min_fps,omitempty"`
+}
+
+type StreamTrackerConfig struct {
+	StreamTrackerType     StreamTrackerType                                 `yaml:"stream_tracker_type,omitempty"`
+	BitrateReportInterval map[int32]time.Duration                           `yaml:"bitrate_report_interval,omitempty"`
+	PacketTracker         map[int32]streamtracker.StreamTrackerPacketConfig `yaml:"packet_tracker,omitempty"`
+	FrameTracker          map[int32]streamtracker.StreamTrackerFrameConfig  `yaml:"frame_tracker,omitempty"`
+}
+
+var (
+	DefaultStreamTrackerConfigVideo = StreamTrackerConfig{
+		StreamTrackerType: StreamTrackerTypePacket,
+		BitrateReportInterval: map[int32]time.Duration{
+			0: 1 * time.Second,
+			1: 1 * time.Second,
+			2: 1 * time.Second,
+		},
+		PacketTracker: streamtracker.DefaultStreamTrackerPacketConfigVideo,
+		FrameTracker:  streamtracker.DefaultStreamTrackerFrameConfigVideo,
+	}
+
+	DefaultStreamTrackerConfigScreenshare = StreamTrackerConfig{
+		StreamTrackerType: StreamTrackerTypePacket,
+		BitrateReportInterval: map[int32]time.Duration{
+			0: 4 * time.Second,
+			1: 4 * time.Second,
+			2: 4 * time.Second,
+		},
+		PacketTracker: streamtracker.DefaultStreamTrackerPacketConfigScreenshare,
+		FrameTracker:  streamtracker.DefaultStreamTrackerFrameConfigScreenshare,
+	}
+)
+
+// ---------------------------------------------------
+
+type StreamTrackerManagerConfig struct {
+	Video       StreamTrackerConfig `yaml:"video,omitempty"`
+	Screenshare StreamTrackerConfig `yaml:"screenshare,omitempty"`
+}
+
+var (
+	DefaultStreamTrackerManagerConfig = StreamTrackerManagerConfig{
+		Video:       DefaultStreamTrackerConfigVideo,
+		Screenshare: DefaultStreamTrackerConfigScreenshare,
+	}
+)
+
+// ---------------------------------------------------
+
+type StreamTrackerManager struct {
+	logger         logger.Logger
+	mimeType       mime.MimeType
+	videoLayerMode livekit.VideoLayer_Mode
+	clockRate      uint32
+
+	trackerConfig StreamTrackerConfig
 
 	lock                 sync.RWMutex
+	trackInfo            *livekit.TrackInfo
 	maxPublishedLayer    int32
 	maxTemporalLayerSeen int32
 
@@ -61,7 +127,6 @@ type StreamTrackerManager struct {
 
 	availableLayers  []int32
 	maxExpectedLayer int32
-	paused           bool
 
 	closed core.Fuse
 
@@ -71,38 +136,43 @@ type StreamTrackerManager struct {
 func NewStreamTrackerManager(
 	logger logger.Logger,
 	trackInfo *livekit.TrackInfo,
-	isSVC bool,
+	mimeType mime.MimeType,
 	clockRate uint32,
-	trackersConfig config.StreamTrackersConfig,
+	config StreamTrackerManagerConfig,
 ) *StreamTrackerManager {
 	s := &StreamTrackerManager{
 		logger:               logger,
-		isSVC:                isSVC,
+		mimeType:             mimeType,
+		videoLayerMode:       buffer.GetVideoLayerModeForMimeType(mimeType, trackInfo),
+		trackInfo:            proto.CloneOf(trackInfo),
 		maxPublishedLayer:    buffer.InvalidLayerSpatial,
 		maxTemporalLayerSeen: buffer.InvalidLayerTemporal,
 		clockRate:            clockRate,
 	}
-	s.trackInfo.Store(utils.CloneProto(trackInfo))
 
 	switch trackInfo.Source {
 	case livekit.TrackSource_SCREEN_SHARE:
-		s.trackerConfig = trackersConfig.Screenshare
+		s.trackerConfig = config.Screenshare
 	case livekit.TrackSource_CAMERA:
-		s.trackerConfig = trackersConfig.Video
+		s.trackerConfig = config.Video
 	default:
-		s.trackerConfig = trackersConfig.Video
+		s.trackerConfig = config.Video
 	}
 
-	s.maxExpectedLayerFromTrackInfo()
+	s.maxExpectedLayer = buffer.InvalidLayerSpatial
+	s.maxExpectedLayerFromTrackInfo(true)
+	return s
+}
 
-	if trackInfo.Type == livekit.TrackType_VIDEO {
+func (s *StreamTrackerManager) Start() {
+	if s.trackInfo.Type == livekit.TrackType_VIDEO {
 		go s.bitrateReporter()
 	}
-	return s
 }
 
 func (s *StreamTrackerManager) Close() {
 	s.closed.Break()
+	s.RemoveAllTrackers()
 }
 
 func (s *StreamTrackerManager) SetListener(listener StreamTrackerManagerListener) {
@@ -151,6 +221,10 @@ func (s *StreamTrackerManager) AddDependencyDescriptorTrackers() {
 		return
 	}
 	s.lock.Lock()
+	if s.closed.IsBroken() {
+		s.lock.Unlock()
+		return
+	}
 	var addAllTrackers bool
 	if s.ddTracker == nil {
 		s.ddTracker = streamtracker.NewStreamTrackerDependencyDescriptor(streamtracker.StreamTrackerParams{
@@ -193,9 +267,9 @@ func (s *StreamTrackerManager) AddTracker(layer int32) streamtracker.StreamTrack
 	if tracker == nil {
 		var trackerImpl streamtracker.StreamTrackerImpl
 		switch s.trackerConfig.StreamTrackerType {
-		case config.StreamTrackerTypePacket:
+		case StreamTrackerTypePacket:
 			trackerImpl = s.createStreamTrackerPacket(layer)
-		case config.StreamTrackerTypeFrame:
+		case StreamTrackerTypeFrame:
 			trackerImpl = s.createStreamTrackerFrame(layer)
 		}
 		if trackerImpl == nil {
@@ -225,7 +299,12 @@ func (s *StreamTrackerManager) AddTracker(layer int32) streamtracker.StreamTrack
 	})
 
 	s.lock.Lock()
-	paused := s.paused
+	// checked under lock so that Close (which breaks the fuse before removing trackers) cannot miss this tracker
+	if s.closed.IsBroken() {
+		s.lock.Unlock()
+		return nil
+	}
+	paused := s.trackInfo.GetMuted()
 	s.trackers[layer] = tracker
 
 	notify := false
@@ -264,8 +343,10 @@ func (s *StreamTrackerManager) RemoveAllTrackers() {
 		s.trackers[layer] = nil
 	}
 	s.availableLayers = make([]int32, 0)
-	s.maxExpectedLayerFromTrackInfoLocked()
-	s.paused = false
+
+	s.maxExpectedLayer = buffer.InvalidLayerSpatial
+	s.maxExpectedLayerFromTrackInfoLocked(true)
+
 	ddTracker := s.ddTracker
 	s.ddTracker = nil
 	s.lock.Unlock()
@@ -284,16 +365,15 @@ func (s *StreamTrackerManager) GetTracker(layer int32) streamtracker.StreamTrack
 	s.lock.RLock()
 	defer s.lock.RUnlock()
 
-	if int(layer) >= len(s.trackers) {
+	if layer < 0 || int(layer) >= len(s.trackers) {
 		s.logger.Errorw("unexpected layer", nil, "layer", layer)
 		return nil
 	}
 	return s.trackers[layer]
 }
 
-func (s *StreamTrackerManager) SetPaused(paused bool) {
+func (s *StreamTrackerManager) setPaused(paused bool) {
 	s.lock.Lock()
-	s.paused = paused
 	trackers := s.trackers
 	s.lock.Unlock()
 
@@ -304,16 +384,15 @@ func (s *StreamTrackerManager) SetPaused(paused bool) {
 	}
 }
 
-func (s *StreamTrackerManager) IsPaused() bool {
-	s.lock.RLock()
-	defer s.lock.RUnlock()
-
-	return s.paused
-}
-
 func (s *StreamTrackerManager) UpdateTrackInfo(ti *livekit.TrackInfo) {
-	s.trackInfo.Store(utils.CloneProto(ti))
-	s.maxExpectedLayerFromTrackInfo()
+	s.lock.Lock()
+	s.trackInfo = proto.CloneOf(ti)
+	s.maxExpectedLayerFromTrackInfoLocked(false)
+
+	paused := s.trackInfo.GetMuted()
+	s.lock.Unlock()
+
+	s.setPaused(paused)
 }
 
 func (s *StreamTrackerManager) SetMaxExpectedSpatialLayer(layer int32) int32 {
@@ -352,7 +431,7 @@ func (s *StreamTrackerManager) DistanceToDesired() float64 {
 	s.lock.RLock()
 	defer s.lock.RUnlock()
 
-	if s.paused || s.maxExpectedLayer < 0 || s.maxTemporalLayerSeen < 0 {
+	if s.trackInfo.GetMuted() || s.maxExpectedLayer < 0 || s.maxTemporalLayerSeen < 0 {
 		return 0
 	}
 
@@ -415,18 +494,18 @@ func (s *StreamTrackerManager) getLayeredBitrateLocked() ([]int32, Bitrates) {
 	for i, tracker := range s.trackers {
 		if tracker != nil {
 			tls := make([]int64, buffer.DefaultMaxLayerTemporal+1)
-			if s.hasSpatialLayerLocked(int32(i)) {
+			if slices.Contains(s.availableLayers, int32(i)) {
 				tls = tracker.BitrateTemporalCumulative()
 			}
 
-			for j := 0; j < len(br[i]); j++ {
+			for j := range len(br[i]) {
 				br[i][j] = tls[j]
 			}
 		}
 	}
 
 	// accumulate bitrates for SVC streams without dependency descriptor
-	if s.isSVC && s.ddTracker == nil {
+	if s.videoLayerMode == livekit.VideoLayer_MULTIPLE_SPATIAL_LAYERS_PER_STREAM && s.ddTracker == nil {
 		for i := len(br) - 1; i >= 1; i-- {
 			for j := len(br[i]) - 1; j >= 0; j-- {
 				if br[i][j] != 0 {
@@ -444,32 +523,15 @@ func (s *StreamTrackerManager) getLayeredBitrateLocked() ([]int32, Bitrates) {
 	return availableLayers, br
 }
 
-func (s *StreamTrackerManager) hasSpatialLayerLocked(layer int32) bool {
-	for _, l := range s.availableLayers {
-		if l == layer {
-			return true
-		}
-	}
-
-	return false
-}
-
 func (s *StreamTrackerManager) addAvailableLayer(layer int32) {
 	s.lock.Lock()
-	hasLayer := false
-	for _, l := range s.availableLayers {
-		if l == layer {
-			hasLayer = true
-			break
-		}
-	}
-	if hasLayer {
+	if slices.Contains(s.availableLayers, layer) {
 		s.lock.Unlock()
 		return
 	}
 
 	s.availableLayers = append(s.availableLayers, layer)
-	sort.Slice(s.availableLayers, func(i, j int) bool { return s.availableLayers[i] < s.availableLayers[j] })
+	slices.Sort(s.availableLayers)
 
 	// check if new layer is the max layer
 	isMaxLayerChange := s.availableLayers[len(s.availableLayers)-1] == layer
@@ -503,7 +565,7 @@ func (s *StreamTrackerManager) removeAvailableLayer(layer int32) {
 			newLayers = append(newLayers, l)
 		}
 	}
-	sort.Slice(newLayers, func(i, j int) bool { return newLayers[i] < newLayers[j] })
+	slices.Sort(newLayers)
 	s.availableLayers = newLayers
 
 	s.logger.Debugw(
@@ -529,23 +591,28 @@ func (s *StreamTrackerManager) removeAvailableLayer(layer int32) {
 	}
 }
 
-func (s *StreamTrackerManager) maxExpectedLayerFromTrackInfo() {
+func (s *StreamTrackerManager) maxExpectedLayerFromTrackInfo(force bool) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	s.maxExpectedLayerFromTrackInfoLocked()
+	s.maxExpectedLayerFromTrackInfoLocked(force)
 }
 
-func (s *StreamTrackerManager) maxExpectedLayerFromTrackInfoLocked() {
-	s.maxExpectedLayer = buffer.InvalidLayerSpatial
-	ti := s.trackInfo.Load()
-	if ti != nil {
-		for _, layer := range ti.Layers {
-			spatialLayer := buffer.VideoQualityToSpatialLayer(layer.Quality, ti)
-			if spatialLayer > s.maxExpectedLayer {
-				s.maxExpectedLayer = spatialLayer
+func (s *StreamTrackerManager) maxExpectedLayerFromTrackInfoLocked(force bool) {
+	maxExpectedLayer := buffer.InvalidLayerSpatial
+	if s.trackInfo != nil {
+		for _, layer := range buffer.GetVideoLayersForMimeType(s.mimeType, s.trackInfo) {
+			if layer.SpatialLayer > maxExpectedLayer {
+				maxExpectedLayer = layer.SpatialLayer
 			}
 		}
+	}
+
+	// when max expected is higher than current max, trackers are reset
+	// which allows a layer start to be detected on initial packets from that higher layer,
+	// so update max only on track info max being lower than current max
+	if force || maxExpectedLayer < s.maxExpectedLayer {
+		s.maxExpectedLayer = maxExpectedLayer
 	}
 }
 

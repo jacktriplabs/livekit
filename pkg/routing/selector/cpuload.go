@@ -23,24 +23,17 @@ import (
 type CPULoadSelector struct {
 	CPULoadLimit float32
 	SortBy       string
+	Algorithm    string
 }
 
 func (s *CPULoadSelector) filterNodes(nodes []*livekit.Node) ([]*livekit.Node, error) {
-	nodes = GetAvailableNodes(nodes)
-	if len(nodes) == 0 {
-		return nil, ErrNoAvailableNodes
+	nodes, err := FilterNodesByCriteria(nodes, s.CPULoadLimit, func(node *livekit.Node) float32 {
+		return node.Stats.CpuLoad
+	})
+	if err != nil {
+		return nil, err
 	}
 
-	nodesLowLoad := make([]*livekit.Node, 0)
-	for _, node := range nodes {
-		stats := node.Stats
-		if stats.CpuLoad < s.CPULoadLimit {
-			nodesLowLoad = append(nodesLowLoad, node)
-		}
-	}
-	if len(nodesLowLoad) > 0 {
-		nodes = nodesLowLoad
-	}
 	return nodes, nil
 }
 
@@ -50,5 +43,5 @@ func (s *CPULoadSelector) SelectNode(nodes []*livekit.Node) (*livekit.Node, erro
 		return nil, err
 	}
 
-	return SelectSortedNode(nodes, s.SortBy)
+	return SelectSortedNode(nodes, s.SortBy, s.Algorithm)
 }

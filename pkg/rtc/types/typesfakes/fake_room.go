@@ -29,6 +29,17 @@ type FakeRoom struct {
 	iDReturnsOnCall map[int]struct {
 		result1 livekit.RoomID
 	}
+	IsDataMessageUserPacketDuplicateStub        func(*livekit.UserPacket) bool
+	isDataMessageUserPacketDuplicateMutex       sync.RWMutex
+	isDataMessageUserPacketDuplicateArgsForCall []struct {
+		arg1 *livekit.UserPacket
+	}
+	isDataMessageUserPacketDuplicateReturns struct {
+		result1 bool
+	}
+	isDataMessageUserPacketDuplicateReturnsOnCall map[int]struct {
+		result1 bool
+	}
 	NameStub        func() livekit.RoomName
 	nameMutex       sync.RWMutex
 	nameArgsForCall []struct {
@@ -46,10 +57,22 @@ type FakeRoom struct {
 		arg2 livekit.ParticipantID
 		arg3 types.ParticipantCloseReason
 	}
-	ResolveMediaTrackForSubscriberStub        func(livekit.ParticipantIdentity, livekit.TrackID) types.MediaResolverResult
+	ResolveDataTrackForSubscriberStub        func(types.LocalParticipant, livekit.TrackID) types.DataResolverResult
+	resolveDataTrackForSubscriberMutex       sync.RWMutex
+	resolveDataTrackForSubscriberArgsForCall []struct {
+		arg1 types.LocalParticipant
+		arg2 livekit.TrackID
+	}
+	resolveDataTrackForSubscriberReturns struct {
+		result1 types.DataResolverResult
+	}
+	resolveDataTrackForSubscriberReturnsOnCall map[int]struct {
+		result1 types.DataResolverResult
+	}
+	ResolveMediaTrackForSubscriberStub        func(types.LocalParticipant, livekit.TrackID) types.MediaResolverResult
 	resolveMediaTrackForSubscriberMutex       sync.RWMutex
 	resolveMediaTrackForSubscriberArgsForCall []struct {
-		arg1 livekit.ParticipantIdentity
+		arg1 types.LocalParticipant
 		arg2 livekit.TrackID
 	}
 	resolveMediaTrackForSubscriberReturns struct {
@@ -57,42 +80,6 @@ type FakeRoom struct {
 	}
 	resolveMediaTrackForSubscriberReturnsOnCall map[int]struct {
 		result1 types.MediaResolverResult
-	}
-	SimulateScenarioStub        func(types.LocalParticipant, *livekit.SimulateScenario) error
-	simulateScenarioMutex       sync.RWMutex
-	simulateScenarioArgsForCall []struct {
-		arg1 types.LocalParticipant
-		arg2 *livekit.SimulateScenario
-	}
-	simulateScenarioReturns struct {
-		result1 error
-	}
-	simulateScenarioReturnsOnCall map[int]struct {
-		result1 error
-	}
-	SyncStateStub        func(types.LocalParticipant, *livekit.SyncState) error
-	syncStateMutex       sync.RWMutex
-	syncStateArgsForCall []struct {
-		arg1 types.LocalParticipant
-		arg2 *livekit.SyncState
-	}
-	syncStateReturns struct {
-		result1 error
-	}
-	syncStateReturnsOnCall map[int]struct {
-		result1 error
-	}
-	UpdateSubscriptionPermissionStub        func(types.LocalParticipant, *livekit.SubscriptionPermission) error
-	updateSubscriptionPermissionMutex       sync.RWMutex
-	updateSubscriptionPermissionArgsForCall []struct {
-		arg1 types.LocalParticipant
-		arg2 *livekit.SubscriptionPermission
-	}
-	updateSubscriptionPermissionReturns struct {
-		result1 error
-	}
-	updateSubscriptionPermissionReturnsOnCall map[int]struct {
-		result1 error
 	}
 	UpdateSubscriptionsStub        func(types.LocalParticipant, []livekit.TrackID, []*livekit.ParticipantTracks, bool)
 	updateSubscriptionsMutex       sync.RWMutex
@@ -212,6 +199,67 @@ func (fake *FakeRoom) IDReturnsOnCall(i int, result1 livekit.RoomID) {
 	}{result1}
 }
 
+func (fake *FakeRoom) IsDataMessageUserPacketDuplicate(arg1 *livekit.UserPacket) bool {
+	fake.isDataMessageUserPacketDuplicateMutex.Lock()
+	ret, specificReturn := fake.isDataMessageUserPacketDuplicateReturnsOnCall[len(fake.isDataMessageUserPacketDuplicateArgsForCall)]
+	fake.isDataMessageUserPacketDuplicateArgsForCall = append(fake.isDataMessageUserPacketDuplicateArgsForCall, struct {
+		arg1 *livekit.UserPacket
+	}{arg1})
+	stub := fake.IsDataMessageUserPacketDuplicateStub
+	fakeReturns := fake.isDataMessageUserPacketDuplicateReturns
+	fake.recordInvocation("IsDataMessageUserPacketDuplicate", []interface{}{arg1})
+	fake.isDataMessageUserPacketDuplicateMutex.Unlock()
+	if stub != nil {
+		return stub(arg1)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeRoom) IsDataMessageUserPacketDuplicateCallCount() int {
+	fake.isDataMessageUserPacketDuplicateMutex.RLock()
+	defer fake.isDataMessageUserPacketDuplicateMutex.RUnlock()
+	return len(fake.isDataMessageUserPacketDuplicateArgsForCall)
+}
+
+func (fake *FakeRoom) IsDataMessageUserPacketDuplicateCalls(stub func(*livekit.UserPacket) bool) {
+	fake.isDataMessageUserPacketDuplicateMutex.Lock()
+	defer fake.isDataMessageUserPacketDuplicateMutex.Unlock()
+	fake.IsDataMessageUserPacketDuplicateStub = stub
+}
+
+func (fake *FakeRoom) IsDataMessageUserPacketDuplicateArgsForCall(i int) *livekit.UserPacket {
+	fake.isDataMessageUserPacketDuplicateMutex.RLock()
+	defer fake.isDataMessageUserPacketDuplicateMutex.RUnlock()
+	argsForCall := fake.isDataMessageUserPacketDuplicateArgsForCall[i]
+	return argsForCall.arg1
+}
+
+func (fake *FakeRoom) IsDataMessageUserPacketDuplicateReturns(result1 bool) {
+	fake.isDataMessageUserPacketDuplicateMutex.Lock()
+	defer fake.isDataMessageUserPacketDuplicateMutex.Unlock()
+	fake.IsDataMessageUserPacketDuplicateStub = nil
+	fake.isDataMessageUserPacketDuplicateReturns = struct {
+		result1 bool
+	}{result1}
+}
+
+func (fake *FakeRoom) IsDataMessageUserPacketDuplicateReturnsOnCall(i int, result1 bool) {
+	fake.isDataMessageUserPacketDuplicateMutex.Lock()
+	defer fake.isDataMessageUserPacketDuplicateMutex.Unlock()
+	fake.IsDataMessageUserPacketDuplicateStub = nil
+	if fake.isDataMessageUserPacketDuplicateReturnsOnCall == nil {
+		fake.isDataMessageUserPacketDuplicateReturnsOnCall = make(map[int]struct {
+			result1 bool
+		})
+	}
+	fake.isDataMessageUserPacketDuplicateReturnsOnCall[i] = struct {
+		result1 bool
+	}{result1}
+}
+
 func (fake *FakeRoom) Name() livekit.RoomName {
 	fake.nameMutex.Lock()
 	ret, specificReturn := fake.nameReturnsOnCall[len(fake.nameArgsForCall)]
@@ -299,11 +347,73 @@ func (fake *FakeRoom) RemoveParticipantArgsForCall(i int) (livekit.ParticipantId
 	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
 }
 
-func (fake *FakeRoom) ResolveMediaTrackForSubscriber(arg1 livekit.ParticipantIdentity, arg2 livekit.TrackID) types.MediaResolverResult {
+func (fake *FakeRoom) ResolveDataTrackForSubscriber(arg1 types.LocalParticipant, arg2 livekit.TrackID) types.DataResolverResult {
+	fake.resolveDataTrackForSubscriberMutex.Lock()
+	ret, specificReturn := fake.resolveDataTrackForSubscriberReturnsOnCall[len(fake.resolveDataTrackForSubscriberArgsForCall)]
+	fake.resolveDataTrackForSubscriberArgsForCall = append(fake.resolveDataTrackForSubscriberArgsForCall, struct {
+		arg1 types.LocalParticipant
+		arg2 livekit.TrackID
+	}{arg1, arg2})
+	stub := fake.ResolveDataTrackForSubscriberStub
+	fakeReturns := fake.resolveDataTrackForSubscriberReturns
+	fake.recordInvocation("ResolveDataTrackForSubscriber", []interface{}{arg1, arg2})
+	fake.resolveDataTrackForSubscriberMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeRoom) ResolveDataTrackForSubscriberCallCount() int {
+	fake.resolveDataTrackForSubscriberMutex.RLock()
+	defer fake.resolveDataTrackForSubscriberMutex.RUnlock()
+	return len(fake.resolveDataTrackForSubscriberArgsForCall)
+}
+
+func (fake *FakeRoom) ResolveDataTrackForSubscriberCalls(stub func(types.LocalParticipant, livekit.TrackID) types.DataResolverResult) {
+	fake.resolveDataTrackForSubscriberMutex.Lock()
+	defer fake.resolveDataTrackForSubscriberMutex.Unlock()
+	fake.ResolveDataTrackForSubscriberStub = stub
+}
+
+func (fake *FakeRoom) ResolveDataTrackForSubscriberArgsForCall(i int) (types.LocalParticipant, livekit.TrackID) {
+	fake.resolveDataTrackForSubscriberMutex.RLock()
+	defer fake.resolveDataTrackForSubscriberMutex.RUnlock()
+	argsForCall := fake.resolveDataTrackForSubscriberArgsForCall[i]
+	return argsForCall.arg1, argsForCall.arg2
+}
+
+func (fake *FakeRoom) ResolveDataTrackForSubscriberReturns(result1 types.DataResolverResult) {
+	fake.resolveDataTrackForSubscriberMutex.Lock()
+	defer fake.resolveDataTrackForSubscriberMutex.Unlock()
+	fake.ResolveDataTrackForSubscriberStub = nil
+	fake.resolveDataTrackForSubscriberReturns = struct {
+		result1 types.DataResolverResult
+	}{result1}
+}
+
+func (fake *FakeRoom) ResolveDataTrackForSubscriberReturnsOnCall(i int, result1 types.DataResolverResult) {
+	fake.resolveDataTrackForSubscriberMutex.Lock()
+	defer fake.resolveDataTrackForSubscriberMutex.Unlock()
+	fake.ResolveDataTrackForSubscriberStub = nil
+	if fake.resolveDataTrackForSubscriberReturnsOnCall == nil {
+		fake.resolveDataTrackForSubscriberReturnsOnCall = make(map[int]struct {
+			result1 types.DataResolverResult
+		})
+	}
+	fake.resolveDataTrackForSubscriberReturnsOnCall[i] = struct {
+		result1 types.DataResolverResult
+	}{result1}
+}
+
+func (fake *FakeRoom) ResolveMediaTrackForSubscriber(arg1 types.LocalParticipant, arg2 livekit.TrackID) types.MediaResolverResult {
 	fake.resolveMediaTrackForSubscriberMutex.Lock()
 	ret, specificReturn := fake.resolveMediaTrackForSubscriberReturnsOnCall[len(fake.resolveMediaTrackForSubscriberArgsForCall)]
 	fake.resolveMediaTrackForSubscriberArgsForCall = append(fake.resolveMediaTrackForSubscriberArgsForCall, struct {
-		arg1 livekit.ParticipantIdentity
+		arg1 types.LocalParticipant
 		arg2 livekit.TrackID
 	}{arg1, arg2})
 	stub := fake.ResolveMediaTrackForSubscriberStub
@@ -325,13 +435,13 @@ func (fake *FakeRoom) ResolveMediaTrackForSubscriberCallCount() int {
 	return len(fake.resolveMediaTrackForSubscriberArgsForCall)
 }
 
-func (fake *FakeRoom) ResolveMediaTrackForSubscriberCalls(stub func(livekit.ParticipantIdentity, livekit.TrackID) types.MediaResolverResult) {
+func (fake *FakeRoom) ResolveMediaTrackForSubscriberCalls(stub func(types.LocalParticipant, livekit.TrackID) types.MediaResolverResult) {
 	fake.resolveMediaTrackForSubscriberMutex.Lock()
 	defer fake.resolveMediaTrackForSubscriberMutex.Unlock()
 	fake.ResolveMediaTrackForSubscriberStub = stub
 }
 
-func (fake *FakeRoom) ResolveMediaTrackForSubscriberArgsForCall(i int) (livekit.ParticipantIdentity, livekit.TrackID) {
+func (fake *FakeRoom) ResolveMediaTrackForSubscriberArgsForCall(i int) (types.LocalParticipant, livekit.TrackID) {
 	fake.resolveMediaTrackForSubscriberMutex.RLock()
 	defer fake.resolveMediaTrackForSubscriberMutex.RUnlock()
 	argsForCall := fake.resolveMediaTrackForSubscriberArgsForCall[i]
@@ -358,192 +468,6 @@ func (fake *FakeRoom) ResolveMediaTrackForSubscriberReturnsOnCall(i int, result1
 	}
 	fake.resolveMediaTrackForSubscriberReturnsOnCall[i] = struct {
 		result1 types.MediaResolverResult
-	}{result1}
-}
-
-func (fake *FakeRoom) SimulateScenario(arg1 types.LocalParticipant, arg2 *livekit.SimulateScenario) error {
-	fake.simulateScenarioMutex.Lock()
-	ret, specificReturn := fake.simulateScenarioReturnsOnCall[len(fake.simulateScenarioArgsForCall)]
-	fake.simulateScenarioArgsForCall = append(fake.simulateScenarioArgsForCall, struct {
-		arg1 types.LocalParticipant
-		arg2 *livekit.SimulateScenario
-	}{arg1, arg2})
-	stub := fake.SimulateScenarioStub
-	fakeReturns := fake.simulateScenarioReturns
-	fake.recordInvocation("SimulateScenario", []interface{}{arg1, arg2})
-	fake.simulateScenarioMutex.Unlock()
-	if stub != nil {
-		return stub(arg1, arg2)
-	}
-	if specificReturn {
-		return ret.result1
-	}
-	return fakeReturns.result1
-}
-
-func (fake *FakeRoom) SimulateScenarioCallCount() int {
-	fake.simulateScenarioMutex.RLock()
-	defer fake.simulateScenarioMutex.RUnlock()
-	return len(fake.simulateScenarioArgsForCall)
-}
-
-func (fake *FakeRoom) SimulateScenarioCalls(stub func(types.LocalParticipant, *livekit.SimulateScenario) error) {
-	fake.simulateScenarioMutex.Lock()
-	defer fake.simulateScenarioMutex.Unlock()
-	fake.SimulateScenarioStub = stub
-}
-
-func (fake *FakeRoom) SimulateScenarioArgsForCall(i int) (types.LocalParticipant, *livekit.SimulateScenario) {
-	fake.simulateScenarioMutex.RLock()
-	defer fake.simulateScenarioMutex.RUnlock()
-	argsForCall := fake.simulateScenarioArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
-}
-
-func (fake *FakeRoom) SimulateScenarioReturns(result1 error) {
-	fake.simulateScenarioMutex.Lock()
-	defer fake.simulateScenarioMutex.Unlock()
-	fake.SimulateScenarioStub = nil
-	fake.simulateScenarioReturns = struct {
-		result1 error
-	}{result1}
-}
-
-func (fake *FakeRoom) SimulateScenarioReturnsOnCall(i int, result1 error) {
-	fake.simulateScenarioMutex.Lock()
-	defer fake.simulateScenarioMutex.Unlock()
-	fake.SimulateScenarioStub = nil
-	if fake.simulateScenarioReturnsOnCall == nil {
-		fake.simulateScenarioReturnsOnCall = make(map[int]struct {
-			result1 error
-		})
-	}
-	fake.simulateScenarioReturnsOnCall[i] = struct {
-		result1 error
-	}{result1}
-}
-
-func (fake *FakeRoom) SyncState(arg1 types.LocalParticipant, arg2 *livekit.SyncState) error {
-	fake.syncStateMutex.Lock()
-	ret, specificReturn := fake.syncStateReturnsOnCall[len(fake.syncStateArgsForCall)]
-	fake.syncStateArgsForCall = append(fake.syncStateArgsForCall, struct {
-		arg1 types.LocalParticipant
-		arg2 *livekit.SyncState
-	}{arg1, arg2})
-	stub := fake.SyncStateStub
-	fakeReturns := fake.syncStateReturns
-	fake.recordInvocation("SyncState", []interface{}{arg1, arg2})
-	fake.syncStateMutex.Unlock()
-	if stub != nil {
-		return stub(arg1, arg2)
-	}
-	if specificReturn {
-		return ret.result1
-	}
-	return fakeReturns.result1
-}
-
-func (fake *FakeRoom) SyncStateCallCount() int {
-	fake.syncStateMutex.RLock()
-	defer fake.syncStateMutex.RUnlock()
-	return len(fake.syncStateArgsForCall)
-}
-
-func (fake *FakeRoom) SyncStateCalls(stub func(types.LocalParticipant, *livekit.SyncState) error) {
-	fake.syncStateMutex.Lock()
-	defer fake.syncStateMutex.Unlock()
-	fake.SyncStateStub = stub
-}
-
-func (fake *FakeRoom) SyncStateArgsForCall(i int) (types.LocalParticipant, *livekit.SyncState) {
-	fake.syncStateMutex.RLock()
-	defer fake.syncStateMutex.RUnlock()
-	argsForCall := fake.syncStateArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
-}
-
-func (fake *FakeRoom) SyncStateReturns(result1 error) {
-	fake.syncStateMutex.Lock()
-	defer fake.syncStateMutex.Unlock()
-	fake.SyncStateStub = nil
-	fake.syncStateReturns = struct {
-		result1 error
-	}{result1}
-}
-
-func (fake *FakeRoom) SyncStateReturnsOnCall(i int, result1 error) {
-	fake.syncStateMutex.Lock()
-	defer fake.syncStateMutex.Unlock()
-	fake.SyncStateStub = nil
-	if fake.syncStateReturnsOnCall == nil {
-		fake.syncStateReturnsOnCall = make(map[int]struct {
-			result1 error
-		})
-	}
-	fake.syncStateReturnsOnCall[i] = struct {
-		result1 error
-	}{result1}
-}
-
-func (fake *FakeRoom) UpdateSubscriptionPermission(arg1 types.LocalParticipant, arg2 *livekit.SubscriptionPermission) error {
-	fake.updateSubscriptionPermissionMutex.Lock()
-	ret, specificReturn := fake.updateSubscriptionPermissionReturnsOnCall[len(fake.updateSubscriptionPermissionArgsForCall)]
-	fake.updateSubscriptionPermissionArgsForCall = append(fake.updateSubscriptionPermissionArgsForCall, struct {
-		arg1 types.LocalParticipant
-		arg2 *livekit.SubscriptionPermission
-	}{arg1, arg2})
-	stub := fake.UpdateSubscriptionPermissionStub
-	fakeReturns := fake.updateSubscriptionPermissionReturns
-	fake.recordInvocation("UpdateSubscriptionPermission", []interface{}{arg1, arg2})
-	fake.updateSubscriptionPermissionMutex.Unlock()
-	if stub != nil {
-		return stub(arg1, arg2)
-	}
-	if specificReturn {
-		return ret.result1
-	}
-	return fakeReturns.result1
-}
-
-func (fake *FakeRoom) UpdateSubscriptionPermissionCallCount() int {
-	fake.updateSubscriptionPermissionMutex.RLock()
-	defer fake.updateSubscriptionPermissionMutex.RUnlock()
-	return len(fake.updateSubscriptionPermissionArgsForCall)
-}
-
-func (fake *FakeRoom) UpdateSubscriptionPermissionCalls(stub func(types.LocalParticipant, *livekit.SubscriptionPermission) error) {
-	fake.updateSubscriptionPermissionMutex.Lock()
-	defer fake.updateSubscriptionPermissionMutex.Unlock()
-	fake.UpdateSubscriptionPermissionStub = stub
-}
-
-func (fake *FakeRoom) UpdateSubscriptionPermissionArgsForCall(i int) (types.LocalParticipant, *livekit.SubscriptionPermission) {
-	fake.updateSubscriptionPermissionMutex.RLock()
-	defer fake.updateSubscriptionPermissionMutex.RUnlock()
-	argsForCall := fake.updateSubscriptionPermissionArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
-}
-
-func (fake *FakeRoom) UpdateSubscriptionPermissionReturns(result1 error) {
-	fake.updateSubscriptionPermissionMutex.Lock()
-	defer fake.updateSubscriptionPermissionMutex.Unlock()
-	fake.UpdateSubscriptionPermissionStub = nil
-	fake.updateSubscriptionPermissionReturns = struct {
-		result1 error
-	}{result1}
-}
-
-func (fake *FakeRoom) UpdateSubscriptionPermissionReturnsOnCall(i int, result1 error) {
-	fake.updateSubscriptionPermissionMutex.Lock()
-	defer fake.updateSubscriptionPermissionMutex.Unlock()
-	fake.UpdateSubscriptionPermissionStub = nil
-	if fake.updateSubscriptionPermissionReturnsOnCall == nil {
-		fake.updateSubscriptionPermissionReturnsOnCall = make(map[int]struct {
-			result1 error
-		})
-	}
-	fake.updateSubscriptionPermissionReturnsOnCall[i] = struct {
-		result1 error
 	}{result1}
 }
 
@@ -595,24 +519,6 @@ func (fake *FakeRoom) UpdateSubscriptionsArgsForCall(i int) (types.LocalParticip
 func (fake *FakeRoom) Invocations() map[string][][]interface{} {
 	fake.invocationsMutex.RLock()
 	defer fake.invocationsMutex.RUnlock()
-	fake.getLocalParticipantsMutex.RLock()
-	defer fake.getLocalParticipantsMutex.RUnlock()
-	fake.iDMutex.RLock()
-	defer fake.iDMutex.RUnlock()
-	fake.nameMutex.RLock()
-	defer fake.nameMutex.RUnlock()
-	fake.removeParticipantMutex.RLock()
-	defer fake.removeParticipantMutex.RUnlock()
-	fake.resolveMediaTrackForSubscriberMutex.RLock()
-	defer fake.resolveMediaTrackForSubscriberMutex.RUnlock()
-	fake.simulateScenarioMutex.RLock()
-	defer fake.simulateScenarioMutex.RUnlock()
-	fake.syncStateMutex.RLock()
-	defer fake.syncStateMutex.RUnlock()
-	fake.updateSubscriptionPermissionMutex.RLock()
-	defer fake.updateSubscriptionPermissionMutex.RUnlock()
-	fake.updateSubscriptionsMutex.RLock()
-	defer fake.updateSubscriptionsMutex.RUnlock()
 	copiedInvocations := map[string][][]interface{}{}
 	for key, value := range fake.invocations {
 		copiedInvocations[key] = value

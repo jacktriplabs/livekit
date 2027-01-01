@@ -17,11 +17,13 @@ package rtpstats
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
+	"github.com/livekit/protocol/utils/mono"
 	"go.uber.org/zap/zapcore"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -44,10 +46,27 @@ type RTPDeltaInfoLite struct {
 	Nacks             uint32
 }
 
+func (r *RTPDeltaInfoLite) MarshalLogObject(e zapcore.ObjectEncoder) error {
+	if r == nil {
+		return nil
+	}
+
+	e.AddTime("StartTime", r.StartTime)
+	e.AddTime("EndTime", r.EndTime)
+	e.AddUint32("Packets", r.Packets)
+	e.AddUint64("Bytes", r.Bytes)
+	e.AddUint32("PacketsLost", r.PacketsLost)
+	e.AddUint32("PacketsOutOfOrder", r.PacketsOutOfOrder)
+	e.AddUint32("Nacks", r.Nacks)
+	return nil
+}
+
+// -------------------------------------------------------
+
 type snapshotLite struct {
 	isValid bool
 
-	startTime time.Time
+	startTime int64
 
 	extStartSN uint64
 	bytes      uint64
@@ -59,23 +78,38 @@ type snapshotLite struct {
 	nacks uint32
 }
 
+func (s *snapshotLite) MarshalLogObject(e zapcore.ObjectEncoder) error {
+	if s == nil {
+		return nil
+	}
+
+	e.AddBool("isValid", s.isValid)
+	e.AddTime("startTime", time.Unix(0, s.startTime))
+	e.AddUint64("extStartSN", s.extStartSN)
+	e.AddUint64("bytes", s.bytes)
+	e.AddUint64("packetsOutOfOrder", s.packetsOutOfOrder)
+	e.AddUint64("packetsLost", s.packetsLost)
+	e.AddUint32("nacks", s.nacks)
+	return nil
+}
+
 // ------------------------------------------------------------------
 
 type RTPStatsParams struct {
-	ClockRate uint32
-	Logger    logger.Logger
+	IsRTX bool
 }
 
 type rtpStatsBaseLite struct {
-	params RTPStatsParams
-	logger logger.Logger
+	params    RTPStatsParams
+	clockRate uint32
+	logger    logger.Logger
 
-	lock sync.RWMutex
+	lock sync.Mutex
 
 	initialized bool
 
-	startTime time.Time
-	endTime   time.Time
+	startTime int64
+	endTime   int64
 
 	bytes uint64
 
@@ -83,31 +117,36 @@ type rtpStatsBaseLite struct {
 
 	packetsLost uint64
 
-	gapHistogram [cGapHistogramNumBins]uint32
-
 	nacks        uint32
 	nackAcks     uint32
 	nackMisses   uint32
 	nackRepeated uint32
 
 	plis    uint32
-	lastPli time.Time
+	lastPli int64
 
 	nextSnapshotLiteID uint32
 	snapshotLites      []snapshotLite
+
+	// large and updated only on loss, kept after the fields that every packet updates
+	gapHistogram [cGapHistogramNumBins]uint32
 }
 
 func newRTPStatsBaseLite(params RTPStatsParams) *rtpStatsBaseLite {
-	return &rtpStatsBaseLite{
-		params:             params,
-		logger:             params.Logger,
-		nextSnapshotLiteID: cFirstSnapshotID,
-		snapshotLites:      make([]snapshotLite, 2),
-	}
+	r := &rtpStatsBaseLite{}
+	r.init(params)
+	return r
+}
+
+func (r *rtpStatsBaseLite) init(params RTPStatsParams) {
+	r.params = params
+	r.logger = logger.GetLogger()
+	r.nextSnapshotLiteID = cFirstSnapshotID
+	r.snapshotLites = make([]snapshotLite, 2)
 }
 
 func (r *rtpStatsBaseLite) seed(from *rtpStatsBaseLite) bool {
-	if from == nil || !from.initialized {
+	if from == nil || !from.initialized || r.initialized {
 		return false
 	}
 
@@ -125,6 +164,12 @@ func (r *rtpStatsBaseLite) seed(from *rtpStatsBaseLite) bool {
 	r.gapHistogram = from.gapHistogram
 
 	r.nacks = from.nacks
+	r.nackAcks = from.nackAcks
+	r.nackMisses = from.nackMisses
+	r.nackRepeated = from.nackRepeated
+
+	r.plis = from.plis
+	r.lastPli = from.lastPli
 
 	r.nextSnapshotLiteID = from.nextSnapshotLiteID
 	r.snapshotLites = make([]snapshotLite, cap(from.snapshotLites))
@@ -132,7 +177,21 @@ func (r *rtpStatsBaseLite) seed(from *rtpStatsBaseLite) bool {
 	return true
 }
 
+func (r *rtpStatsBaseLite) SetClockRate(clockRate uint32) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+
+	r.setClockRateLocked(clockRate)
+}
+
+func (r *rtpStatsBaseLite) setClockRateLocked(clockRate uint32) {
+	r.clockRate = clockRate
+}
+
 func (r *rtpStatsBaseLite) SetLogger(logger logger.Logger) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+
 	r.logger = logger
 }
 
@@ -140,7 +199,7 @@ func (r *rtpStatsBaseLite) Stop() {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
-	r.endTime = time.Now()
+	r.endTime = mono.UnixNano()
 }
 
 func (r *rtpStatsBaseLite) newSnapshotLiteID(extStartSN uint64) uint32 {
@@ -154,23 +213,23 @@ func (r *rtpStatsBaseLite) newSnapshotLiteID(extStartSN uint64) uint32 {
 	}
 
 	if r.initialized {
-		r.snapshotLites[id-cFirstSnapshotID] = initSnapshotLite(time.Now(), extStartSN)
+		r.snapshotLites[id-cFirstSnapshotID] = initSnapshotLite(mono.UnixNano(), extStartSN)
 	}
 	return id
 }
 
 func (r *rtpStatsBaseLite) IsActive() bool {
-	r.lock.RLock()
-	defer r.lock.RUnlock()
+	r.lock.Lock()
+	defer r.lock.Unlock()
 
-	return r.initialized && r.endTime.IsZero()
+	return r.initialized && r.endTime == 0
 }
 
 func (r *rtpStatsBaseLite) UpdateNack(nackCount uint32) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
-	if !r.endTime.IsZero() {
+	if r.endTime != 0 {
 		return
 	}
 
@@ -181,7 +240,7 @@ func (r *rtpStatsBaseLite) UpdateNackProcessed(nackAckCount uint32, nackMissCoun
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
-	if !r.endTime.IsZero() {
+	if r.endTime != 0 {
 		return
 	}
 
@@ -194,7 +253,7 @@ func (r *rtpStatsBaseLite) CheckAndUpdatePli(throttle int64, force bool) bool {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
-	if !r.endTime.IsZero() || (!force && time.Now().UnixNano()-r.lastPli.UnixNano() < throttle) {
+	if r.endTime != 0 || (!force && mono.UnixNano()-r.lastPli < throttle) {
 		return false
 	}
 	r.updatePliLocked(1)
@@ -206,7 +265,7 @@ func (r *rtpStatsBaseLite) UpdatePliAndTime(pliCount uint32) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
-	if !r.endTime.IsZero() {
+	if r.endTime != 0 {
 		return
 	}
 
@@ -218,7 +277,7 @@ func (r *rtpStatsBaseLite) UpdatePli(pliCount uint32) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
-	if !r.endTime.IsZero() {
+	if r.endTime != 0 {
 		return
 	}
 
@@ -233,7 +292,7 @@ func (r *rtpStatsBaseLite) UpdatePliTime() {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
-	if !r.endTime.IsZero() {
+	if r.endTime != 0 {
 		return
 	}
 
@@ -241,12 +300,12 @@ func (r *rtpStatsBaseLite) UpdatePliTime() {
 }
 
 func (r *rtpStatsBaseLite) updatePliTimeLocked() {
-	r.lastPli = time.Now()
+	r.lastPli = mono.UnixNano()
 }
 
-func (r *rtpStatsBaseLite) LastPli() time.Time {
-	r.lock.RLock()
-	defer r.lock.RUnlock()
+func (r *rtpStatsBaseLite) LastPli() int64 {
+	r.lock.Lock()
+	defer r.lock.Unlock()
 
 	return r.lastPli
 }
@@ -265,35 +324,34 @@ func (r *rtpStatsBaseLite) deltaInfoLite(
 	snapshotLiteID uint32,
 	extStartSN uint64,
 	extHighestSN uint64,
-) (deltaInfoLite *RTPDeltaInfoLite, err error, loggingFields []interface{}) {
-	then, now := r.getAndResetSnapshotLite(snapshotLiteID, extStartSN, extHighestSN)
-	if now == nil || then == nil {
+) (deltaInfoLite *RTPDeltaInfoLite, loggingFields []any, err error) {
+	then, now, ok := r.getAndResetSnapshotLite(snapshotLiteID, extStartSN, extHighestSN)
+	if !ok {
 		return
 	}
 
 	startTime := then.startTime
 	endTime := now.startTime
 
-	packetsExpected := now.extStartSN - then.extStartSN
+	packetsExpected := uint32(now.extStartSN - then.extStartSN)
 	if then.extStartSN > extHighestSN {
 		packetsExpected = 0
 	}
 	if packetsExpected > cNumSequenceNumbers {
-		loggingFields = []interface{}{
-			"startSN", then.extStartSN,
-			"endSN", now.extStartSN,
+		loggingFields = []any{
+			"snapshotLiteID", snapshotLiteID,
+			"snapshotLiteNow", now,
+			"snapshotLiteThen", then,
 			"packetsExpected", packetsExpected,
-			"startTime", startTime,
-			"endTime", endTime,
-			"duration", endTime.Sub(startTime).String(),
+			"duration", time.Duration(endTime - startTime),
 		}
 		err = errors.New("too many packets expected in delta lite")
 		return
 	}
 	if packetsExpected == 0 {
 		deltaInfoLite = &RTPDeltaInfoLite{
-			StartTime: startTime,
-			EndTime:   endTime,
+			StartTime: time.Unix(0, startTime),
+			EndTime:   time.Unix(0, endTime),
 		}
 		return
 	}
@@ -302,11 +360,22 @@ func (r *rtpStatsBaseLite) deltaInfoLite(
 	if int32(packetsLost) < 0 {
 		packetsLost = 0
 	}
+	if packetsLost > packetsExpected {
+		loggingFields = []any{
+			"snapshotLiteID", snapshotLiteID,
+			"snapshotLiteNow", now,
+			"snapshotLiteThen", then,
+			"packetsExpected", packetsExpected,
+			"packetsLost", packetsLost,
+			"duration", time.Duration(endTime - startTime),
+		}
+		err = errors.New("unexpected number of packets lost in delta lite")
+	}
 
 	deltaInfoLite = &RTPDeltaInfoLite{
-		StartTime:         startTime,
-		EndTime:           endTime,
-		Packets:           uint32(packetsExpected),
+		StartTime:         time.Unix(0, startTime),
+		EndTime:           time.Unix(0, endTime),
+		Packets:           packetsExpected,
 		Bytes:             now.bytes - then.bytes,
 		PacketsLost:       packetsLost,
 		PacketsOutOfOrder: uint32(now.packetsOutOfOrder - then.packetsOutOfOrder),
@@ -316,22 +385,22 @@ func (r *rtpStatsBaseLite) deltaInfoLite(
 }
 
 func (r *rtpStatsBaseLite) marshalLogObject(e zapcore.ObjectEncoder, packetsExpected, packetsSeenMinusPadding uint64) (float64, error) {
-	if r == nil || !r.initialized {
+	if r == nil || !r.initialized || r.clockRate == 0 {
 		return 0, errors.New("not initialized")
 	}
 
 	endTime := r.endTime
-	if endTime.IsZero() {
-		endTime = time.Now()
+	if endTime == 0 {
+		endTime = mono.UnixNano()
 	}
-	elapsed := endTime.Sub(r.startTime)
+	elapsed := time.Duration(endTime - r.startTime)
 	if elapsed == 0 {
 		return 0, errors.New("no time elapsed")
 	}
 	elapsedSeconds := elapsed.Seconds()
 
-	e.AddTime("startTime", r.startTime)
-	e.AddTime("endTime", r.endTime)
+	e.AddTime("startTime", time.Unix(0, r.startTime))
+	e.AddTime("endTime", time.Unix(0, r.endTime))
 	e.AddDuration("elapsed", elapsed)
 
 	e.AddUint64("packetsExpected", packetsExpected)
@@ -345,27 +414,22 @@ func (r *rtpStatsBaseLite) marshalLogObject(e zapcore.ObjectEncoder, packetsExpe
 
 	e.AddUint64("packetsLost", r.packetsLost)
 	e.AddFloat64("packetsLostRate", float64(r.packetsLost)/elapsedSeconds)
-	e.AddFloat32("packetLostPercentage", float32(r.packetsLost)/float32(packetsExpected)*100.0)
+	if packetsExpected != 0 {
+		e.AddFloat32("packetLostPercentage", float32(r.packetsLost)/float32(packetsExpected)*100.0)
+	}
 
-	hasLoss := false
-	first := true
-	str := "["
+	var sb strings.Builder
 	for burst, count := range r.gapHistogram {
 		if count == 0 {
 			continue
 		}
-
-		hasLoss = true
-
-		if !first {
-			str += ", "
+		if sb.Len() > 0 {
+			sb.WriteString(", ")
 		}
-		first = false
-		str += fmt.Sprintf("%d:%d", burst+1, count)
+		fmt.Fprintf(&sb, "%d:%d", burst+1, count)
 	}
-	str += "]"
-	if hasLoss {
-		e.AddString("gapHistogram", str)
+	if sb.Len() > 0 {
+		e.AddString("gapHistogram", "["+sb.String()+"]")
 	}
 
 	e.AddUint32("nacks", r.nacks)
@@ -374,20 +438,20 @@ func (r *rtpStatsBaseLite) marshalLogObject(e zapcore.ObjectEncoder, packetsExpe
 	e.AddUint32("nackRepeated", r.nackRepeated)
 
 	e.AddUint32("plis", r.plis)
-	e.AddTime("lastPli", r.lastPli)
+	e.AddTime("lastPli", time.Unix(0, r.lastPli))
 	return elapsedSeconds, nil
 }
 
 func (r *rtpStatsBaseLite) toProto(packetsExpected, packetsSeenMinusPadding, packetsLost uint64) *livekit.RTPStats {
-	if r.startTime.IsZero() {
+	if r.startTime == 0 || r.clockRate == 0 {
 		return nil
 	}
 
 	endTime := r.endTime
-	if endTime.IsZero() {
-		endTime = time.Now()
+	if endTime == 0 {
+		endTime = mono.UnixNano()
 	}
-	elapsed := endTime.Sub(r.startTime).Seconds()
+	elapsed := time.Duration(endTime - r.startTime).Seconds()
 	if elapsed == 0.0 {
 		return nil
 	}
@@ -396,11 +460,14 @@ func (r *rtpStatsBaseLite) toProto(packetsExpected, packetsSeenMinusPadding, pac
 	bitrate := float64(r.bytes) * 8.0 / elapsed
 
 	packetLostRate := float64(packetsLost) / elapsed
-	packetLostPercentage := float32(packetsLost) / float32(packetsExpected) * 100.0
+	packetLostPercentage := float32(0)
+	if packetsExpected != 0 {
+		packetLostPercentage = float32(packetsLost) / float32(packetsExpected) * 100.0
+	}
 
 	p := &livekit.RTPStats{
-		StartTime:            timestamppb.New(r.startTime),
-		EndTime:              timestamppb.New(endTime),
+		StartTime:            timestamppb.New(time.Unix(0, r.startTime)),
+		EndTime:              timestamppb.New(time.Unix(0, endTime)),
 		Duration:             elapsed,
 		Packets:              uint32(packetsSeenMinusPadding),
 		PacketRate:           packetRate,
@@ -415,36 +482,25 @@ func (r *rtpStatsBaseLite) toProto(packetsExpected, packetsSeenMinusPadding, pac
 		NackMisses:           r.nackMisses,
 		NackRepeated:         r.nackRepeated,
 		Plis:                 r.plis,
-		LastPli:              timestamppb.New(r.lastPli),
+		LastPli:              timestamppb.New(time.Unix(0, r.lastPli)),
 	}
 
-	gapsPresent := false
-	for i := 0; i < len(r.gapHistogram); i++ {
+	for i := range len(r.gapHistogram) {
 		if r.gapHistogram[i] == 0 {
 			continue
 		}
-
-		gapsPresent = true
-		break
-	}
-
-	if gapsPresent {
-		p.GapHistogram = make(map[int32]uint32, len(r.gapHistogram))
-		for i := 0; i < len(r.gapHistogram); i++ {
-			if r.gapHistogram[i] == 0 {
-				continue
-			}
-
-			p.GapHistogram[int32(i+1)] = r.gapHistogram[i]
+		if p.GapHistogram == nil {
+			p.GapHistogram = make(map[int32]uint32, len(r.gapHistogram))
 		}
+		p.GapHistogram[int32(i+1)] = r.gapHistogram[i]
 	}
 
 	return p
 }
 
-func (r *rtpStatsBaseLite) getAndResetSnapshotLite(snapshotLiteID uint32, extStartSN uint64, extHighestSN uint64) (*snapshotLite, *snapshotLite) {
+func (r *rtpStatsBaseLite) getAndResetSnapshotLite(snapshotLiteID uint32, extStartSN uint64, extHighestSN uint64) (snapshotLite, snapshotLite, bool) {
 	if !r.initialized {
-		return nil, nil
+		return snapshotLite{}, snapshotLite{}, false
 	}
 
 	idx := snapshotLiteID - cFirstSnapshotID
@@ -455,9 +511,9 @@ func (r *rtpStatsBaseLite) getAndResetSnapshotLite(snapshotLiteID uint32, extSta
 	}
 
 	// snapshot now
-	now := r.getSnapshotLite(time.Now(), extHighestSN+1)
+	now := r.getSnapshotLite(mono.UnixNano(), extHighestSN+1)
 	r.snapshotLites[idx] = now
-	return &then, &now
+	return then, now, true
 }
 
 func (r *rtpStatsBaseLite) updateGapHistogram(gap int) {
@@ -473,7 +529,7 @@ func (r *rtpStatsBaseLite) updateGapHistogram(gap int) {
 	}
 }
 
-func (r *rtpStatsBaseLite) getSnapshotLite(startTime time.Time, extStartSN uint64) snapshotLite {
+func (r *rtpStatsBaseLite) getSnapshotLite(startTime int64, extStartSN uint64) snapshotLite {
 	return snapshotLite{
 		isValid:           true,
 		startTime:         startTime,
@@ -487,7 +543,7 @@ func (r *rtpStatsBaseLite) getSnapshotLite(startTime time.Time, extStartSN uint6
 
 // ----------------------------------
 
-func initSnapshotLite(startTime time.Time, extStartSN uint64) snapshotLite {
+func initSnapshotLite(startTime int64, extStartSN uint64) snapshotLite {
 	return snapshotLite{
 		isValid:    true,
 		startTime:  startTime,
@@ -497,6 +553,10 @@ func initSnapshotLite(startTime time.Time, extStartSN uint64) snapshotLite {
 
 func getPacketsExpected(extStartSN, extHighestSN uint64) uint64 {
 	return extHighestSN - extStartSN + 1
+}
+
+func shouldLog(count int) bool {
+	return count < 20 || count%200 == 0
 }
 
 // ----------------------------------

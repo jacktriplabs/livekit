@@ -25,12 +25,12 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/utils/guid"
+	"github.com/livekit/protocol/utils/protojson"
 	"github.com/livekit/protocol/webhook"
 
 	"github.com/livekit/livekit-server/pkg/config"
@@ -45,78 +45,134 @@ func TestWebhooks(t *testing.T) {
 	require.NoError(t, err)
 	defer finish()
 
-	c1 := createRTCClient("c1", defaultServerPort, nil)
-	waitUntilConnected(t, c1)
+	for _, testRTCServicePath := range testRTCServicePaths {
+		t.Run(fmt.Sprintf("testRTCServicePath=%s", testRTCServicePath.String()), func(t *testing.T) {
+			c1 := createRTCClient("c1", defaultServerPort, testRTCServicePath, nil)
+			waitUntilConnected(t, c1)
+			testutils.WithTimeout(t, func() string {
+				if ts.GetEvent(webhook.EventRoomStarted) == nil {
+					return "did not receive RoomStarted"
+				}
+				if ts.GetEvent(webhook.EventParticipantJoined) == nil {
+					return "did not receive ParticipantJoined"
+				}
+				return ""
+			})
+
+			// first participant join should have started the room
+			started := ts.GetEvent(webhook.EventRoomStarted)
+			require.Equal(t, testRoom, started.Room.Name)
+			require.NotEmpty(t, started.Id)
+			require.Greater(t, started.CreatedAt, time.Now().Unix()-100)
+			require.GreaterOrEqual(t, time.Now().Unix(), started.CreatedAt)
+			joined := ts.GetEvent(webhook.EventParticipantJoined)
+			require.Equal(t, "c1", joined.Participant.Identity)
+			ts.ClearEvents()
+
+			// another participant joins
+			c2 := createRTCClient("c2", defaultServerPort, testRTCServicePath, nil)
+			waitUntilConnected(t, c2)
+			defer c2.Stop()
+			testutils.WithTimeout(t, func() string {
+				if ts.GetEvent(webhook.EventParticipantJoined) == nil {
+					return "did not receive ParticipantJoined"
+				}
+				return ""
+			})
+			joined = ts.GetEvent(webhook.EventParticipantJoined)
+			require.Equal(t, "c2", joined.Participant.Identity)
+			ts.ClearEvents()
+
+			// track published
+			writers := publishTracksForClients(t, c1)
+			defer stopWriters(writers...)
+			testutils.WithTimeout(t, func() string {
+				ev := ts.GetEvent(webhook.EventTrackPublished)
+				if ev == nil {
+					return "did not receive TrackPublished"
+				}
+				require.NotNil(t, ev.Track, "TrackPublished did not include trackInfo")
+				require.Equal(t, string(c1.ID()), ev.Participant.Sid)
+				return ""
+			})
+			ts.ClearEvents()
+
+			// first participant leaves
+			c1.Stop()
+			testutils.WithTimeout(t, func() string {
+				if ts.GetEvent(webhook.EventParticipantLeft) == nil {
+					return "did not receive ParticipantLeft"
+				}
+				return ""
+			})
+			left := ts.GetEvent(webhook.EventParticipantLeft)
+			require.Equal(t, "c1", left.Participant.Identity)
+			ts.ClearEvents()
+
+			// room closed
+			rm := server.RoomManager().GetRoom(context.Background(), testRoom)
+			rm.Close(types.RoomCloseReasonAPIDelete)
+			testutils.WithTimeout(t, func() string {
+				if ts.GetEvent(webhook.EventRoomFinished) == nil {
+					return "did not receive RoomFinished"
+				}
+				return ""
+			})
+			require.Equal(t, testRoom, ts.GetEvent(webhook.EventRoomFinished).Room.Name)
+			require.Equal(t, livekit.RoomEndReason_ROOM_END_API_DELETE, ts.GetEvent(webhook.EventRoomFinished).RoomEndReason)
+		})
+	}
+}
+
+// a graceful shutdown sends the room_finished webhooks of the rooms it closes before
+// Start returns, after which the process exits
+func TestWebhookRoomFinishedOnShutdown(t *testing.T) {
+	conf, err := config.NewConfig("", true, nil, nil)
+	require.NoError(t, err)
+	conf.WebHook.URLs = []string{"http://localhost:7890"}
+	conf.WebHook.APIKey = testApiKey
+	conf.Keys = map[string]string{testApiKey: testApiSecret}
+
+	ts := newTestServer(":7890")
+	ts.server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// answer after some latency, like a remote endpoint
+		time.Sleep(100 * time.Millisecond)
+		ts.ServeHTTP(w, r)
+	})
+	require.NoError(t, ts.Start())
+	defer ts.Stop()
+
+	currentNode, err := routing.NewLocalNode(conf)
+	require.NoError(t, err)
+	currentNode.SetNodeID(livekit.NodeID(guid.New(nodeID1)))
+
+	server, err := service.InitializeServer(conf, currentNode)
+	require.NoError(t, err)
+	go func() {
+		if err := server.Start(); err != nil {
+			logger.Errorw("server returned error", err)
+		}
+	}()
+	waitForServerToStart(server)
+
+	// open with no participants, like a room created ahead of time or one whose
+	// last participant has just left
+	_, err = server.RoomManager().CreateRoom(context.Background(), &livekit.CreateRoomRequest{Name: testRoom})
+	require.NoError(t, err)
 	testutils.WithTimeout(t, func() string {
 		if ts.GetEvent(webhook.EventRoomStarted) == nil {
 			return "did not receive RoomStarted"
 		}
-		if ts.GetEvent(webhook.EventParticipantJoined) == nil {
-			return "did not receive ParticipantJoined"
-		}
 		return ""
 	})
 
-	// first participant join should have started the room
-	started := ts.GetEvent(webhook.EventRoomStarted)
-	require.Equal(t, testRoom, started.Room.Name)
-	require.NotEmpty(t, started.Id)
-	require.Greater(t, started.CreatedAt, time.Now().Unix()-100)
-	require.GreaterOrEqual(t, time.Now().Unix(), started.CreatedAt)
-	joined := ts.GetEvent(webhook.EventParticipantJoined)
-	require.Equal(t, "c1", joined.Participant.Identity)
-	ts.ClearEvents()
+	// returns once Start has finished shutting down
+	server.Stop(false)
 
-	// another participant joins
-	c2 := createRTCClient("c2", defaultServerPort, nil)
-	waitUntilConnected(t, c2)
-	defer c2.Stop()
-	testutils.WithTimeout(t, func() string {
-		if ts.GetEvent(webhook.EventParticipantJoined) == nil {
-			return "did not receive ParticipantJoined"
-		}
-		return ""
-	})
-	joined = ts.GetEvent(webhook.EventParticipantJoined)
-	require.Equal(t, "c2", joined.Participant.Identity)
-	ts.ClearEvents()
-
-	// track published
-	writers := publishTracksForClients(t, c1)
-	defer stopWriters(writers...)
-	testutils.WithTimeout(t, func() string {
-		ev := ts.GetEvent(webhook.EventTrackPublished)
-		if ev == nil {
-			return "did not receive TrackPublished"
-		}
-		require.NotNil(t, ev.Track, "TrackPublished did not include trackInfo")
-		require.Equal(t, string(c1.ID()), ev.Participant.Sid)
-		return ""
-	})
-	ts.ClearEvents()
-
-	// first participant leaves
-	c1.Stop()
-	testutils.WithTimeout(t, func() string {
-		if ts.GetEvent(webhook.EventParticipantLeft) == nil {
-			return "did not receive ParticipantLeft"
-		}
-		return ""
-	})
-	left := ts.GetEvent(webhook.EventParticipantLeft)
-	require.Equal(t, "c1", left.Participant.Identity)
-	ts.ClearEvents()
-
-	// room closed
-	rm := server.RoomManager().GetRoom(context.Background(), testRoom)
-	rm.Close(types.ParticipantCloseReasonNone)
-	testutils.WithTimeout(t, func() string {
-		if ts.GetEvent(webhook.EventRoomFinished) == nil {
-			return "did not receive RoomFinished"
-		}
-		return ""
-	})
-	require.Equal(t, testRoom, ts.GetEvent(webhook.EventRoomFinished).Room.Name)
+	finished := ts.GetEvent(webhook.EventRoomFinished)
+	require.NotNil(t, finished, "room_finished was not sent before shutdown completed")
+	require.Equal(t, testRoom, finished.Room.Name)
+	require.Equal(t, livekit.RoomEndReason_ROOM_END_SERVER_SHUTDOWN, finished.RoomEndReason)
 }
 
 func setupServerWithWebhook() (server *service.LivekitServer, testServer *webhookTestServer, finishFunc func(), err error) {
@@ -137,7 +193,7 @@ func setupServerWithWebhook() (server *service.LivekitServer, testServer *webhoo
 	if err != nil {
 		return
 	}
-	currentNode.Id = guid.New(nodeID1)
+	currentNode.SetNodeID(livekit.NodeID(guid.New(nodeID1)))
 
 	server, err = service.InitializeServer(conf, currentNode)
 	if err != nil {

@@ -4,21 +4,24 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/frostbyte73/core"
 	"github.com/gammazero/deque"
-	"golang.org/x/exp/maps"
 
 	"github.com/livekit/livekit-server/pkg/agent"
+	"github.com/livekit/livekit-server/pkg/agent/endpoint"
 	"github.com/livekit/livekit-server/pkg/config"
+	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/livekit-server/pkg/service"
 	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/livekit"
-	"github.com/livekit/protocol/utils"
+	"github.com/livekit/protocol/utils/events"
 	"github.com/livekit/protocol/utils/guid"
 	"github.com/livekit/protocol/utils/must"
 	"github.com/livekit/protocol/utils/options"
@@ -26,25 +29,35 @@ import (
 )
 
 type AgentService interface {
-	HandleConnection(context.Context, agent.SignalConn, agent.WorkerProtocolVersion)
-	DrainConnections(time.Duration)
+	HandleConnection(context.Context, agent.SignalConn, agent.WorkerRegistration)
+	DrainConnections(time.Duration, bool)
 }
 
 type TestServer struct {
 	AgentService
+	TestAPIKey    string
+	TestAPISecret string
 }
 
 func NewTestServer(bus psrpc.MessageBus) *TestServer {
-	return NewTestServerWithService(must.Get(service.NewAgentService(
-		&config.Config{Region: "test"},
-		&livekit.Node{Id: guid.New("N_")},
+	localNode, _ := routing.NewLocalNode(nil)
+	return NewTestServerWithService(must.Get(service.NewAgentHandler(
+		&config.Config{
+			Region: "test",
+			Agents: agent.Config{
+				TargetLoad: agent.DefaultTargetLoad,
+			},
+		},
+		localNode,
 		bus,
 		auth.NewSimpleKeyProvider("test", "verysecretsecret"),
+		endpoint.NewRegistry(),
+		service.NewEndpointScopes(),
 	)))
 }
 
 func NewTestServerWithService(s AgentService) *TestServer {
-	return &TestServer{s}
+	return &TestServer{s, "test", "verysecretsecret"}
 }
 
 type SimulatedWorkerOptions struct {
@@ -111,11 +124,12 @@ func (h *TestServer) SimulateAgentWorker(opts ...SimulatedWorkerOption) *AgentWo
 		jobs:                   map[string]*AgentJob{},
 		SimulatedWorkerOptions: o,
 
-		RegisterWorkerResponses: utils.NewDefaultEventObserverList[*livekit.RegisterWorkerResponse](),
-		AvailabilityRequests:    utils.NewDefaultEventObserverList[*livekit.AvailabilityRequest](),
-		JobAssignments:          utils.NewDefaultEventObserverList[*livekit.JobAssignment](),
-		JobTerminations:         utils.NewDefaultEventObserverList[*livekit.JobTermination](),
-		WorkerPongs:             utils.NewDefaultEventObserverList[*livekit.WorkerPong](),
+		RegisterWorkerResponses: events.NewObserverList[*livekit.RegisterWorkerResponse](),
+		AvailabilityRequests:    events.NewObserverList[*livekit.AvailabilityRequest](),
+		JobAssignments:          events.NewObserverList[*livekit.JobAssignment](),
+		JobTerminations:         events.NewObserverList[*livekit.JobTermination](),
+		WorkerPongs:             events.NewObserverList[*livekit.WorkerPong](),
+		CreateJobTokenResponses: events.NewObserverList[*livekit.CreateJobTokenResponse](),
 	}
 	w.ctx, w.cancel = context.WithCancel(context.Background())
 
@@ -124,13 +138,13 @@ func (h *TestServer) SimulateAgentWorker(opts ...SimulatedWorkerOption) *AgentWo
 	}
 
 	ctx := service.WithAPIKey(o.Context, &auth.ClaimGrants{}, "test")
-	go h.HandleConnection(ctx, w, agent.CurrentProtocol)
+	go h.HandleConnection(ctx, w, agent.MakeWorkerRegistration())
 
 	return w
 }
 
 func (h *TestServer) Close() {
-	h.DrainConnections(1)
+	h.DrainConnections(1, false)
 }
 
 var _ agent.SignalConn = (*AgentWorker)(nil)
@@ -178,11 +192,12 @@ type AgentWorker struct {
 	serverMessages deque.Deque[*livekit.ServerMessage]
 	jobs           map[string]*AgentJob
 
-	RegisterWorkerResponses *utils.EventObserverList[*livekit.RegisterWorkerResponse]
-	AvailabilityRequests    *utils.EventObserverList[*livekit.AvailabilityRequest]
-	JobAssignments          *utils.EventObserverList[*livekit.JobAssignment]
-	JobTerminations         *utils.EventObserverList[*livekit.JobTermination]
-	WorkerPongs             *utils.EventObserverList[*livekit.WorkerPong]
+	RegisterWorkerResponses *events.ObserverList[*livekit.RegisterWorkerResponse]
+	AvailabilityRequests    *events.ObserverList[*livekit.AvailabilityRequest]
+	JobAssignments          *events.ObserverList[*livekit.JobAssignment]
+	JobTerminations         *events.ObserverList[*livekit.JobTermination]
+	WorkerPongs             *events.ObserverList[*livekit.WorkerPong]
+	CreateJobTokenResponses *events.ObserverList[*livekit.CreateJobTokenResponse]
 }
 
 func (w *AgentWorker) statusWorker() {
@@ -200,6 +215,15 @@ func (w *AgentWorker) Close() error {
 	defer w.mu.Unlock()
 	w.fuse.Break()
 	return nil
+}
+
+func (w *AgentWorker) CloseWithReason(_ string) error {
+	return w.Close()
+}
+
+// Closed returns a channel that is closed when the connection is closed by the server
+func (w *AgentWorker) Closed() <-chan struct{} {
+	return w.fuse.Watch()
 }
 
 func (w *AgentWorker) SetReadDeadline(t time.Time) error {
@@ -263,6 +287,8 @@ func (w *AgentWorker) handleServerMessages() {
 			w.handleTermination(m.Termination)
 		case *livekit.ServerMessage_Pong:
 			w.handlePong(m.Pong)
+		case *livekit.ServerMessage_CreateJobToken:
+			w.CreateJobTokenResponses.Emit(m.CreateJobToken)
 		}
 
 		w.mu.Lock()
@@ -313,7 +339,7 @@ func (w *AgentWorker) handlePong(m *livekit.WorkerPong) {
 	w.WorkerPongs.Emit(m)
 }
 
-func (w *AgentWorker) sendMessage(m *livekit.WorkerMessage) {
+func (w *AgentWorker) SendMessage(m *livekit.WorkerMessage) {
 	select {
 	case <-w.fuse.Watch():
 	case w.workerMessages <- m:
@@ -321,44 +347,50 @@ func (w *AgentWorker) sendMessage(m *livekit.WorkerMessage) {
 }
 
 func (w *AgentWorker) SendRegister(m *livekit.RegisterWorkerRequest) {
-	w.sendMessage(&livekit.WorkerMessage{Message: &livekit.WorkerMessage_Register{
+	w.SendMessage(&livekit.WorkerMessage{Message: &livekit.WorkerMessage_Register{
 		Register: m,
 	}})
 }
 
 func (w *AgentWorker) SendAvailability(m *livekit.AvailabilityResponse) {
-	w.sendMessage(&livekit.WorkerMessage{Message: &livekit.WorkerMessage_Availability{
+	w.SendMessage(&livekit.WorkerMessage{Message: &livekit.WorkerMessage_Availability{
 		Availability: m,
 	}})
 }
 
 func (w *AgentWorker) SendUpdateWorker(m *livekit.UpdateWorkerStatus) {
-	w.sendMessage(&livekit.WorkerMessage{Message: &livekit.WorkerMessage_UpdateWorker{
+	w.SendMessage(&livekit.WorkerMessage{Message: &livekit.WorkerMessage_UpdateWorker{
 		UpdateWorker: m,
 	}})
 }
 
 func (w *AgentWorker) SendUpdateJob(m *livekit.UpdateJobStatus) {
-	w.sendMessage(&livekit.WorkerMessage{Message: &livekit.WorkerMessage_UpdateJob{
+	w.SendMessage(&livekit.WorkerMessage{Message: &livekit.WorkerMessage_UpdateJob{
 		UpdateJob: m,
 	}})
 }
 
 func (w *AgentWorker) SendPing(m *livekit.WorkerPing) {
-	w.sendMessage(&livekit.WorkerMessage{Message: &livekit.WorkerMessage_Ping{
+	w.SendMessage(&livekit.WorkerMessage{Message: &livekit.WorkerMessage_Ping{
 		Ping: m,
 	}})
 }
 
 func (w *AgentWorker) SendSimulateJob(m *livekit.SimulateJobRequest) {
-	w.sendMessage(&livekit.WorkerMessage{Message: &livekit.WorkerMessage_SimulateJob{
+	w.SendMessage(&livekit.WorkerMessage{Message: &livekit.WorkerMessage_SimulateJob{
 		SimulateJob: m,
 	}})
 }
 
 func (w *AgentWorker) SendMigrateJob(m *livekit.MigrateJobRequest) {
-	w.sendMessage(&livekit.WorkerMessage{Message: &livekit.WorkerMessage_MigrateJob{
+	w.SendMessage(&livekit.WorkerMessage{Message: &livekit.WorkerMessage_MigrateJob{
 		MigrateJob: m,
+	}})
+}
+
+func (w *AgentWorker) SendCreateJobToken(m *livekit.CreateJobTokenRequest) {
+	w.SendMessage(&livekit.WorkerMessage{Message: &livekit.WorkerMessage_CreateJobToken{
+		CreateJobToken: m,
 	}})
 }
 
@@ -409,7 +441,7 @@ func (w *AgentWorker) SimulateRoomJob(roomName string) {
 func (w *AgentWorker) Jobs() []*AgentJob {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return maps.Values(w.jobs)
+	return slices.Collect(maps.Values(w.jobs))
 }
 
 type stableJobLoad struct {

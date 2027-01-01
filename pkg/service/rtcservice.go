@@ -16,41 +16,54 @@ package service
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/ua-parser/uap-go/uaparser"
 	"go.uber.org/atomic"
-	"golang.org/x/exp/maps"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/logger"
+	"github.com/livekit/psrpc"
 
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/routing"
-	"github.com/livekit/livekit-server/pkg/routing/selector"
 	"github.com/livekit/livekit-server/pkg/rtc"
+	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/telemetry"
 	"github.com/livekit/livekit-server/pkg/telemetry/prometheus"
 	"github.com/livekit/livekit-server/pkg/utils"
-	"github.com/livekit/protocol/livekit"
-	"github.com/livekit/psrpc"
+)
+
+const (
+	// how long the response source is drained after the request direction is gone,
+	// applies only when the source is not closed by the relay, i. e. when there is
+	// no way to tell that everything pending has been read
+	responseFlushTimeout = 250 * time.Millisecond
+
+	// how long the response pump is given to stop, a bit more than the drain deadline
+	// so that it can finish the write it is in when that deadline expires
+	responsePumpDoneTimeout = 2 * responseFlushTimeout
 )
 
 type RTCService struct {
 	router        routing.MessageRouter
 	roomAllocator RoomAllocator
-	store         ServiceStore
 	upgrader      websocket.Upgrader
-	currentNode   routing.LocalNode
 	config        *config.Config
 	isDev         bool
 	limits        config.LimitConfig
-	parser        *uaparser.Parser
 	telemetry     telemetry.TelemetryService
 
 	mu          sync.Mutex
@@ -60,173 +73,350 @@ type RTCService struct {
 func NewRTCService(
 	conf *config.Config,
 	ra RoomAllocator,
-	store ServiceStore,
 	router routing.MessageRouter,
-	currentNode routing.LocalNode,
 	telemetry telemetry.TelemetryService,
 ) *RTCService {
 	s := &RTCService{
 		router:        router,
 		roomAllocator: ra,
-		store:         store,
-		upgrader:      websocket.Upgrader{},
-		currentNode:   currentNode,
 		config:        conf,
 		isDev:         conf.Development,
 		limits:        conf.Limit,
-		parser:        uaparser.NewFromSaved(),
 		telemetry:     telemetry,
 		connections:   map[*websocket.Conn]struct{}{},
 	}
 
-	// allow connections from any origin, since script may be hosted anywhere
-	// security is enforced by access tokens
-	s.upgrader.CheckOrigin = func(r *http.Request) bool {
-		return true
+	s.upgrader = websocket.Upgrader{
+		EnableCompression: true,
+
+		// allow connections from any origin, since script may be hosted anywhere
+		// security is enforced by access tokens
+		CheckOrigin: func(r *http.Request) bool {
+			return true
+		},
 	}
 
 	return s
 }
 
-func (s *RTCService) Validate(w http.ResponseWriter, r *http.Request) {
-	_, _, code, err := s.validate(r)
+func (s *RTCService) SetupRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/rtc", s.v0)
+	mux.HandleFunc("/rtc/validate", s.v0Validate)
+	mux.HandleFunc("/rtc/v1", s.v1)
+	mux.HandleFunc("/rtc/v1/validate", s.v1Validate)
+}
+
+func (s *RTCService) v0Validate(w http.ResponseWriter, r *http.Request) {
+	lgr := utils.GetLogger(r.Context())
+	_, _, code, err := s.validateInternal(lgr, r, false, true)
 	if err != nil {
-		handleError(w, r, code, err)
+		HandleError(w, r, code, err)
 		return
 	}
 	_, _ = w.Write([]byte("success"))
 }
 
-func (s *RTCService) validate(r *http.Request) (livekit.RoomName, routing.ParticipantInit, int, error) {
-	claims := GetGrants(r.Context())
-	var pi routing.ParticipantInit
-
-	// require a claim
-	if claims == nil || claims.Video == nil {
-		return "", pi, http.StatusUnauthorized, rtc.ErrPermissionDenied
-	}
-
-	onlyName, err := EnsureJoinPermission(r.Context())
+func (s *RTCService) v1Validate(w http.ResponseWriter, r *http.Request) {
+	lgr := utils.GetLogger(r.Context())
+	_, _, code, err := s.validateInternal(lgr, r, true, true)
 	if err != nil {
-		return "", pi, http.StatusUnauthorized, err
+		HandleError(w, r, code, err)
+		return
 	}
-
-	if claims.Identity == "" {
-		return "", pi, http.StatusBadRequest, ErrIdentityEmpty
-	}
-	if limit := s.config.Limit.MaxParticipantIdentityLength; limit > 0 && len(claims.Identity) > limit {
-		return "", pi, http.StatusBadRequest, fmt.Errorf("%w: max length %d", ErrParticipantIdentityExceedsLimits, limit)
-	}
-
-	roomName := livekit.RoomName(r.FormValue("room"))
-	reconnectParam := r.FormValue("reconnect")
-	reconnectReason, _ := strconv.Atoi(r.FormValue("reconnect_reason")) // 0 means unknown reason
-	autoSubParam := r.FormValue("auto_subscribe")
-	publishParam := r.FormValue("publish")
-	adaptiveStreamParam := r.FormValue("adaptive_stream")
-	participantID := r.FormValue("sid")
-	subscriberAllowPauseParam := r.FormValue("subscriber_allow_pause")
-	disableICELite := r.FormValue("disable_ice_lite")
-
-	if onlyName != "" {
-		roomName = onlyName
-	}
-	if limit := s.config.Limit.MaxRoomNameLength; limit > 0 && len(roomName) > limit {
-		return "", pi, http.StatusBadRequest, fmt.Errorf("%w: max length %d", ErrRoomNameExceedsLimits, limit)
-	}
-
-	// this is new connection for existing participant -  with publish only permissions
-	if publishParam != "" {
-		// Make sure grant has GetCanPublish set,
-		if !claims.Video.GetCanPublish() {
-			return "", routing.ParticipantInit{}, http.StatusUnauthorized, rtc.ErrPermissionDenied
-		}
-		// Make sure by default subscribe is off
-		claims.Video.SetCanSubscribe(false)
-		claims.Identity += "#" + publishParam
-	}
-
-	// room allocator validations
-	err = s.roomAllocator.ValidateCreateRoom(r.Context(), roomName)
-	if err != nil {
-		if errors.Is(err, ErrRoomNotFound) {
-			return "", pi, http.StatusNotFound, err
-		} else {
-			return "", pi, http.StatusInternalServerError, err
-		}
-	}
-
-	region := ""
-	if router, ok := s.router.(routing.Router); ok {
-		region = router.GetRegion()
-		if foundNode, err := router.GetNodeForRoom(r.Context(), roomName); err == nil {
-			if selector.LimitsReached(s.limits, foundNode.Stats) {
-				return "", pi, http.StatusServiceUnavailable, rtc.ErrLimitExceeded
-			}
-		}
-	}
-
-	pi = routing.ParticipantInit{
-		Reconnect:       boolValue(reconnectParam),
-		ReconnectReason: livekit.ReconnectReason(reconnectReason),
-		Identity:        livekit.ParticipantIdentity(claims.Identity),
-		Name:            livekit.ParticipantName(claims.Name),
-		AutoSubscribe:   true,
-		Client:          s.ParseClientInfo(r),
-		Grants:          claims,
-		Region:          region,
-		CreateRoom: &livekit.CreateRoomRequest{
-			Name:       string(roomName),
-			ConfigName: GetRoomConfiguration(r.Context()),
-		},
-	}
-	if pi.Reconnect {
-		pi.ID = livekit.ParticipantID(participantID)
-	}
-
-	if autoSubParam != "" {
-		pi.AutoSubscribe = boolValue(autoSubParam)
-	}
-	if adaptiveStreamParam != "" {
-		pi.AdaptiveStream = boolValue(adaptiveStreamParam)
-	}
-	if subscriberAllowPauseParam != "" {
-		subscriberAllowPause := boolValue(subscriberAllowPauseParam)
-		pi.SubscriberAllowPause = &subscriberAllowPause
-	}
-	if disableICELite != "" {
-		pi.DisableICELite = boolValue(disableICELite)
-	}
-
-	return roomName, pi, http.StatusOK, nil
+	_, _ = w.Write([]byte("success"))
 }
 
-func (s *RTCService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func decodeAttributes(str string) (map[string]string, error) {
+	data, err := base64.URLEncoding.DecodeString(str)
+	if err != nil {
+		return nil, err
+	}
+	var attrs map[string]string
+	if err := json.Unmarshal(data, &attrs); err != nil {
+		return nil, err
+	}
+	return attrs, nil
+}
+
+var errJoinRequestTooLarge = errors.New("join request too large")
+
+func (s *RTCService) validateInternal(
+	lgr logger.Logger,
+	r *http.Request,
+	needsJoinRequest bool,
+	strict bool,
+) (livekit.RoomName, routing.ParticipantInit, int, error) {
+	if claims := GetGrants(r.Context()); claims == nil || claims.Video == nil {
+		return "", routing.ParticipantInit{}, http.StatusUnauthorized, rtc.ErrPermissionDenied
+	}
+
+	// Clients send connect parameters in the URL; WebSocket upgrades carry no
+	// body.
+	query := r.URL.Query()
+
+	var params ValidateConnectRequestParams
+	useSinglePeerConnection := false
+	joinRequest := &livekit.JoinRequest{}
+
+	wrappedJoinRequestBase64 := query.Get("join_request")
+	if wrappedJoinRequestBase64 == "" {
+		if needsJoinRequest {
+			return "", routing.ParticipantInit{}, http.StatusBadRequest, errors.New("join_request is required")
+		}
+
+		params.publish = query.Get("publish")
+
+		attributesStrParam := query.Get("attributes")
+		if attributesStrParam != "" {
+			attrs, err := decodeAttributes(attributesStrParam)
+			if err != nil {
+				if strict {
+					return "", routing.ParticipantInit{}, http.StatusBadRequest, errors.New("cannot decode attributes")
+				}
+				lgr.Debugw("failed to decode attributes", "error", err)
+				// attrs will be empty here, so just proceed
+			}
+			params.attributes = attrs
+		}
+	} else {
+		useSinglePeerConnection = true
+		if wrappedProtoBytes, err := base64.URLEncoding.DecodeString(wrappedJoinRequestBase64); err != nil {
+			return "", routing.ParticipantInit{}, http.StatusBadRequest, errors.New("cannot base64 decode wrapped join request")
+		} else {
+			wrappedJoinRequest := &livekit.WrappedJoinRequest{}
+			if err := utils.UnmarshalProtoBounded(wrappedProtoBytes, wrappedJoinRequest, http.DefaultMaxHeaderBytes); err != nil {
+				return "", routing.ParticipantInit{}, http.StatusBadRequest, errors.New("cannot unmarshal wrapped join request")
+			}
+
+			switch wrappedJoinRequest.Compression {
+			case livekit.WrappedJoinRequest_NONE:
+				if len(wrappedJoinRequest.JoinRequest) > http.DefaultMaxHeaderBytes {
+					return "", routing.ParticipantInit{}, http.StatusBadRequest, errJoinRequestTooLarge
+				}
+				if err := utils.UnmarshalProtoBounded(wrappedJoinRequest.JoinRequest, joinRequest, http.DefaultMaxHeaderBytes); err != nil {
+					return "", routing.ParticipantInit{}, http.StatusBadRequest, errors.New("cannot unmarshal join request")
+				}
+
+			case livekit.WrappedJoinRequest_GZIP:
+				protoBytes, err := DecompressGzip(wrappedJoinRequest.JoinRequest)
+				if err != nil {
+					switch {
+					case errors.Is(err, ErrGzipTooLarge):
+						err = errJoinRequestTooLarge
+					case errors.Is(err, ErrGzipReadFailed):
+						err = errors.New("cannot read decompressed join request")
+					}
+					return "", routing.ParticipantInit{}, http.StatusBadRequest, err
+				}
+
+				if err := utils.UnmarshalProtoBounded(protoBytes, joinRequest, http.DefaultMaxHeaderBytes); err != nil {
+					return "", routing.ParticipantInit{}, http.StatusBadRequest, errors.New("cannot unmarshal join request")
+				}
+			}
+
+			params.metadata = joinRequest.Metadata
+			params.attributes = joinRequest.ParticipantAttributes
+		}
+	}
+
+	res, code, err := ValidateConnectRequest(
+		lgr,
+		r,
+		s.limits,
+		params,
+		s.router,
+		s.roomAllocator,
+	)
+	if err != nil {
+		return res.roomName, routing.ParticipantInit{}, code, err
+	}
+
+	pi := routing.ParticipantInit{
+		Identity:                livekit.ParticipantIdentity(res.grants.Identity),
+		Name:                    livekit.ParticipantName(res.grants.Name),
+		Grants:                  res.grants,
+		APIKey:                  GetAPIKey(r.Context()),
+		TokenExpiresAt:          res.tokenExpiresAt,
+		Region:                  res.region,
+		CreateRoom:              res.createRoomRequest,
+		UseSinglePeerConnection: useSinglePeerConnection,
+	}
+
+	if wrappedJoinRequestBase64 == "" {
+		pi.Reconnect = boolValue(query.Get("reconnect"))
+		pi.Client = ParseClientInfo(r)
+
+		pi.AutoSubscribe = true
+		if autoSubscribeParam := query.Get("auto_subscribe"); autoSubscribeParam != "" {
+			pi.AutoSubscribe = boolValue(autoSubscribeParam)
+		}
+
+		if autoSubscribeDataTrackParam := query.Get("auto_subscribe_data_track"); autoSubscribeDataTrackParam != "" {
+			autoSubscribeDataTrack := boolValue(autoSubscribeDataTrackParam)
+			pi.AutoSubscribeDataTrack = &autoSubscribeDataTrack
+		}
+
+		pi.AdaptiveStream = boolValue(query.Get("adaptive_stream"))
+		pi.DisableICELite = boolValue(query.Get("disable_ice_lite"))
+		if cp, ok := livekit.CandidateProtocol_value[strings.ToUpper(query.Get("candidate_protocol"))]; ok {
+			pi.CandidateProtocol = livekit.CandidateProtocol(cp)
+		}
+
+		reconnectReason, _ := strconv.Atoi(query.Get("reconnect_reason")) // 0 means unknown reason
+		pi.ReconnectReason = livekit.ReconnectReason(reconnectReason)
+		pi.LastPongTimestamp, _ = strconv.ParseInt(query.Get("last_pong_timestamp"), 10, 64) // 0 means not known
+
+		if pi.Reconnect {
+			pi.ID = livekit.ParticipantID(query.Get("sid"))
+		}
+
+		if subscriberAllowPauseParam := query.Get("subscriber_allow_pause"); subscriberAllowPauseParam != "" {
+			subscriberAllowPause := boolValue(subscriberAllowPauseParam)
+			pi.SubscriberAllowPause = &subscriberAllowPause
+		}
+	} else {
+		lgr.Debugw("processing join request", "joinRequest", logger.Proto(joinRequest))
+
+		if joinRequest.ClientInfo == nil {
+			joinRequest.ClientInfo = &livekit.ClientInfo{}
+		}
+		AugmentClientInfo(joinRequest.ClientInfo, r)
+		pi.Client = joinRequest.ClientInfo
+
+		pi.AutoSubscribe = joinRequest.GetConnectionSettings().GetAutoSubscribe()
+
+		autoSubscribeDataTrack := joinRequest.GetConnectionSettings().GetAutoSubscribeDataTrack()
+		pi.AutoSubscribeDataTrack = &autoSubscribeDataTrack
+
+		pi.AdaptiveStream = joinRequest.GetConnectionSettings().GetAdaptiveStream()
+		pi.DisableICELite = joinRequest.GetConnectionSettings().GetDisableIceLite()
+		if cp := joinRequest.GetConnectionSettings().GetCandidateProtocol(); livekit.CandidateProtocol_name[int32(cp)] != "" {
+			pi.CandidateProtocol = cp
+		}
+
+		if cs := joinRequest.GetConnectionSettings(); cs != nil && cs.SubscriberAllowPause != nil {
+			v := cs.GetSubscriberAllowPause()
+			pi.SubscriberAllowPause = &v
+		}
+
+		pi.AddTrackRequests = joinRequest.AddTrackRequests
+		pi.PublisherOffer = joinRequest.PublisherOffer
+
+		pi.Reconnect = joinRequest.Reconnect
+		pi.ReconnectReason = joinRequest.ReconnectReason
+		pi.LastPongTimestamp = joinRequest.LastPongTimestamp
+		pi.ID = livekit.ParticipantID(joinRequest.ParticipantSid)
+	}
+
+	return res.roomName, pi, code, err
+}
+
+func (s *RTCService) v0(w http.ResponseWriter, r *http.Request) {
+	s.serve(w, r, false)
+}
+
+func (s *RTCService) v1(w http.ResponseWriter, r *http.Request) {
+	s.serve(w, r, true)
+}
+
+func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequest bool) {
 	// reject non websocket requests
 	if !websocket.IsWebSocketUpgrade(r) {
 		w.WriteHeader(404)
 		return
 	}
 
-	roomName, pi, code, err := s.validate(r)
+	startedAt := time.Now()
+	var (
+		roomName            livekit.RoomName
+		roomID              livekit.RoomID
+		participantIdentity livekit.ParticipantIdentity
+		pID                 livekit.ParticipantID
+		joinDuration        time.Duration
+		loggerResolved      bool
+
+		pi   routing.ParticipantInit
+		code int
+		err  error
+	)
+
+	pLogger, loggerResolver := utils.GetLogger(r.Context()).WithDeferredValues()
+
+	getLoggerFields := func() []any {
+		return []any{
+			"room", roomName,
+			"roomID", roomID,
+			"participant", participantIdentity,
+			"participantID", pID,
+			"joinDuration", joinDuration,
+		}
+	}
+
+	resolveLogger := func(force bool) {
+		if loggerResolved {
+			return
+		}
+
+		if force {
+			if roomName == "" {
+				roomName = "unresolved"
+			}
+			if roomID == "" {
+				roomID = "unresolved"
+			}
+			if participantIdentity == "" {
+				participantIdentity = "unresolved"
+			}
+			if pID == "" {
+				pID = "unresolved"
+			}
+			if joinDuration == 0 {
+				joinDuration = time.Since(startedAt)
+			}
+		}
+
+		if roomName != "" && roomID != "" && participantIdentity != "" && pID != "" {
+			loggerResolved = true
+			loggerResolver.Resolve(getLoggerFields()...)
+		}
+	}
+
+	resetLogger := func() {
+		loggerResolver.Reset()
+
+		roomName = ""
+		roomID = ""
+		participantIdentity = ""
+		pID = ""
+		loggerResolved = false
+	}
+
+	roomName, pi, code, err = s.validateInternal(pLogger, r, needsJoinRequest, false)
 	if err != nil {
-		handleError(w, r, code, err)
+		if code >= http.StatusInternalServerError {
+			prometheus.IncrementParticipantJoinValidationServerFail(1)
+		} else {
+			prometheus.IncrementParticipantJoinValidationFail(1)
+		}
+		resolveLogger(true)
+		HandleError(w, r, code, err, getLoggerFields()...)
 		return
 	}
 
-	loggerFields := []any{
-		"participant", pi.Identity,
-		"pID", pi.ID,
-		"room", roomName,
-		"remote", false,
+	participantIdentity = pi.Identity
+	if pi.ID != "" {
+		pID = pi.ID
 	}
-	pLogger := utils.GetLogger(r.Context()).WithValues(loggerFields...)
+	pLogger.Debugw("join request validated", append(getLoggerFields(), "participantInit", &pi)...)
+
+	// before node selection and the connect attempts below, which are part of the user's wait
+	stampJoinRequestTime(&pi, startedAt)
 
 	// give it a few attempts to start session
 	var cr connectionResult
 	var initialResponse *livekit.SignalResponse
 	for attempt := 0; attempt < s.config.SignalRelay.ConnectAttempts; attempt++ {
-		connectionTimeout := 3 * time.Second * time.Duration(attempt+1)
+		connectionTimeout := time.Duration(3+attempt) * time.Second
 		ctx := utils.ContextWithAttempt(r.Context(), attempt)
 		cr, initialResponse, err = s.startConnection(ctx, roomName, pi, connectionTimeout)
 		if err == nil || errors.Is(err, context.Canceled) {
@@ -236,17 +426,30 @@ func (s *RTCService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if err != nil {
 		prometheus.IncrementParticipantJoinFail(1)
-		handleError(w, r, http.StatusInternalServerError, err, loggerFields...)
+		status := http.StatusInternalServerError
+		var psrpcErr psrpc.Error
+		if errors.As(err, &psrpcErr) {
+			status = psrpcErr.ToHttp()
+		}
+		resolveLogger(true)
+		HandleError(w, r, status, err, getLoggerFields()...)
 		return
 	}
 
-	prometheus.IncrementParticipantJoin(1)
-
+	pLogger = pLogger.WithValues("connID", cr.ConnectionID)
 	if !pi.Reconnect && initialResponse.GetJoin() != nil {
+		joinRoomID := livekit.RoomID(initialResponse.GetJoin().GetRoom().GetSid())
+		if joinRoomID != "" {
+			roomID = joinRoomID
+		}
+
 		pi.ID = livekit.ParticipantID(initialResponse.GetJoin().GetParticipant().GetSid())
+		pID = pi.ID
+
+		resolveLogger(false)
 	}
 
-	signalStats := telemetry.NewBytesSignalStats(r.Context(), s.telemetry)
+	signalStats := rtc.NewBytesSignalStats(r.Context(), s.telemetry)
 	if join := initialResponse.GetJoin(); join != nil {
 		signalStats.ResolveRoom(join.GetRoom())
 		signalStats.ResolveParticipant(join.GetParticipant())
@@ -260,15 +463,34 @@ func (s *RTCService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	closedByClient := atomic.NewBool(false)
 	done := make(chan struct{})
+	// closed by the response pump when it has stopped writing to the web socket
+	responsePumpDone := make(chan struct{})
+	responsePumpStarted := false
+	var sigConn *WSSignalConnection
 	// function exits when websocket terminates, it'll close the event reading off of request sink and response source as well
 	defer func() {
-		pLogger.Debugw("finishing WS connection",
-			"connID", cr.ConnectionID,
-			"closedByClient", closedByClient.Load(),
-		)
-		cr.ResponseSource.Close()
-		cr.RequestSink.Close()
+		resolveLogger(true)
+		pLogger.Debugw("finishing WS connection", "closedByClient", closedByClient.Load())
+
+		// signal the response pump before anything else so that it can flush responses
+		// the participant queued on its way out, a leave request sent just before the
+		// signalling connection was closed (on migration for example) is dropped otherwise
 		close(done)
+		cr.RequestSink.Close()
+		if responsePumpStarted {
+			select {
+			case <-responsePumpDone:
+			case <-time.After(responsePumpDoneTimeout):
+				pLogger.Debugw("timed out waiting for response pump to finish")
+			}
+		}
+		cr.ResponseSource.Close()
+
+		// close the web socket on all paths, even when the response pump is wedged
+		// writing to an unresponsive client
+		if sigConn != nil {
+			sigConn.CloseWithReason("")
+		}
 
 		signalStats.Stop()
 	}()
@@ -276,8 +498,17 @@ func (s *RTCService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// upgrade only once the basics are good to go
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		handleError(w, r, http.StatusInternalServerError, err, loggerFields...)
+		prometheus.IncrementParticipantJoinUpgradeFail(1)
+		resolveLogger(true)
+		HandleError(w, r, http.StatusInternalServerError, err, getLoggerFields()...)
 		return
+	}
+	// bound the size of a single signalling frame so an oversized message is
+	// rejected by the transport before being fully buffered in memory. This limits
+	// the compressed bytes read off the wire; the decompressed size is bounded
+	// separately in WSSignalConnection below.
+	if s.limits.SignalMessageSizeLimit > 0 {
+		conn.SetReadLimit(s.limits.SignalMessageSizeLimit)
 	}
 
 	s.mu.Lock()
@@ -291,16 +522,23 @@ func (s *RTCService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// websocket established
-	sigConn := NewWSSignalConnection(conn)
+	sigConn = NewWSSignalConnection(conn, s.limits.SignalMessageSizeLimit)
+	pLogger.Debugw("sending initial response", "response", logger.Proto(initialResponse))
 	count, err := sigConn.WriteResponse(initialResponse)
 	if err != nil {
+		prometheus.IncrementParticipantJoinWriteInitialResponseFail(1)
+		resolveLogger(true)
 		pLogger.Warnw("could not write initial response", err)
 		return
 	}
 	signalStats.AddBytes(uint64(count), true)
 
-	pLogger.Debugw("new client WS connected",
-		"connID", cr.ConnectionID,
+	prometheus.IncrementParticipantJoin(1)
+	joinDuration = time.Since(startedAt)
+	prometheus.RecordSessionJoinLatency(types.ProtocolVersion(pi.Client.GetProtocol()).MetricLabel(), joinDuration)
+
+	pLogger.Debugw(
+		"new client WS connected",
 		"reconnect", pi.Reconnect,
 		"reconnectReason", pi.ReconnectReason,
 		"adaptiveStream", pi.AdaptiveStream,
@@ -308,14 +546,82 @@ func (s *RTCService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"nodeSelectionReason", cr.NodeSelectionReason,
 	)
 
+	// writes one response from the response source to the web socket,
+	// returns false if the response pump should stop
+	writeResponse := func(msg proto.Message) bool {
+		res, ok := msg.(*livekit.SignalResponse)
+		if !ok {
+			pLogger.Errorw(
+				"unexpected message type", nil,
+				"type", fmt.Sprintf("%T", msg),
+			)
+			return true
+		}
+
+		switch m := res.Message.(type) {
+		case *livekit.SignalResponse_Offer:
+			pLogger.Debugw("sending offer", "offer", logger.Proto(res))
+
+		case *livekit.SignalResponse_Answer:
+			pLogger.Debugw("sending answer", "answer", logger.Proto(res))
+
+		case *livekit.SignalResponse_Join:
+			pLogger.Debugw("sending join", "join", logger.Proto(res))
+			signalStats.ResolveRoom(m.Join.GetRoom())
+			signalStats.ResolveParticipant(m.Join.GetParticipant())
+
+		case *livekit.SignalResponse_RoomUpdate:
+			updateRoomID := livekit.RoomID(m.RoomUpdate.GetRoom().GetSid())
+			if updateRoomID != "" {
+				roomID = updateRoomID
+				resolveLogger(false)
+			}
+			pLogger.Debugw("sending room update", "roomUpdate", logger.Proto(res))
+			signalStats.ResolveRoom(m.RoomUpdate.GetRoom())
+
+		case *livekit.SignalResponse_Update:
+			pLogger.Debugw("sending participant update", "participantUpdate", logger.Proto(res))
+
+		case *livekit.SignalResponse_RoomMoved:
+			resetLogger()
+			signalStats.Reset()
+
+			roomName = livekit.RoomName(m.RoomMoved.GetRoom().GetName())
+			moveRoomID := livekit.RoomID(m.RoomMoved.GetRoom().GetSid())
+			if moveRoomID != "" {
+				roomID = moveRoomID
+			}
+			participantIdentity = livekit.ParticipantIdentity(m.RoomMoved.GetParticipant().GetIdentity())
+			pID = livekit.ParticipantID(m.RoomMoved.GetParticipant().GetSid())
+			resolveLogger(false)
+
+			signalStats.ResolveRoom(m.RoomMoved.GetRoom())
+			signalStats.ResolveParticipant(m.RoomMoved.GetParticipant())
+			pLogger.Debugw("sending room moved", "roomMoved", logger.Proto(res))
+
+		default:
+			pLogger.Debugw("sending signal response", "response", logger.Proto(res))
+		}
+
+		if count, err := sigConn.WriteResponse(res); err != nil {
+			pLogger.Warnw("error writing to websocket", err)
+			return false
+		} else {
+			signalStats.AddBytes(uint64(count), true)
+		}
+
+		return true
+	}
+
 	// handle responses
+	responsePumpStarted = true
 	go func() {
 		defer func() {
+			close(responsePumpDone)
+
 			// when the source is terminated, this means Participant.Close had been called and RTC connection is done
 			// we would terminate the signal connection as well
-			closeMsg := websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")
-			_ = conn.WriteControl(websocket.CloseMessage, closeMsg, time.Now().Add(time.Second))
-			_ = conn.Close()
+			sigConn.CloseWithReason("")
 		}()
 		defer func() {
 			if r := rtc.Recover(pLogger); r != nil {
@@ -325,37 +631,23 @@ func (s *RTCService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		for {
 			select {
 			case <-done:
+				// the request direction is gone, flush what the participant queued on its
+				// way out unless the client is the one that went away
+				if !closedByClient.Load() {
+					if !drainMessageSource(cr.ResponseSource, responseFlushTimeout, writeResponse) {
+						pLogger.Debugw("could not drain response source fully")
+					}
+				}
 				return
+
 			case msg := <-cr.ResponseSource.ReadChan():
 				if msg == nil {
-					pLogger.Debugw("nothing to read from response source", "connID", cr.ConnectionID)
+					resolveLogger(true)
+					pLogger.Debugw("nothing to read from response source")
 					return
 				}
-				res, ok := msg.(*livekit.SignalResponse)
-				if !ok {
-					pLogger.Errorw("unexpected message type", nil,
-						"type", fmt.Sprintf("%T", msg),
-						"connID", cr.ConnectionID)
-					continue
-				}
-
-				switch m := res.Message.(type) {
-				case *livekit.SignalResponse_Offer:
-					pLogger.Debugw("sending offer", "offer", m)
-				case *livekit.SignalResponse_Answer:
-					pLogger.Debugw("sending answer", "answer", m)
-				case *livekit.SignalResponse_Join:
-					signalStats.ResolveRoom(m.Join.GetRoom())
-					signalStats.ResolveParticipant(m.Join.GetParticipant())
-				case *livekit.SignalResponse_RoomUpdate:
-					signalStats.ResolveRoom(m.RoomUpdate.GetRoom())
-				}
-
-				if count, err := sigConn.WriteResponse(res); err != nil {
-					pLogger.Warnw("error writing to websocket", err)
+				if !writeResponse(msg) {
 					return
-				} else {
-					signalStats.AddBytes(uint64(count), true)
 				}
 			}
 		}
@@ -368,7 +660,7 @@ func (s *RTCService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if IsWebSocketCloseError(err) {
 				closedByClient.Store(true)
 			} else {
-				pLogger.Errorw("error reading from websocket", err, "connID", cr.ConnectionID)
+				pLogger.Errorw("error reading from websocket", err)
 			}
 			return
 		}
@@ -402,108 +694,71 @@ func (s *RTCService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		switch m := req.Message.(type) {
+		switch req.Message.(type) {
 		case *livekit.SignalRequest_Offer:
-			pLogger.Debugw("received offer", "offer", m)
+			pLogger.Debugw("received offer", "offer", logger.Proto(req))
 		case *livekit.SignalRequest_Answer:
-			pLogger.Debugw("received answer", "answer", m)
+			pLogger.Debugw("received answer", "answer", logger.Proto(req))
+		default:
+			pLogger.Debugw("received signal request", "request", logger.Proto(req))
 		}
 
 		if err := cr.RequestSink.WriteMessage(req); err != nil {
-			pLogger.Warnw("error writing to request sink", err, "connID", cr.ConnectionID)
-			if errors.Is(err, psrpc.ErrStreamClosed) {
-				// disconnect the participant WS since the signal proxy has been broken
-				return
-			}
+			pLogger.Warnw("error writing to request sink", err)
+			return
 		}
 	}
 }
 
-func (s *RTCService) ParseClientInfo(r *http.Request) *livekit.ClientInfo {
-	values := r.Form
-	ci := &livekit.ClientInfo{}
-	if pv, err := strconv.Atoi(values.Get("protocol")); err == nil {
-		ci.Protocol = int32(pv)
-	}
-	sdkString := values.Get("sdk")
-	switch sdkString {
-	case "js":
-		ci.Sdk = livekit.ClientInfo_JS
-	case "ios", "swift":
-		ci.Sdk = livekit.ClientInfo_SWIFT
-	case "android":
-		ci.Sdk = livekit.ClientInfo_ANDROID
-	case "flutter":
-		ci.Sdk = livekit.ClientInfo_FLUTTER
-	case "go":
-		ci.Sdk = livekit.ClientInfo_GO
-	case "unity":
-		ci.Sdk = livekit.ClientInfo_UNITY
-	case "reactnative":
-		ci.Sdk = livekit.ClientInfo_REACT_NATIVE
-	case "rust":
-		ci.Sdk = livekit.ClientInfo_RUST
-	case "python":
-		ci.Sdk = livekit.ClientInfo_PYTHON
-	case "cpp":
-		ci.Sdk = livekit.ClientInfo_CPP
-	case "unityweb":
-		ci.Sdk = livekit.ClientInfo_UNITY_WEB
-	case "node":
-		ci.Sdk = livekit.ClientInfo_NODE
-	}
+// drainMessageSource writes messages that are still queued in source using write.
+// It is used when tearing a signalling connection down, responses the participant queued
+// on its way out, a leave request on migration for example, would be dropped otherwise.
+//
+// The producer writes all pending messages into the source before closing it, so draining
+// till the source is closed is a complete flush. The deadline is a backstop for the cases
+// where the source is not closed, i. e. when there is no way to tell that everything
+// pending has been read. Returns true if the source was drained fully.
+func drainMessageSource(source routing.MessageSource, timeout time.Duration, write func(proto.Message) bool) bool {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
 
-	ci.Version = values.Get("version")
-	ci.Os = values.Get("os")
-	ci.OsVersion = values.Get("os_version")
-	ci.Browser = values.Get("browser")
-	ci.BrowserVersion = values.Get("browser_version")
-	ci.DeviceModel = values.Get("device_model")
-	ci.Network = values.Get("network")
-	// get real address (forwarded http header) - check Cloudflare headers first, fall back to X-Forwarded-For
-	ci.Address = GetClientIP(r)
-
-	// attempt to parse types for SDKs that support browser as a platform
-	if ci.Sdk == livekit.ClientInfo_JS ||
-		ci.Sdk == livekit.ClientInfo_REACT_NATIVE ||
-		ci.Sdk == livekit.ClientInfo_FLUTTER ||
-		ci.Sdk == livekit.ClientInfo_UNITY {
-		client := s.parser.Parse(r.UserAgent())
-		if ci.Browser == "" {
-			ci.Browser = client.UserAgent.Family
-			ci.BrowserVersion = client.UserAgent.ToVersionString()
-		}
-		if ci.Os == "" {
-			ci.Os = client.Os.Family
-			ci.OsVersion = client.Os.ToVersionString()
-		}
-		if ci.DeviceModel == "" {
-			model := client.Device.Family
-			if model != "" && client.Device.Model != "" && model != client.Device.Model {
-				model += " " + client.Device.Model
+	for {
+		select {
+		case msg := <-source.ReadChan():
+			if msg == nil {
+				return true
+			}
+			if !write(msg) {
+				return false
 			}
 
-			ci.DeviceModel = model
+		case <-deadline.C:
+			return false
 		}
 	}
-
-	return ci
 }
 
-func (s *RTCService) DrainConnections(interval time.Duration) {
+func (s *RTCService) DrainConnections(interval time.Duration, force bool) {
 	s.mu.Lock()
 	conns := maps.Clone(s.connections)
 	s.mu.Unlock()
 
-	// jitter drain start
-	time.Sleep(time.Duration(rand.Int63n(int64(interval))))
+	if !force {
+		// jitter drain start
+		time.Sleep(time.Duration(rand.Int63n(int64(interval))))
 
-	t := time.NewTicker(interval)
-	defer t.Stop()
+		t := time.NewTicker(interval)
+		defer t.Stop()
 
-	for c := range conns {
-		_ = c.Close()
-		<-t.C
+		for c := range conns {
+			_ = c.Close()
+			<-t.C
+		}
+	} else {
+		// drain as quickly as possible when forced
+		for c := range conns {
+			_ = c.Close()
+		}
 	}
 }
 
@@ -520,13 +775,6 @@ func (s *RTCService) startConnection(
 ) (connectionResult, *livekit.SignalResponse, error) {
 	var cr connectionResult
 	var err error
-
-	if !s.roomAllocator.CreateRoomEnabled() {
-		cr.Room, _, _, err = s.roomAllocator.CreateRoom(ctx, pi.CreateRoom, false)
-		if err != nil {
-			return cr, nil, err
-		}
-	}
 
 	if err := s.roomAllocator.SelectRoomNode(ctx, roomName, ""); err != nil {
 		return cr, nil, err
@@ -550,6 +798,17 @@ func (s *RTCService) startConnection(
 	}
 
 	return cr, initialResponse, nil
+}
+
+// stampJoinRequestTime sets when the server received a new participant's join request.
+func stampJoinRequestTime(pi *routing.ParticipantInit, at time.Time) {
+	if pi.Reconnect {
+		return
+	}
+	if pi.Grants.Attributes == nil {
+		pi.Grants.Attributes = make(map[string]string, 1)
+	}
+	pi.Grants.Attributes[livekit.AttrRTCJoinRequestTime] = strconv.FormatInt(at.UnixMilli(), 10)
 }
 
 func readInitialResponse(source routing.MessageSource, timeout time.Duration) (*livekit.SignalResponse, error) {

@@ -22,17 +22,11 @@ import (
 	"os"
 
 	"github.com/google/wire"
-	"github.com/pion/turn/v2"
+	"github.com/pion/turn/v5"
 	"github.com/pkg/errors"
 	"github.com/redis/go-redis/v9"
 	"gopkg.in/yaml.v3"
 
-	"github.com/livekit/livekit-server/pkg/agent"
-	"github.com/livekit/livekit-server/pkg/clientconfiguration"
-	"github.com/livekit/livekit-server/pkg/config"
-	"github.com/livekit/livekit-server/pkg/routing"
-	"github.com/livekit/livekit-server/pkg/sfu"
-	"github.com/livekit/livekit-server/pkg/telemetry"
 	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
@@ -41,6 +35,15 @@ import (
 	"github.com/livekit/protocol/utils"
 	"github.com/livekit/protocol/webhook"
 	"github.com/livekit/psrpc"
+	"github.com/livekit/psrpc/pkg/bus/redisbus"
+	"github.com/livekit/psrpc/pkg/middleware/otelpsrpc"
+
+	"github.com/livekit/livekit-server/pkg/agent"
+	"github.com/livekit/livekit-server/pkg/agent/endpoint"
+	"github.com/livekit/livekit-server/pkg/config"
+	"github.com/livekit/livekit-server/pkg/routing"
+	"github.com/livekit/livekit-server/pkg/sfu"
+	"github.com/livekit/livekit-server/pkg/telemetry"
 )
 
 func InitializeServer(conf *config.Config, currentNode routing.LocalNode) (*LivekitServer, error) {
@@ -51,15 +54,17 @@ func InitializeServer(conf *config.Config, currentNode routing.LocalNode) (*Live
 		wire.Bind(new(ServiceStore), new(ObjectStore)),
 		createKeyProvider,
 		createWebhookNotifier,
-		createClientConfiguration,
 		createForwardStats,
+		getNodeStatsConfig,
+		getTokenRevocationStore,
+		getRevokeTokenClient,
 		routing.CreateRouter,
 		getLimitConf,
-		config.DefaultAPIConfig,
+		getAPIConf,
 		wire.Bind(new(routing.MessageRouter), new(routing.Router)),
 		wire.Bind(new(livekit.RoomService), new(*RoomService)),
 		telemetry.NewAnalyticsService,
-		telemetry.NewTelemetryService,
+		createTelemetryService,
 		getMessageBus,
 		NewIOInfoService,
 		wire.Bind(new(IOClient), new(*IOInfoService)),
@@ -71,15 +76,22 @@ func InitializeServer(conf *config.Config, currentNode routing.LocalNode) (*Live
 		getIngressStore,
 		getIngressConfig,
 		NewIngressService,
-		rpc.NewSIPClient,
+		newSIPClient,
 		getSIPStore,
 		getSIPConfig,
 		NewSIPService,
 		NewRoomAllocator,
 		NewRoomService,
 		NewRTCService,
-		NewAgentService,
+		NewWHIPService,
+		endpoint.NewRegistry,
+		NewEndpointScopes,
+		NewAgentHandler,
+		NewAgentWSService,
+		NewAgentWTService,
+		NewAgentEndpointService,
 		NewAgentDispatchService,
+		getAgentConfig,
 		agent.NewAgentClient,
 		getAgentStore,
 		getSignalRelayConfig,
@@ -93,6 +105,7 @@ func InitializeServer(conf *config.Config, currentNode routing.LocalNode) (*Live
 		rpc.NewTopicFormatter,
 		rpc.NewTypedRoomClient,
 		rpc.NewTypedParticipantClient,
+		rpc.NewTypedWHIPParticipantClient,
 		rpc.NewTypedAgentDispatchInternalClient,
 		NewLocalRoomManager,
 		NewTURNAuthHandler,
@@ -116,6 +129,7 @@ func InitializeRouter(conf *config.Config, currentNode routing.LocalNode) (routi
 		getRoomConfig,
 		routing.NewRoomManagerClient,
 		rpc.NewKeepalivePubSub,
+		getNodeStatsConfig,
 		routing.CreateRouter,
 	)
 
@@ -123,7 +137,7 @@ func InitializeRouter(conf *config.Config, currentNode routing.LocalNode) (routi
 }
 
 func getNodeID(currentNode routing.LocalNode) livekit.NodeID {
-	return livekit.NodeID(currentNode.Id)
+	return currentNode.NodeID()
 }
 
 func createKeyProvider(conf *config.Config) (auth.KeyProvider, error) {
@@ -157,15 +171,21 @@ func createKeyProvider(conf *config.Config) (auth.KeyProvider, error) {
 
 func createWebhookNotifier(conf *config.Config, provider auth.KeyProvider) (webhook.QueuedNotifier, error) {
 	wc := conf.WebHook
-	if len(wc.URLs) == 0 {
-		return nil, nil
-	}
+
 	secret := provider.GetSecret(wc.APIKey)
-	if secret == "" {
+	if secret == "" && len(wc.URLs) > 0 {
 		return nil, ErrWebHookMissingAPIKey
 	}
 
-	return webhook.NewDefaultNotifier(wc.APIKey, secret, wc.URLs), nil
+	return webhook.NewDefaultNotifier(wc, provider)
+}
+
+func createTelemetryService(notifier webhook.QueuedNotifier, analytics telemetry.AnalyticsService) telemetry.TelemetryService {
+	svc := telemetry.NewTelemetryService(notifier, analytics)
+	if notifier != nil {
+		notifier.RegisterProcessedHook(svc.Webhook)
+	}
+	return svc
 }
 
 func createRedisClient(conf *config.Config) (redis.UniversalClient, error) {
@@ -182,11 +202,12 @@ func createStore(rc redis.UniversalClient) ObjectStore {
 	return NewLocalStore()
 }
 
-func getMessageBus(rc redis.UniversalClient) psrpc.MessageBus {
+func getMessageBus(rc redis.UniversalClient, psrpcConf rpc.PSRPCConfig) psrpc.MessageBus {
+	opts := psrpcConf.BusOptions()
 	if rc == nil {
-		return psrpc.NewLocalMessageBus()
+		return psrpc.NewLocalMessageBus(opts...)
 	}
-	return psrpc.NewRedisMessageBus(rc)
+	return redisbus.New(rc, opts...)
 }
 
 func getEgressStore(s ObjectStore) EgressStore {
@@ -218,8 +239,42 @@ func getAgentStore(s ObjectStore) AgentStore {
 	}
 }
 
+func getTokenRevocationStore(conf *config.Config, s ObjectStore) TokenRevocationStore {
+	if !conf.TokenRevocation.Enabled {
+		return nil
+	}
+	switch store := s.(type) {
+	case *RedisStore:
+		return store
+	case *LocalStore:
+		return store
+	default:
+		return nil
+	}
+}
+
+func getRevokeTokenClient(conf *config.Config, store TokenRevocationStore) RevokeTokenClient {
+	if store == nil {
+		return NilRevokeTokenClient{}
+	}
+	return newStoreRevokeTokenClient(store, conf.TokenRevocation.TTL)
+}
+
 func getIngressConfig(conf *config.Config) *config.IngressConfig {
 	return &conf.Ingress
+}
+
+func newSIPClient(p rpc.ClientParams) (rpc.SIPClient, error) {
+	// Do not pass parameters directly, as they set timeout that is too short,
+	// and might set retry policy that is not acceptable for SIP methods.
+	// Instead, set relevant parameters manually.
+	return rpc.NewSIPClientWithParams(rpc.ClientParams{
+		Bus: p.Bus,
+		ClientOptions: []psrpc.ClientOption{
+			rpc.WithClientLogger(p.Logger),
+			otelpsrpc.ClientOptions(otelpsrpc.Config{}),
+		},
+	})
 }
 
 func getSIPStore(s ObjectStore) SIPStore {
@@ -233,10 +288,6 @@ func getSIPStore(s ObjectStore) SIPStore {
 
 func getSIPConfig(conf *config.Config) *config.SIPConfig {
 	return &conf.SIP
-}
-
-func createClientConfiguration() clientconfiguration.ClientConfigurationManager {
-	return clientconfiguration.NewStaticClientConfigurationManager(clientconfiguration.StaticConfigurations)
 }
 
 func getLimitConf(config *config.Config) config.LimitConfig {
@@ -256,7 +307,9 @@ func getPSRPCConfig(config *config.Config) rpc.PSRPCConfig {
 }
 
 func getPSRPCClientParams(config rpc.PSRPCConfig, bus psrpc.MessageBus) rpc.ClientParams {
-	return rpc.NewClientParams(config, bus, logger.GetLogger(), rpc.PSRPCMetricsObserver{})
+	return rpc.NewClientParams(config, bus, logger.GetLogger(), rpc.PSRPCMetricsObserver{},
+		otelpsrpc.ClientOptions(otelpsrpc.Config{}),
+	)
 }
 
 func createForwardStats(conf *config.Config) *sfu.ForwardStats {
@@ -268,4 +321,16 @@ func createForwardStats(conf *config.Config) *sfu.ForwardStats {
 
 func newInProcessTurnServer(conf *config.Config, authHandler turn.AuthHandler) (*turn.Server, error) {
 	return NewTurnServer(conf, authHandler, false)
+}
+
+func getNodeStatsConfig(config *config.Config) config.NodeStatsConfig {
+	return config.NodeStats
+}
+
+func getAgentConfig(config *config.Config) agent.Config {
+	return config.Agents
+}
+
+func getAPIConf(config *config.Config) config.APIConfig {
+	return config.API
 }

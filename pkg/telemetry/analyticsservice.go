@@ -22,6 +22,7 @@ import (
 
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
+	"github.com/livekit/protocol/observability/roomobs"
 	"github.com/livekit/protocol/rpc"
 	"github.com/livekit/protocol/utils/guid"
 
@@ -29,12 +30,28 @@ import (
 	"github.com/livekit/livekit-server/pkg/routing"
 )
 
-//go:generate go run github.com/maxbrunsfeld/counterfeiter/v6 . AnalyticsService
+//counterfeiter:generate . AnalyticsService
 type AnalyticsService interface {
 	SendStats(ctx context.Context, stats []*livekit.AnalyticsStat)
 	SendEvent(ctx context.Context, events *livekit.AnalyticsEvent)
 	SendNodeRoomStates(ctx context.Context, nodeRooms *livekit.AnalyticsNodeRooms)
+	RoomProjectReporter(ctx context.Context) roomobs.ProjectReporter
 }
+
+// ----------------------------
+
+var _ AnalyticsService = &NullAnalyticService{}
+
+type NullAnalyticService struct{}
+
+func (n NullAnalyticService) SendStats(_ context.Context, _ []*livekit.AnalyticsStat)             {}
+func (n NullAnalyticService) SendEvent(_ context.Context, _ *livekit.AnalyticsEvent)              {}
+func (n NullAnalyticService) SendNodeRoomStates(_ context.Context, _ *livekit.AnalyticsNodeRooms) {}
+func (n NullAnalyticService) RoomProjectReporter(_ctx context.Context) roomobs.ProjectReporter {
+	return nil
+}
+
+// ----------------------------
 
 type analyticsService struct {
 	analyticsKey   string
@@ -49,7 +66,7 @@ type analyticsService struct {
 func NewAnalyticsService(_ *config.Config, currentNode routing.LocalNode) AnalyticsService {
 	return &analyticsService{
 		analyticsKey: "", // TODO: conf.AnalyticsKey
-		nodeID:       currentNode.Id,
+		nodeID:       string(currentNode.NodeID()),
 	}
 }
 
@@ -94,4 +111,8 @@ func (a *analyticsService) SendNodeRoomStates(_ context.Context, nodeRooms *live
 	if err := a.nodeRooms.Send(nodeRooms); err != nil {
 		logger.Errorw("failed to send node room states", err)
 	}
+}
+
+func (a *analyticsService) RoomProjectReporter(_ context.Context) roomobs.ProjectReporter {
+	return roomobs.NewNoopProjectReporter()
 }

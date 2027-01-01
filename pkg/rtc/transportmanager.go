@@ -15,6 +15,7 @@
 package rtc
 
 import (
+	"context"
 	"io"
 	"math/bits"
 	"sync"
@@ -23,7 +24,7 @@ import (
 	"github.com/pion/rtcp"
 	"github.com/pion/sctp"
 	"github.com/pion/sdp/v3"
-	"github.com/pion/webrtc/v3"
+	"github.com/pion/webrtc/v4"
 	"github.com/pkg/errors"
 	"go.uber.org/atomic"
 	"google.golang.org/protobuf/proto"
@@ -37,8 +38,9 @@ import (
 	"github.com/livekit/livekit-server/pkg/rtc/transport"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu"
+	"github.com/livekit/livekit-server/pkg/sfu/datachannel"
+	"github.com/livekit/livekit-server/pkg/sfu/interceptor"
 	"github.com/livekit/livekit-server/pkg/sfu/pacer"
-	"github.com/livekit/livekit-server/pkg/telemetry"
 )
 
 const (
@@ -51,49 +53,56 @@ const (
 	udpLossUnstableCountThreshold = 20
 )
 
+// -------------------------------
+
 type TransportManagerTransportHandler struct {
 	transport.Handler
-	t *TransportManager
+	t      *TransportManager
+	logger logger.Logger
 }
 
-func (h TransportManagerTransportHandler) OnFailed(isShortLived bool) {
-	h.t.handleConnectionFailed(isShortLived)
-	h.Handler.OnFailed(isShortLived)
+func (h TransportManagerTransportHandler) OnFailed(isShortLived bool, iceConnectionInfo *types.ICEConnectionInfo) {
+	if isShortLived {
+		h.logger.Infow("short ice connection", connectionDetailsFields([]*types.ICEConnectionInfo{iceConnectionInfo})...)
+	}
+	h.t.handleConnectionFailed(isShortLived, iceConnectionInfo.Type)
+	h.Handler.OnFailed(isShortLived, iceConnectionInfo)
 }
 
-type TransportManagerPublisherTransportHandler struct {
-	TransportManagerTransportHandler
-}
-
-func (h TransportManagerPublisherTransportHandler) OnAnswer(sd webrtc.SessionDescription) error {
-	h.t.lastPublisherAnswer.Store(sd)
-	return h.Handler.OnAnswer(sd)
-}
+// -------------------------------
 
 type TransportManagerParams struct {
-	Identity                     livekit.ParticipantIdentity
-	SID                          livekit.ParticipantID
-	SubscriberAsPrimary          bool
-	Config                       *WebRTCConfig
-	Twcc                         *twcc.Responder
-	ProtocolVersion              types.ProtocolVersion
-	CongestionControlConfig      config.CongestionControlConfig
-	EnabledSubscribeCodecs       []*livekit.Codec
-	EnabledPublishCodecs         []*livekit.Codec
-	SimTracks                    map[uint32]SimulcastTrackInfo
-	ClientInfo                   ClientInfo
-	Migration                    bool
-	AllowTCPFallback             bool
-	TCPFallbackRTTThreshold      int
-	AllowUDPUnstableFallback     bool
-	TURNSEnabled                 bool
-	AllowPlayoutDelay            bool
-	DataChannelMaxBufferedAmount uint64
-	Logger                       logger.Logger
-	PublisherHandler             transport.Handler
-	SubscriberHandler            transport.Handler
-	DataChannelStats             *telemetry.BytesTrackStats
-	DropRemoteICECandidates      bool
+	SubscriberAsPrimary               bool
+	UseSinglePeerConnection           bool
+	Config                            *WebRTCConfig
+	Twcc                              *twcc.Responder
+	ProtocolVersion                   types.ProtocolVersion
+	CongestionControlConfig           config.CongestionControlConfig
+	EnabledSubscribeCodecs            []*livekit.Codec
+	EnabledPublishCodecs              []*livekit.Codec
+	SimTracks                         map[uint32]interceptor.SimulcastTrackInfo
+	ClientInfo                        ClientInfo
+	Migration                         bool
+	AllowTCPFallback                  bool
+	TCPFallbackRTTThreshold           int
+	AllowUDPUnstableFallback          bool
+	TURNSEnabled                      bool
+	AllowPlayoutDelay                 bool
+	DataChannelMaxBufferedAmount      uint64
+	DatachannelSlowThreshold          int
+	DatachannelLossyTargetLatency     time.Duration
+	DatachannelDataTrackTargetLatency time.Duration
+	Logger                            logger.Logger
+	PublisherHandler                  transport.Handler
+	SubscriberHandler                 transport.Handler
+	DataChannelStats                  *BytesTrackStats
+	UseOneShotSignallingMode          bool
+	FireOnTrackBySdp                  bool
+	EnableDataTracks                  bool
+	ExcludeIPv6LocalCandidates        bool
+	EnableWarp                        bool
+	EnableDTLSPQC                     bool
+	DisableNominationFollower         bool
 }
 
 type TransportManager struct {
@@ -110,16 +119,18 @@ type TransportManager struct {
 	signalSourceValid       atomic.Bool
 
 	pendingOfferPublisher        *webrtc.SessionDescription
+	pendingOfferIdPublisher      uint32
 	pendingDataChannelsPublisher []*livekit.DataChannelInfo
-	lastPublisherAnswer          atomic.Value
-	lastPublisherOffer           atomic.Value
 	iceConfig                    *livekit.ICEConfig
 
 	mediaLossProxy       *MediaLossProxy
 	udpLossUnstableCount uint32
 	signalingRTT, udpRTT uint32
 
-	onICEConfigChanged func(iceConfig *livekit.ICEConfig)
+	onICEConfigChanged func(iceConfig *livekit.ICEConfig, learned bool)
+
+	dataChannelSendErrorDroppedBySlowReaderCount atomic.Uint32
+	dataChannelSendErrorCount                    atomic.Uint32
 }
 
 func NewTransportManager(params TransportManagerParams) (*TransportManager, error) {
@@ -133,50 +144,87 @@ func NewTransportManager(params TransportManagerParams) (*TransportManager, erro
 	}
 	t.mediaLossProxy.OnMediaLossUpdate(t.onMediaLossUpdate)
 
+	// Both transports report overflow through the same participant handler.
+	bufferFactoryOverflowOnce := &sync.Once{}
+	lgr := LoggerWithPCTarget(params.Logger, livekit.SignalTarget_PUBLISHER)
+	// In single-PC mode the one PC carries both directions, so it needs both
+	// codec lists registered on its MediaEngine. In dual-PC mode the publisher
+	// PC is recvonly, so subscribe codecs are left nil.
+	var publisherSubscribeCodecs []*livekit.Codec
+	if params.UseSinglePeerConnection || params.UseOneShotSignallingMode {
+		publisherSubscribeCodecs = params.EnabledSubscribeCodecs
+	}
 	publisher, err := NewPCTransport(TransportParams{
-		ParticipantID:           params.SID,
-		ParticipantIdentity:     params.Identity,
-		ProtocolVersion:         params.ProtocolVersion,
-		Config:                  params.Config,
-		Twcc:                    params.Twcc,
-		DirectionConfig:         params.Config.Publisher,
-		CongestionControlConfig: params.CongestionControlConfig,
-		EnabledCodecs:           params.EnabledPublishCodecs,
-		Logger:                  LoggerWithPCTarget(params.Logger, livekit.SignalTarget_PUBLISHER),
-		SimTracks:               params.SimTracks,
-		ClientInfo:              params.ClientInfo,
-		Transport:               livekit.SignalTarget_PUBLISHER,
-		Handler:                 TransportManagerPublisherTransportHandler{TransportManagerTransportHandler{params.PublisherHandler, t}},
-		DropRemoteICECandidates: params.DropRemoteICECandidates,
+		ProtocolVersion:                   params.ProtocolVersion,
+		Config:                            params.Config,
+		Twcc:                              params.Twcc,
+		DirectionConfig:                   params.Config.Publisher,
+		CongestionControlConfig:           params.CongestionControlConfig,
+		EnabledPublishCodecs:              params.EnabledPublishCodecs,
+		EnabledSubscribeCodecs:            publisherSubscribeCodecs,
+		Logger:                            lgr,
+		SimTracks:                         params.SimTracks,
+		ClientInfo:                        params.ClientInfo,
+		IsSendSide:                        params.UseOneShotSignallingMode || params.UseSinglePeerConnection,
+		Migration:                         params.Migration,
+		AllowPlayoutDelay:                 params.AllowPlayoutDelay,
+		Transport:                         livekit.SignalTarget_PUBLISHER,
+		Handler:                           TransportManagerTransportHandler{params.PublisherHandler, t, lgr},
+		UseOneShotSignallingMode:          params.UseOneShotSignallingMode,
+		DataChannelMaxBufferedAmount:      params.DataChannelMaxBufferedAmount,
+		DatachannelSlowThreshold:          params.DatachannelSlowThreshold,
+		DatachannelLossyTargetLatency:     params.DatachannelLossyTargetLatency,
+		DatachannelDataTrackTargetLatency: params.DatachannelDataTrackTargetLatency,
+		FireOnTrackBySdp:                  params.FireOnTrackBySdp,
+		EnableDataTracks:                  params.EnableDataTracks,
+		ExcludeIPv6LocalCandidates:        params.ExcludeIPv6LocalCandidates,
+		EnableWarp:                        params.EnableWarp,
+		bufferFactoryOverflowOnce:         bufferFactoryOverflowOnce,
+		EnableDTLSPQC:                     params.EnableDTLSPQC,
+		DisableNominationFollower:         params.DisableNominationFollower,
 	})
 	if err != nil {
 		return nil, err
 	}
 	t.publisher = publisher
 
-	subscriber, err := NewPCTransport(TransportParams{
-		ParticipantID:                params.SID,
-		ParticipantIdentity:          params.Identity,
-		ProtocolVersion:              params.ProtocolVersion,
-		Config:                       params.Config,
-		DirectionConfig:              params.Config.Subscriber,
-		CongestionControlConfig:      params.CongestionControlConfig,
-		EnabledCodecs:                params.EnabledSubscribeCodecs,
-		Logger:                       LoggerWithPCTarget(params.Logger, livekit.SignalTarget_SUBSCRIBER),
-		ClientInfo:                   params.ClientInfo,
-		IsOfferer:                    true,
-		IsSendSide:                   true,
-		AllowPlayoutDelay:            params.AllowPlayoutDelay,
-		DataChannelMaxBufferedAmount: params.DataChannelMaxBufferedAmount,
-		Transport:                    livekit.SignalTarget_SUBSCRIBER,
-		Handler:                      TransportManagerTransportHandler{params.SubscriberHandler, t},
-		DropRemoteICECandidates:      params.DropRemoteICECandidates,
-	})
-	if err != nil {
-		return nil, err
+	if !t.params.UseOneShotSignallingMode && !t.params.UseSinglePeerConnection {
+		lgr := LoggerWithPCTarget(params.Logger, livekit.SignalTarget_SUBSCRIBER)
+		subscriber, err := NewPCTransport(TransportParams{
+			ProtocolVersion:                   params.ProtocolVersion,
+			Config:                            params.Config,
+			DirectionConfig:                   params.Config.Subscriber,
+			CongestionControlConfig:           params.CongestionControlConfig,
+			EnabledSubscribeCodecs:            params.EnabledSubscribeCodecs,
+			Logger:                            lgr,
+			ClientInfo:                        params.ClientInfo,
+			IsOfferer:                         true,
+			IsSendSide:                        true,
+			AllowPlayoutDelay:                 params.AllowPlayoutDelay,
+			DataChannelMaxBufferedAmount:      params.DataChannelMaxBufferedAmount,
+			DatachannelSlowThreshold:          params.DatachannelSlowThreshold,
+			DatachannelLossyTargetLatency:     params.DatachannelLossyTargetLatency,
+			DatachannelDataTrackTargetLatency: params.DatachannelDataTrackTargetLatency,
+			Transport:                         livekit.SignalTarget_SUBSCRIBER,
+			Handler:                           TransportManagerTransportHandler{params.SubscriberHandler, t, lgr},
+			FireOnTrackBySdp:                  params.FireOnTrackBySdp,
+			EnableDataTracks:                  params.EnableDataTracks,
+			ExcludeIPv6LocalCandidates:        params.ExcludeIPv6LocalCandidates,
+			EnableWarp:                        params.EnableWarp,
+			bufferFactoryOverflowOnce:         bufferFactoryOverflowOnce,
+			EnableDTLSPQC:                     params.EnableDTLSPQC,
+		})
+		if err != nil {
+			return nil, err
+		}
+		t.subscriber = subscriber
 	}
-	t.subscriber = subscriber
-	if !t.params.Migration {
+	if t.useNegotiatedDataChannels() {
+		if err := t.createNegotiatedDataChannelsForPublisher(); err != nil {
+			return nil, err
+		}
+	}
+	if !t.params.Migration && t.params.SubscriberAsPrimary {
 		if err := t.createDataChannelsForSubscriber(nil); err != nil {
 			return nil, err
 		}
@@ -187,24 +235,48 @@ func NewTransportManager(params TransportManagerParams) (*TransportManager, erro
 }
 
 func (t *TransportManager) Close() {
-	t.publisher.Close()
-	t.subscriber.Close()
+	if t.publisher != nil {
+		t.publisher.Close()
+	}
+	if t.subscriber != nil {
+		t.subscriber.Close()
+	}
 }
 
 func (t *TransportManager) SubscriberClose() {
 	t.subscriber.Close()
 }
 
+func (t *TransportManager) PublisherShutdownICE() {
+	t.publisher.ShutdownICE()
+}
+
+func (t *TransportManager) HasPublisherICEEverConnected() bool {
+	return t.publisher.ICEHasEverConnected()
+}
+
 func (t *TransportManager) HasPublisherEverConnected() bool {
-	return t.publisher.HasEverConnected()
+	return t.publisher.PeerConnectionHasEverConnected()
+}
+
+func (t *TransportManager) PublisherFirstConnectedAt() time.Time {
+	return t.publisher.PeerConnectionFirstConnectedAt()
 }
 
 func (t *TransportManager) IsPublisherEstablished() bool {
 	return t.publisher.IsEstablished()
 }
 
+func (t *TransportManager) GetPublisherRTT() (float64, bool) {
+	return t.publisher.GetRTT()
+}
+
 func (t *TransportManager) GetPublisherMid(rtpReceiver *webrtc.RTPReceiver) string {
 	return t.publisher.GetMid(rtpReceiver)
+}
+
+func (t *TransportManager) GetPublisherRTPTransceiver(mid string) *webrtc.RTPTransceiver {
+	return t.publisher.GetRTPTransceiver(mid)
 }
 
 func (t *TransportManager) GetPublisherRTPReceiver(mid string) *webrtc.RTPReceiver {
@@ -215,59 +287,211 @@ func (t *TransportManager) WritePublisherRTCP(pkts []rtcp.Packet) error {
 	return t.publisher.WriteRTCP(pkts)
 }
 
+func (t *TransportManager) GetSubscriberRTT() (float64, bool) {
+	if t.params.UseOneShotSignallingMode || t.params.UseSinglePeerConnection {
+		return t.publisher.GetRTT()
+	} else {
+		return t.subscriber.GetRTT()
+	}
+}
+
+func (t *TransportManager) HasSubscriberICEEverConnected() bool {
+	if t.params.UseOneShotSignallingMode || t.params.UseSinglePeerConnection {
+		return t.publisher.ICEHasEverConnected()
+	} else {
+		return t.subscriber.ICEHasEverConnected()
+	}
+}
+
 func (t *TransportManager) HasSubscriberEverConnected() bool {
-	return t.subscriber.HasEverConnected()
+	if t.params.UseOneShotSignallingMode || t.params.UseSinglePeerConnection {
+		return t.publisher.PeerConnectionHasEverConnected()
+	} else {
+		return t.subscriber.PeerConnectionHasEverConnected()
+	}
 }
 
-func (t *TransportManager) AddTrackToSubscriber(trackLocal webrtc.TrackLocal, params types.AddTrackParams) (*webrtc.RTPSender, *webrtc.RTPTransceiver, error) {
-	return t.subscriber.AddTrack(trackLocal, params)
+func (t *TransportManager) SubscriberFirstConnectedAt() time.Time {
+	if t.params.UseOneShotSignallingMode || t.params.UseSinglePeerConnection {
+		return t.publisher.PeerConnectionFirstConnectedAt()
+	} else {
+		return t.subscriber.PeerConnectionFirstConnectedAt()
+	}
 }
 
-func (t *TransportManager) AddTransceiverFromTrackToSubscriber(trackLocal webrtc.TrackLocal, params types.AddTrackParams) (*webrtc.RTPSender, *webrtc.RTPTransceiver, error) {
-	return t.subscriber.AddTransceiverFromTrack(trackLocal, params)
+func (t *TransportManager) AddTrackLocal(
+	trackLocal webrtc.TrackLocal,
+	params types.AddTrackParams,
+	enabledCodecs []*livekit.Codec,
+	rtcpFeedbackConfig RTCPFeedbackConfig,
+) (*webrtc.RTPSender, *webrtc.RTPTransceiver, error) {
+	if t.params.UseOneShotSignallingMode || t.params.UseSinglePeerConnection {
+		return t.publisher.AddTrack(trackLocal, params, enabledCodecs, rtcpFeedbackConfig)
+	} else {
+		return t.subscriber.AddTrack(trackLocal, params, enabledCodecs, rtcpFeedbackConfig)
+	}
 }
 
-func (t *TransportManager) RemoveTrackFromSubscriber(sender *webrtc.RTPSender) error {
-	return t.subscriber.RemoveTrack(sender)
+func (t *TransportManager) AddTransceiverFromTrackLocal(
+	trackLocal webrtc.TrackLocal,
+	params types.AddTrackParams,
+	enabledCodecs []*livekit.Codec,
+	rtcpFeedbackConfig RTCPFeedbackConfig,
+) (*webrtc.RTPSender, *webrtc.RTPTransceiver, error) {
+	if t.params.UseOneShotSignallingMode || t.params.UseSinglePeerConnection {
+		return t.publisher.AddTransceiverFromTrack(trackLocal, params, enabledCodecs, rtcpFeedbackConfig)
+	} else {
+		return t.subscriber.AddTransceiverFromTrack(trackLocal, params, enabledCodecs, rtcpFeedbackConfig)
+	}
+}
+
+func (t *TransportManager) RemoveTrackLocal(sender *webrtc.RTPSender) error {
+	if t.params.UseOneShotSignallingMode || t.params.UseSinglePeerConnection {
+		return t.publisher.RemoveTrack(sender)
+	} else {
+		return t.subscriber.RemoveTrack(sender)
+	}
 }
 
 func (t *TransportManager) WriteSubscriberRTCP(pkts []rtcp.Packet) error {
-	return t.subscriber.WriteRTCP(pkts)
+	if t.params.UseOneShotSignallingMode || t.params.UseSinglePeerConnection {
+		return t.publisher.WriteRTCP(pkts)
+	} else {
+		return t.subscriber.WriteRTCP(pkts)
+	}
 }
 
 func (t *TransportManager) GetSubscriberPacer() pacer.Pacer {
-	return t.subscriber.GetPacer()
+	if t.params.UseOneShotSignallingMode || t.params.UseSinglePeerConnection {
+		return t.publisher.GetPacer()
+	} else {
+		return t.subscriber.GetPacer()
+	}
 }
 
 func (t *TransportManager) AddSubscribedTrack(subTrack types.SubscribedTrack) {
-	t.subscriber.AddTrackToStreamAllocator(subTrack)
+	if t.params.UseOneShotSignallingMode || t.params.UseSinglePeerConnection {
+		t.publisher.AddTrackToStreamAllocator(subTrack)
+	} else {
+		t.subscriber.AddTrackToStreamAllocator(subTrack)
+	}
 }
 
 func (t *TransportManager) RemoveSubscribedTrack(subTrack types.SubscribedTrack) {
-	t.subscriber.RemoveTrackFromStreamAllocator(subTrack)
+	if t.params.UseOneShotSignallingMode || t.params.UseSinglePeerConnection {
+		t.publisher.RemoveTrackFromStreamAllocator(subTrack)
+	} else {
+		t.subscriber.RemoveTrackFromStreamAllocator(subTrack)
+	}
 }
 
-func (t *TransportManager) SendDataPacket(kind livekit.DataPacket_Kind, encoded []byte) error {
+func (t *TransportManager) SendDataMessage(kind livekit.DataPacket_Kind, data []byte) error {
 	// downstream data is sent via primary peer connection
-	err := t.getTransport(true).SendDataPacket(kind, encoded)
+	return t.handleSendDataResult(t.getTransport(true).SendDataMessage(kind, data), kind.String(), len(data))
+}
+
+func (t *TransportManager) SendDataMessageUnlabeled(data []byte) error {
+	// downstream data is sent via primary peer connection
+	return t.handleSendDataResult(t.getTransport(true).SendDataMessageUnlabeled(data), "unlabeled", len(data))
+}
+
+func (t *TransportManager) handleSendDataResult(err error, kind string, size int) error {
 	if err != nil {
-		if !utils.ErrorIsOneOf(err, io.ErrClosedPipe, sctp.ErrStreamClosed, ErrTransportFailure, ErrDataChannelBufferFull) {
-			t.params.Logger.Warnw("send data packet error", err)
+		if !utils.ErrorIsOneOf(
+			err,
+			io.ErrClosedPipe,
+			sctp.ErrStreamClosed,
+			ErrTransportFailure,
+			ErrDataChannelUnavailable,
+			context.DeadlineExceeded,
+			datachannel.ErrDataDroppedByHighBufferedAmount,
+		) {
+			if errors.Is(err, datachannel.ErrDataDroppedBySlowReader) {
+				droppedBySlowReaderCount := t.dataChannelSendErrorDroppedBySlowReaderCount.Inc()
+				if (droppedBySlowReaderCount-1)%100 == 0 {
+					t.params.Logger.Infow(
+						"drop data message by slow reader",
+						"error", err,
+						"kind", kind,
+						"count", droppedBySlowReaderCount,
+					)
+				}
+			} else {
+				count := t.dataChannelSendErrorCount.Inc()
+				if (count-1)%100 == 0 {
+					t.params.Logger.Infow(
+						"send data message error",
+						"error", err,
+						"kind", kind,
+						"count", count,
+					)
+				}
+			}
 		}
 		if utils.ErrorIsOneOf(err, sctp.ErrStreamClosed, io.ErrClosedPipe) {
-			t.params.SubscriberHandler.OnDataSendError(err)
+			if t.params.SubscriberAsPrimary {
+				t.params.SubscriberHandler.OnDataSendError(err)
+			} else {
+				t.params.PublisherHandler.OnDataSendError(err)
+			}
 		}
 	} else {
-		t.params.DataChannelStats.AddBytes(uint64(len(encoded)), true)
+		t.params.DataChannelStats.AddBytes(uint64(size), true)
 	}
 
 	return err
 }
 
+func (t *TransportManager) useNegotiatedDataChannels() bool {
+	return t.params.ProtocolVersion.SupportsNegotiatedDataChannels() &&
+		t.params.UseSinglePeerConnection &&
+		!t.params.UseOneShotSignallingMode
+}
+
+func (t *TransportManager) createNegotiatedDataChannelsForPublisher() error {
+	// Migration recreates the publisher data channels as negotiated with the IDs the client reports
+	// in ProcessPendingPublisherDataChannels instead.
+	if t.params.Migration {
+		return nil
+	}
+
+	negotiated := true
+
+	reliableID := uint16(livekit.NegotiatedDataChannelID_NDCI_RELIABLE)
+	ordered := true
+	if err := t.publisher.CreateDataChannel(ReliableDataChannel, &webrtc.DataChannelInit{
+		Ordered:    &ordered,
+		ID:         &reliableID,
+		Negotiated: &negotiated,
+	}); err != nil {
+		return err
+	}
+
+	ordered = false
+	retransmits := uint16(0)
+	lossyID := uint16(livekit.NegotiatedDataChannelID_NDCI_LOSSY)
+	if err := t.publisher.CreateDataChannel(LossyDataChannel, &webrtc.DataChannelInit{
+		Ordered:        &ordered,
+		MaxRetransmits: &retransmits,
+		ID:             &lossyID,
+		Negotiated:     &negotiated,
+	}); err != nil {
+		return err
+	}
+
+	dataTrackID := uint16(livekit.NegotiatedDataChannelID_NDCI_DATA_TRACK)
+	return t.publisher.CreateDataChannel(DataTrackDataChannel, &webrtc.DataChannelInit{
+		Ordered:        &ordered,
+		MaxRetransmits: &retransmits,
+		ID:             &dataTrackID,
+		Negotiated:     &negotiated,
+	})
+}
+
 func (t *TransportManager) createDataChannelsForSubscriber(pendingDataChannels []*livekit.DataChannelInfo) error {
 	var (
-		reliableID, lossyID       uint16
-		reliableIDPtr, lossyIDPtr *uint16
+		reliableID, lossyID, dataTrackID          uint16
+		reliableIDPtr, lossyIDPtr, dataTrackIDPtr *uint16
 	)
 
 	//
@@ -278,13 +502,17 @@ func (t *TransportManager) createDataChannelsForSubscriber(pendingDataChannels [
 	// For new version migration clients, we create data channels with new ID and negotiate with client
 	//
 	for _, dc := range pendingDataChannels {
-		if dc.Label == ReliableDataChannel {
-			// pion use step 2 for auto generated ID, so we need to add 4 to avoid conflict
-			reliableID = uint16(dc.Id) + 4
+		switch dc.Label {
+		case ReliableDataChannel:
+			// pion use step 2 for auto generated ID, so we need to add 6 to avoid conflict
+			reliableID = uint16(dc.Id) + 6
 			reliableIDPtr = &reliableID
-		} else if dc.Label == LossyDataChannel {
-			lossyID = uint16(dc.Id) + 4
+		case LossyDataChannel:
+			lossyID = uint16(dc.Id) + 6
 			lossyIDPtr = &lossyID
+		case DataTrackDataChannel:
+			dataTrackID = uint16(dc.Id) + 6
+			dataTrackIDPtr = &dataTrackID
 		}
 	}
 
@@ -298,6 +526,7 @@ func (t *TransportManager) createDataChannelsForSubscriber(pendingDataChannels [
 		return err
 	}
 
+	ordered = false
 	retransmits := uint16(0)
 	negotiated = t.params.Migration && lossyIDPtr == nil
 	if err := t.subscriber.CreateDataChannel(LossyDataChannel, &webrtc.DataChannelInit{
@@ -308,44 +537,44 @@ func (t *TransportManager) createDataChannelsForSubscriber(pendingDataChannels [
 	}); err != nil {
 		return err
 	}
+
+	negotiated = t.params.Migration && dataTrackIDPtr == nil
+	if err := t.subscriber.CreateDataChannel(DataTrackDataChannel, &webrtc.DataChannelInit{
+		Ordered:        &ordered,
+		MaxRetransmits: &retransmits,
+		ID:             dataTrackIDPtr,
+		Negotiated:     &negotiated,
+	}); err != nil {
+		return err
+	}
+
 	return nil
 }
 
-func (t *TransportManager) GetUnmatchMediaForOffer(offer webrtc.SessionDescription, mediaType string) (parsed *sdp.SessionDescription, unmatched []*sdp.MediaDescription, err error) {
-	// prefer codec from offer for clients that don't support setCodecPreferences
-	parsed, err = offer.Unmarshal()
-	if err != nil {
-		t.params.Logger.Errorw("failed to parse offer for codec preference", err)
-		return
-	}
-
-	var lastMatchedMid string
-	lastAnswer := t.lastPublisherAnswer.Load()
-	if lastAnswer != nil {
-		answer := lastAnswer.(webrtc.SessionDescription)
-		parsedAnswer, err1 := answer.Unmarshal()
+func (t *TransportManager) GetUnmatchMediaForOffer(parsedOffer *sdp.SessionDescription, mediaType string) (unmatched []*sdp.MediaDescription, err error) {
+	matchedMids := make(map[string]struct{})
+	if lastAnswer := t.publisher.CurrentLocalDescription(); lastAnswer != nil {
+		parsedAnswer, err1 := lastAnswer.Unmarshal()
 		if err1 != nil {
 			// should not happen
-			t.params.Logger.Errorw("failed to parse last answer", err)
-			return
+			t.params.Logger.Errorw("failed to parse last answer", err1)
+			return unmatched, err1
 		}
 
-		for i := len(parsedAnswer.MediaDescriptions) - 1; i >= 0; i-- {
-			media := parsedAnswer.MediaDescriptions[i]
-			if media.MediaName.Media == mediaType {
-				lastMatchedMid, _ = media.Attribute(sdp.AttrKeyMID)
-				break
+		for _, media := range parsedAnswer.MediaDescriptions {
+			if mid, ok := media.Attribute(sdp.AttrKeyMID); ok {
+				matchedMids[mid] = struct{}{}
 			}
 		}
 	}
 
-	for i := len(parsed.MediaDescriptions) - 1; i >= 0; i-- {
-		media := parsed.MediaDescriptions[i]
-		if media.MediaName.Media == mediaType {
-			mid, _ := media.Attribute(sdp.AttrKeyMID)
-			if mid == lastMatchedMid {
-				break
-			}
+	for i := len(parsedOffer.MediaDescriptions) - 1; i >= 0; i-- {
+		media := parsedOffer.MediaDescriptions[i]
+		if media.MediaName.Media != mediaType {
+			continue
+		}
+		mid, _ := media.Attribute(sdp.AttrKeyMID)
+		if _, ok := matchedMids[mid]; !ok {
 			unmatched = append(unmatched, media)
 		}
 	}
@@ -353,48 +582,78 @@ func (t *TransportManager) GetUnmatchMediaForOffer(offer webrtc.SessionDescripti
 	return
 }
 
-func (t *TransportManager) LastPublisherOffer() webrtc.SessionDescription {
-	if sd := t.lastPublisherOffer.Load(); sd != nil {
-		return sd.(webrtc.SessionDescription)
-	}
-	return webrtc.SessionDescription{}
+// LastPublisherOfferParsed returns the parsed form of the last offer set on the publisher peer connection
+func (t *TransportManager) LastPublisherOfferParsed() *sdp.SessionDescription {
+	return t.publisher.RemoteOfferParsed()
 }
 
-func (t *TransportManager) HandleOffer(offer webrtc.SessionDescription, shouldPend bool) {
+func (t *TransportManager) HandleOffer(offer webrtc.SessionDescription, offerId uint32, shouldPend bool) error {
 	t.lock.Lock()
 	if shouldPend {
 		t.pendingOfferPublisher = &offer
+		t.pendingOfferIdPublisher = offerId
 		t.lock.Unlock()
-		return
+		return nil
 	}
 	t.lock.Unlock()
-	t.lastPublisherOffer.Store(offer)
 
-	t.publisher.HandleRemoteDescription(offer)
+	return t.publisher.HandleRemoteDescription(offer, offerId)
+}
+
+func (t *TransportManager) GetAnswer() (webrtc.SessionDescription, uint32, error) {
+	return t.publisher.GetAnswer()
+}
+
+func (t *TransportManager) GetPublisherICESessionUfrag() (string, error) {
+	return t.publisher.GetICESessionUfrag()
+}
+
+func (t *TransportManager) HandleICETrickleSDPFragment(sdpFragment string) error {
+	return t.publisher.HandleICETrickleSDPFragment(sdpFragment)
+}
+
+func (t *TransportManager) HandleICERestartSDPFragment(sdpFragment string) (string, error) {
+	return t.publisher.HandleICERestartSDPFragment(sdpFragment)
 }
 
 func (t *TransportManager) ProcessPendingPublisherOffer() {
 	t.lock.Lock()
 	pendingOffer := t.pendingOfferPublisher
 	t.pendingOfferPublisher = nil
+
+	pendingOfferId := t.pendingOfferIdPublisher
+	t.pendingOfferIdPublisher = 0
 	t.lock.Unlock()
 
 	if pendingOffer != nil {
-		t.HandleOffer(*pendingOffer, false)
+		t.HandleOffer(*pendingOffer, pendingOfferId, false)
 	}
 }
 
-func (t *TransportManager) HandleAnswer(answer webrtc.SessionDescription) {
-	t.subscriber.HandleRemoteDescription(answer)
+func (t *TransportManager) HandleAnswer(answer webrtc.SessionDescription, answerId uint32) {
+	if t.subscriber == nil {
+		// no subscriber transport in single-PC / one-shot signalling mode
+		t.params.Logger.Warnw("answer received, but no subscriber peer connection", nil)
+		return
+	}
+	t.subscriber.HandleRemoteDescription(answer, answerId)
 }
 
 // AddICECandidate adds candidates for remote peer
 func (t *TransportManager) AddICECandidate(candidate webrtc.ICECandidateInit, target livekit.SignalTarget) {
 	switch target {
 	case livekit.SignalTarget_PUBLISHER:
-		t.publisher.AddICECandidate(candidate)
+		if t.publisher != nil {
+			t.publisher.AddICECandidate(candidate)
+		} else {
+			t.params.Logger.Warnw("ice candidate for publisher, but no peer connection", nil, "candidate", candidate)
+		}
 	case livekit.SignalTarget_SUBSCRIBER:
-		t.subscriber.AddICECandidate(candidate)
+		if t.subscriber != nil {
+			t.subscriber.AddICECandidate(candidate)
+		} else {
+			t.params.Logger.Warnw("ice candidate for subscriber, but no peer connection", nil, "candidate", candidate)
+		}
 	default:
 		err := errors.New("unknown signal target")
 		t.params.Logger.Errorw("ice candidate for unknown signal target", err, "target", target)
@@ -402,7 +661,11 @@ func (t *TransportManager) AddICECandidate(candidate webrtc.ICECandidateInit, ta
 }
 
 func (t *TransportManager) NegotiateSubscriber(force bool) {
-	t.subscriber.Negotiate(force)
+	if t.subscriber != nil {
+		t.subscriber.Negotiate(force)
+	} else {
+		t.publisher.Negotiate(force)
+	}
 }
 
 func (t *TransportManager) HandleClientReconnect(reason livekit.ReconnectReason) {
@@ -410,38 +673,57 @@ func (t *TransportManager) HandleClientReconnect(reason livekit.ReconnectReason)
 		isShort              bool
 		duration             time.Duration
 		resetShortConnection bool
+		failed               types.ICEConnectionType
 	)
 	switch reason {
 	case livekit.ReconnectReason_RR_PUBLISHER_FAILED:
-		resetShortConnection = true
-		isShort, duration = t.publisher.IsShortConnection(time.Now())
+		if t.publisher != nil {
+			resetShortConnection = true
+			isShort, duration = t.publisher.IsShortConnection(time.Now())
+			failed = t.publisher.GetICEConnectionType()
+		}
 
 	case livekit.ReconnectReason_RR_SUBSCRIBER_FAILED:
-		resetShortConnection = true
-		isShort, duration = t.subscriber.IsShortConnection(time.Now())
+		if t.subscriber != nil {
+			resetShortConnection = true
+			isShort, duration = t.subscriber.IsShortConnection(time.Now())
+			failed = t.subscriber.GetICEConnectionType()
+		}
 	}
 
 	if isShort {
-		t.lock.Lock()
-		t.resetTransportConfigureLocked(false)
-		t.lock.Unlock()
 		t.params.Logger.Infow("short connection by client ice restart", "duration", duration, "reason", reason)
-		t.handleConnectionFailed(isShort)
+		// does nothing when the server chose a fallback for this failure already
+		t.handleConnectionFailed(isShort, failed)
 	}
 
 	if resetShortConnection {
-		t.publisher.ResetShortConnOnICERestart()
-		t.subscriber.ResetShortConnOnICERestart()
+		if t.publisher != nil {
+			t.publisher.ResetShortConnOnICERestart()
+		}
+		if t.subscriber != nil {
+			t.subscriber.ResetShortConnOnICERestart()
+		}
 	}
 }
 
 func (t *TransportManager) ICERestart(iceConfig *livekit.ICEConfig) error {
 	t.SetICEConfig(iceConfig)
 
-	return t.subscriber.ICERestart()
+	// A resume back onto this node after ICE shutdown can't recover, the client needs a full reconnect.
+	if t.publisher.IsICEShutdown() {
+		return ErrIceRestartAfterShutdown
+	}
+
+	if t.subscriber != nil {
+		return t.subscriber.ICERestart()
+	}
+
+	return nil
 }
 
-func (t *TransportManager) OnICEConfigChanged(f func(iceConfig *livekit.ICEConfig)) {
+// OnICEConfigChanged reports each change, learned is true for a fallback the transport chose after a failure.
+func (t *TransportManager) OnICEConfigChanged(f func(iceConfig *livekit.ICEConfig, learned bool)) {
 	t.lock.Lock()
 	t.onICEConfigChanged = f
 	t.lock.Unlock()
@@ -459,7 +741,7 @@ func (t *TransportManager) GetICEConfig() *livekit.ICEConfig {
 	if t.iceConfig == nil {
 		return nil
 	}
-	return utils.CloneProto(t.iceConfig)
+	return proto.CloneOf(t.iceConfig)
 }
 
 func (t *TransportManager) resetTransportConfigureLocked(reconfigured bool) {
@@ -490,11 +772,15 @@ func (t *TransportManager) configureICE(iceConfig *livekit.ICEConfig, reset bool
 		t.mediaLossProxy.OnMediaLossUpdate(nil)
 	}
 
-	t.publisher.SetPreferTCP(iceConfig.PreferencePublisher == livekit.ICECandidateType_ICT_TCP)
-	t.subscriber.SetPreferTCP(iceConfig.PreferenceSubscriber == livekit.ICECandidateType_ICT_TCP)
+	if t.publisher != nil {
+		t.publisher.SetPreferTCP(iceConfig.PreferencePublisher == livekit.ICECandidateType_ICT_TCP)
+	}
+	if t.subscriber != nil {
+		t.subscriber.SetPreferTCP(iceConfig.PreferenceSubscriber == livekit.ICECandidateType_ICT_TCP)
+	}
 
 	if onICEConfigChanged != nil {
-		onICEConfigChanged(iceConfig)
+		onICEConfigChanged(iceConfig, !reset)
 	}
 }
 
@@ -505,6 +791,10 @@ func (t *TransportManager) SubscriberAsPrimary() bool {
 func (t *TransportManager) GetICEConnectionInfo() []*types.ICEConnectionInfo {
 	infos := make([]*types.ICEConnectionInfo, 0, 2)
 	for _, pc := range []*PCTransport{t.publisher, t.subscriber} {
+		if pc == nil {
+			continue
+		}
+
 		info := pc.GetICEConnectionInfo()
 		if info.HasCandidates() {
 			infos = append(infos, info)
@@ -513,17 +803,48 @@ func (t *TransportManager) GetICEConnectionInfo() []*types.ICEConnectionInfo {
 	return infos
 }
 
-func (t *TransportManager) getTransport(isPrimary bool) *PCTransport {
-	pcTransport := t.publisher
-	if (isPrimary && t.params.SubscriberAsPrimary) || (!isPrimary && !t.params.SubscriberAsPrimary) {
-		pcTransport = t.subscriber
-	}
-
-	return pcTransport
+func (t *TransportManager) GetDataTrackTransport() types.DataTrackTransport {
+	return t.getTransport(true)
 }
 
-func (t *TransportManager) handleConnectionFailed(isShortLived bool) {
-	if !t.params.AllowTCPFallback {
+func (t *TransportManager) getTransport(isPrimary bool) *PCTransport {
+	switch {
+	case t.publisher == nil:
+		return t.subscriber
+
+	case t.subscriber == nil:
+		return t.publisher
+
+	default:
+		pcTransport := t.publisher
+		if (isPrimary && t.params.SubscriberAsPrimary) || (!isPrimary && !t.params.SubscriberAsPrimary) {
+			pcTransport = t.subscriber
+		}
+
+		return pcTransport
+	}
+}
+
+func (t *TransportManager) getLowestPriorityConnectionType() types.ICEConnectionType {
+	switch {
+	case t.publisher == nil:
+		return t.subscriber.GetICEConnectionType()
+
+	case t.subscriber == nil:
+		return t.publisher.GetICEConnectionType()
+
+	default:
+		ctype := t.publisher.GetICEConnectionType()
+		if stype := t.subscriber.GetICEConnectionType(); stype > ctype {
+			ctype = stype
+		}
+		return ctype
+	}
+}
+
+// handleConnectionFailed picks the next ICE preference, failed is the connection type of the transport that failed.
+func (t *TransportManager) handleConnectionFailed(isShortLived bool, failed types.ICEConnectionType) {
+	if !t.params.AllowTCPFallback || t.params.UseOneShotSignallingMode {
 		return
 	}
 
@@ -533,20 +854,26 @@ func (t *TransportManager) handleConnectionFailed(isShortLived bool) {
 		return
 	}
 
-	lastSignalSince := time.Since(t.lastSignalAt)
 	signalValid := t.signalSourceValid.Load()
 	if !t.hasRecentSignalLocked() || !signalValid {
 		// the failed might cause by network interrupt because signal closed or we have not seen any signal in the time window,
 		// so don't switch to next candidate type
 		t.params.Logger.Debugw(
 			"ignoring prefer candidate check by ICE failure because signal connection interrupted",
-			"lastSignalSince", lastSignalSince,
+			"sinceLastSignal", time.Since(t.lastSignalAt),
 			"signalValid", signalValid,
 		)
 		t.failureCount = 0
 		t.lastFailure = time.Time{}
 		t.lock.Unlock()
 		return
+	}
+
+	lowestPriorityConnectionType := t.getLowestPriorityConnectionType()
+
+	// a transport that did not connect with the preference in use cannot fail any earlier
+	if failed == types.ICEConnectionTypeUnknown && t.iceConfig.PreferenceSubscriber != livekit.ICECandidateType_ICT_NONE {
+		isShortLived = true
 	}
 
 	//
@@ -556,13 +883,46 @@ func (t *TransportManager) handleConnectionFailed(isShortLived bool) {
 	// As both transports are switched to the same type on any failure, checking just subscriber should be fine.
 	//
 	getNext := func(ic *livekit.ICEConfig) livekit.ICECandidateType {
-		if ic.PreferenceSubscriber == livekit.ICECandidateType_ICT_NONE && t.params.ClientInfo.SupportsICETCP() && t.canUseICETCP() {
-			return livekit.ICECandidateType_ICT_TCP
-		} else if ic.PreferenceSubscriber != livekit.ICECandidateType_ICT_TLS && t.params.TURNSEnabled {
+		switch {
+		case failed == types.ICEConnectionTypeUDP && ic.PreferenceSubscriber != livekit.ICECandidateType_ICT_NONE:
+			// the UDP pair is older than the preference, which the ICE restart of this transport applies
+			return ic.PreferenceSubscriber
+
+		case failed == types.ICEConnectionTypeUnknown && ic.PreferenceSubscriber == livekit.ICECandidateType_ICT_TCP && t.params.TURNSEnabled:
+			// the transport did not connect in TCP mode, try TURN/TLS as for a failed ICE/TCP connection
 			return livekit.ICECandidateType_ICT_TLS
-		} else {
-			return livekit.ICECandidateType_ICT_NONE
 		}
+
+		switch lowestPriorityConnectionType {
+		case types.ICEConnectionTypeUDP:
+			// try ICE/TCP if ICE/UDP failed
+			if ic.PreferenceSubscriber == livekit.ICECandidateType_ICT_NONE {
+				if t.params.ClientInfo.SupportsICETCP() && t.canUseICETCP() {
+					return livekit.ICECandidateType_ICT_TCP
+				} else if t.params.TURNSEnabled {
+					// fallback to TURN/TLS if TCP is not supported
+					return livekit.ICECandidateType_ICT_TLS
+				}
+			}
+
+		case types.ICEConnectionTypeTCP:
+			// try TURN/TLS if ICE/TCP failed,
+			// the configuration could have been ICT_NONE or ICT_TCP,
+			// in either case, fallback to TURN/TLS
+			if t.params.TURNSEnabled {
+				return livekit.ICECandidateType_ICT_TLS
+			} else {
+				// keep the current config
+				return ic.PreferenceSubscriber
+			}
+
+		case types.ICEConnectionTypeTURN:
+			// TURN/TLS is the most permissive option, if that fails there is nowhere to go to
+			// the configuration could have been ICT_NONE or ICT_TLS,
+			// keep the current config
+			return ic.PreferenceSubscriber
+		}
+		return livekit.ICECandidateType_ICT_NONE
 	}
 
 	var preferNext livekit.ICECandidateType
@@ -607,7 +967,11 @@ func (t *TransportManager) handleConnectionFailed(isShortLived bool) {
 	}, false)
 }
 
-func (t *TransportManager) SetMigrateInfo(previousOffer, previousAnswer *webrtc.SessionDescription, dataChannels []*livekit.DataChannelInfo) {
+func (t *TransportManager) SetMigrateInfo(
+	previousOffer *webrtc.SessionDescription,
+	previousAnswer *webrtc.SessionDescription,
+	dataChannels []*livekit.DataChannelInfo,
+) {
 	t.lock.Lock()
 	t.pendingDataChannelsPublisher = make([]*livekit.DataChannelInfo, 0, len(dataChannels))
 	pendingDataChannelsSubscriber := make([]*livekit.DataChannelInfo, 0, len(dataChannels))
@@ -626,7 +990,11 @@ func (t *TransportManager) SetMigrateInfo(previousOffer, previousAnswer *webrtc.
 		}
 	}
 
-	t.subscriber.SetPreviousSdp(previousOffer, previousAnswer)
+	if t.params.UseSinglePeerConnection {
+		t.publisher.SetPreviousSdp(previousAnswer, previousOffer)
+	} else {
+		t.subscriber.SetPreviousSdp(previousOffer, previousAnswer)
+	}
 }
 
 func (t *TransportManager) ProcessPendingPublisherDataChannels() {
@@ -635,17 +1003,26 @@ func (t *TransportManager) ProcessPendingPublisherDataChannels() {
 	t.pendingDataChannelsPublisher = nil
 	t.lock.Unlock()
 
-	ordered := true
 	negotiated := true
 
 	for _, ci := range pendingDataChannels {
+		ordered := true
 		var (
 			dcLabel    string
 			dcID       uint16
 			dcExisting bool
 			err        error
 		)
-		if ci.Label == LossyDataChannel {
+		switch ci.Label {
+		case ReliableDataChannel:
+			id := uint16(ci.GetId())
+			dcLabel, dcID, dcExisting, err = t.publisher.CreateDataChannelIfEmpty(ReliableDataChannel, &webrtc.DataChannelInit{
+				Ordered:    &ordered,
+				Negotiated: &negotiated,
+				ID:         &id,
+			})
+		case LossyDataChannel:
+			ordered = false
 			retransmits := uint16(0)
 			id := uint16(ci.GetId())
 			dcLabel, dcID, dcExisting, err = t.publisher.CreateDataChannelIfEmpty(LossyDataChannel, &webrtc.DataChannelInit{
@@ -654,12 +1031,15 @@ func (t *TransportManager) ProcessPendingPublisherDataChannels() {
 				Negotiated:     &negotiated,
 				ID:             &id,
 			})
-		} else if ci.Label == ReliableDataChannel {
+		case DataTrackDataChannel:
+			ordered = false
+			retransmits := uint16(0)
 			id := uint16(ci.GetId())
-			dcLabel, dcID, dcExisting, err = t.publisher.CreateDataChannelIfEmpty(ReliableDataChannel, &webrtc.DataChannelInit{
-				Ordered:    &ordered,
-				Negotiated: &negotiated,
-				ID:         &id,
+			dcLabel, dcID, dcExisting, err = t.publisher.CreateDataChannelIfEmpty(DataTrackDataChannel, &webrtc.DataChannelInit{
+				Ordered:        &ordered,
+				MaxRetransmits: &retransmits,
+				Negotiated:     &negotiated,
+				ID:             &id,
 			})
 		}
 		if err != nil {
@@ -690,7 +1070,16 @@ func (t *TransportManager) onMediaLossUpdate(loss uint8) {
 				t.lock.Unlock()
 
 				t.params.Logger.Infow("udp connection unstable, switch to tcp", "signalingRTT", t.signalingRTT)
-				t.params.SubscriberHandler.OnFailed(true)
+				// switch ICE preference to TCP before asking the client to resume,
+				// the raw params handler only sends a leave request and does not
+				// reconfigure the transport, so the client would reconnect over UDP
+				// again and this path would keep firing
+				t.handleConnectionFailed(true, types.ICEConnectionTypeUDP)
+				if t.params.UseSinglePeerConnection {
+					t.params.PublisherHandler.OnFailed(true, t.publisher.GetICEConnectionInfo())
+				} else {
+					t.params.SubscriberHandler.OnFailed(true, t.subscriber.GetICEConnectionInfo())
+				}
 				return
 			}
 		}
@@ -702,8 +1091,12 @@ func (t *TransportManager) UpdateSignalingRTT(rtt uint32) {
 	t.lock.Lock()
 	t.signalingRTT = rtt
 	t.lock.Unlock()
-	t.publisher.SetSignalingRTT(rtt)
-	t.subscriber.SetSignalingRTT(rtt)
+	if t.publisher != nil {
+		t.publisher.SetSignalingRTT(rtt)
+	}
+	if t.subscriber != nil {
+		t.subscriber.SetSignalingRTT(rtt)
+	}
 
 	// TODO: considering using tcp rtt to calculate ice connection cost, if ice connection can't be established
 	// within 5 * tcp rtt(at least 5s), means udp traffic might be block/dropped, switch to tcp.
@@ -739,6 +1132,10 @@ func (t *TransportManager) LastSeenSignalAt() time.Time {
 }
 
 func (t *TransportManager) canUseICETCP() bool {
+	// TCP mode drops UDP candidates, so the node must offer ICE/TCP
+	if t.params.Config.TCPMuxListener == nil {
+		return false
+	}
 	return t.params.TCPFallbackRTTThreshold == 0 || int(t.signalingRTT) < t.params.TCPFallbackRTTThreshold
 }
 
@@ -748,13 +1145,25 @@ func (t *TransportManager) SetSignalSourceValid(valid bool) {
 }
 
 func (t *TransportManager) SetSubscriberAllowPause(allowPause bool) {
-	t.subscriber.SetAllowPauseOfStreamAllocator(allowPause)
+	if t.params.UseOneShotSignallingMode || t.params.UseSinglePeerConnection {
+		t.publisher.SetAllowPauseOfStreamAllocator(allowPause)
+	} else {
+		t.subscriber.SetAllowPauseOfStreamAllocator(allowPause)
+	}
 }
 
 func (t *TransportManager) SetSubscriberChannelCapacity(channelCapacity int64) {
-	t.subscriber.SetChannelCapacityOfStreamAllocator(channelCapacity)
+	if t.params.UseOneShotSignallingMode || t.params.UseSinglePeerConnection {
+		t.publisher.SetChannelCapacityOfStreamAllocator(channelCapacity)
+	} else {
+		t.subscriber.SetChannelCapacityOfStreamAllocator(channelCapacity)
+	}
 }
 
 func (t *TransportManager) hasRecentSignalLocked() bool {
 	return time.Since(t.lastSignalAt) < PingTimeoutSeconds*time.Second
+}
+
+func (t *TransportManager) RTPStreamPublished(ssrc uint32, mid, rid string) {
+	t.publisher.RTPStreamPublished(ssrc, mid, rid)
 }
